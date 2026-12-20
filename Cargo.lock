@@ -219,6 +219,7 @@ dependencies = [
  "getrandom",
  "libc",
  "regex",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

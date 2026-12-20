@@ -17,6 +17,7 @@ regex.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 xattr.workspace = true
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

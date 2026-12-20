@@ -147,20 +147,23 @@ pub(super) fn verify_directory(dir: &File) -> Result<(), Error> {
 }
 
 pub(crate) fn lock_file(dir: &File) -> Result<File, Error> {
-    // SAFETY: single literal component relative to a pinned, private directory.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c"process.lock".as_ptr(),
-            libc::O_RDWR | libc::O_CLOEXEC | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0o600 as libc::c_int,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: openat returned a new descriptor.
-    let file = unsafe { File::from_raw_fd(fd) };
+    use rustix::fs::{openat, Mode, OFlags};
+    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(
+        match openat(
+            dir,
+            "process.lock",
+            flags | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            // Concurrent cold creation can also report ENOENT on macOS.
+            Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => {
+                openat(dir, "process.lock", flags, Mode::empty()).map_err(io::Error::from)?
+            }
+            Err(e) => return Err(io::Error::from(e).into()),
+        },
+    );
     verify_private(&file)?;
     Ok(file)
 }
