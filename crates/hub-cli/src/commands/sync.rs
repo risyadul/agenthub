@@ -72,6 +72,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         return Ok(2);
     }
     let mut versions = hub_adapters::VersionCache::default();
+    super::check_skill_versions(&store.ledger.skills, &skills.after, &mut versions)?;
     // Preflight every destination before recording the first transaction.
     let mut actions = Vec::with_capacity(plans.len());
     for (session, mut plan) in plans {

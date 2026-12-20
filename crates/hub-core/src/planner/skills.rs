@@ -52,7 +52,13 @@ pub fn mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
             {
                 return Err(Error::InvalidSkill);
             }
-            let path = fs::canonicalize(path)?;
+            let path = if let Ok(rel) = path.strip_prefix(paths.home()?) {
+                let pinned = fs::canonicalize(paths.home()?)?.join(rel);
+                direct(&pinned)?;
+                pinned
+            } else {
+                fs::canonicalize(path)?
+            };
             skills::disjoint(&path, paths.data_dir())?;
             skills::disjoint(&path, paths.config_dir())?;
             for other in &result {
@@ -102,8 +108,12 @@ pub fn inventory(
             }
             let options = settings.and_then(|s| {
                 s.get("overrides")
-                    .and_then(|v| v.get(&name))
-                    .or_else(|| s.get(&name))
+                    .into_iter()
+                    .chain(std::iter::once(s))
+                    .filter_map(Item::as_table_like)
+                    .flat_map(|t| t.iter())
+                    .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+                    .map(|(_, v)| v)
             });
             let flag = |key: &str| {
                 options
@@ -329,7 +339,12 @@ impl Plan {
             let root = &self.after.roots[&id];
             direct(root)?;
             for (name, link) in links {
-                if before.links.get(&id).is_some_and(|m| m.contains_key(name)) {
+                if before
+                    .links
+                    .get(&id)
+                    .and_then(|m| m.get(name))
+                    .is_some_and(|prior| prior.source == link.source)
+                {
                     continue;
                 }
                 paths.create_harness_parent(&root.join(name))?;

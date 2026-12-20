@@ -61,7 +61,9 @@ pub fn harness_path(paths: &HostPaths, relative: &str) -> Result<PathBuf, Error>
 }
 
 pub fn disjoint(a: &Path, b: &Path) -> Result<(), Error> {
-    if permissions::overlaps(a, b)? || permissions::overlaps(b, a)? {
+    // Only a directory can contain the mount. The identity check opens
+    // its first argument as a directory, even for an existing config file.
+    if permissions::overlaps(a, b)? || (b.is_dir() && permissions::overlaps(b, a)?) {
         return Err(Error::InvalidSkill);
     }
     Ok(())

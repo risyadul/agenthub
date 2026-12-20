@@ -92,6 +92,18 @@ fn validate(paths: &HostPaths, state: &State) -> Result<(), Error> {
             }
         }
     }
+    // A data directory can be reused with a different XDG config root.
+    // Never replay a policy inverse against a new same-named source.
+    for name in state.policies.keys() {
+        let source = paths.config_dir().join("skills").join(name);
+        if !state
+            .links
+            .values()
+            .any(|links| links.get(name).is_some_and(|link| link.source == source))
+        {
+            return Err(Error::PathChanged);
+        }
+    }
     for name in state
         .tracked_antigravity_excludes
         .iter()

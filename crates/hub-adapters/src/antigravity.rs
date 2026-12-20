@@ -83,7 +83,12 @@ impl HarnessAdapter for AntigravityAdapter {
     }
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            min_versions: &[("command", STRICT_JSON), ("serverUrl", STRICT_JSON)],
+            min_versions: &[
+                ("command", STRICT_JSON),
+                ("serverUrl", STRICT_JSON),
+                ("skills.json", STRICT_JSON),
+                (".agents/skills", (1, 5, 16)),
+            ],
             app_mutable_subfields: &["disabled"],
             reload_requirement: ReloadRequirement::RestartPanel,
         }

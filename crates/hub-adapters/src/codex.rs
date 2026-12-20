@@ -444,6 +444,7 @@ pub(crate) fn disables(
     if !remaining.is_empty() {
         return Err(Error::SkillConflict);
     }
+    let separator = removals.first().map(|span| span.start);
     for span in removals.into_iter().rev() {
         result.replace_range(span, "")
     }
@@ -452,8 +453,12 @@ pub(crate) fn disables(
     next.codex_separator = active && old.codex_separator;
     if !active {
         next.codex_config = None;
-        if old.codex_separator && result.ends_with(nl) {
-            result.truncate(result.len() - nl.len());
+        if old.codex_separator {
+            if let Some(pos) =
+                separator.filter(|&pos| pos == result.len() && result[..pos].ends_with(nl))
+            {
+                result.replace_range(pos - nl.len()..pos, "");
+            }
         }
     }
     for name in next

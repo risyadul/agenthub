@@ -70,13 +70,21 @@ pub fn absent(path: &Path) -> Result<(), Error> {
 /// Probe only at apply time so the actual tier can be journaled before
 /// publishing any skill. Never probe or create a file in the source.
 pub fn probe(source: &Path, root: &Path) -> Result<Tier, Error> {
+    probe_with(source, root, |src, dst| symlink_dir(src, dst))
+}
+
+fn probe_with(
+    source: &Path,
+    root: &Path,
+    symlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<Tier, Error> {
     direct(root)?;
     direct(source)?;
     let path = root.join(format!(
         ".agenthub-probe-{:016x}",
         getrandom::u64().map_err(|_| Error::InvalidState)?
     ));
-    let tier = match symlink_dir(source, &path) {
+    let tier = match symlink(source, &path) {
         Ok(()) => Tier::Symlink,
         #[cfg(windows)]
         Err(e) if e.raw_os_error() == Some(1314) => {
@@ -157,7 +165,14 @@ pub fn remove_copy(path: &Path, expected: &str) -> Result<(), Error> {
 
 impl Link {
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
-        parent(path)?;
+        let dir = parent(path)?;
+        let name = path.file_name().ok_or(Error::InvalidSkill)?;
+        for entry in fs::read_dir(dir)? {
+            let live = entry?.file_name();
+            if live.eq_ignore_ascii_case(name) && live != name {
+                return Err(Error::SkillConflict);
+            }
+        }
         if let Tier::ManagedCopy { hash } = &self.tier {
             direct(path)?;
             if tree_hash(path)? != *hash {
@@ -190,6 +205,12 @@ impl Link {
 
     pub fn install(&self, path: &Path) -> Result<(), Error> {
         direct(&self.source)?;
+        if !matches!(
+            tree_hash::read(&self.source)?.get("SKILL.md"),
+            Some(Some(_))
+        ) {
+            return Err(Error::InvalidSkill);
+        }
         absent(path)?;
         match &self.tier {
             Tier::Symlink => symlink_dir(&self.source, path)?,
@@ -240,6 +261,28 @@ mod tests {
     fn ntfs_junction_remove_directory_w_keeps_source() {
         roundtrip(Some(Tier::Junction))
     }
+    #[test]
+    fn unsupported_symlinks_fall_back_to_hash_tracked_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "body").unwrap();
+        let tier = probe_with(&src, &root, |_, _| Err(io::ErrorKind::Unsupported.into())).unwrap();
+        assert_eq!(
+            tier,
+            Tier::ManagedCopy {
+                hash: tree_hash(&src).unwrap()
+            }
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            probe_with(&src, &root, |_, _| Err(io::Error::from_raw_os_error(1314))).unwrap(),
+            Tier::Junction
+        );
+        roundtrip(Some(tier));
+    }
+
     #[test]
     fn copy_drift_blocks_delete_and_overwrite() {
         let tmp = tempfile::tempdir().unwrap();

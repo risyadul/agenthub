@@ -234,3 +234,104 @@ fn refuse_nested_symlink_redirected_root_and_redirected_rollback() {
     assert_eq!(fs::read_link(&link).unwrap(), kit);
     assert_eq!(snapshot(&kit), before);
 }
+
+#[test]
+fn populated_harness_files_and_external_policy_exclusions_coexist() {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    let kit = f.home.path().join("kit");
+    skill(&kit, "demo");
+    let baseline = snapshot(&kit);
+    configure(&f, ALL, &format!("{MOUNT}{BOTH}harnesses=['codex']\n"));
+    f.seed(&json!({"mcpServers":{}}));
+    for (name, bytes) in [
+        ("custom/config.toml", "# keep\n"),
+        (
+            ".gemini/config/skills.json",
+            r#"{"entries": {"keep":true}}"#,
+        ),
+    ] {
+        let path = f.home.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    f.run(&["sync"], 0);
+    f.run(&["status"], 0);
+    f.run(&["rollback"], 0);
+    assert_eq!(
+        fs::read_to_string(f.home.path().join(".gemini/config/skills.json")).unwrap(),
+        r#"{"entries": {"keep":true}}"#
+    );
+    assert_eq!(snapshot(&kit), baseline);
+}
+
+#[test]
+fn managed_copy_updates_journals_and_restores_the_previous_version() {
+    use hub_core::{
+        skills::{
+            linker::{Link, Tier},
+            tree_hash::tree_hash,
+        },
+        state::{HarnessId, Store},
+    };
+    let (f, source) = setup();
+    let root = fs::canonicalize(f.home.path()).unwrap().join(ROOTS[0]);
+    let live = root.join("demo");
+    fs::create_dir_all(&root).unwrap();
+    let link = Link {
+        source: source.clone(),
+        tier: Tier::ManagedCopy {
+            hash: tree_hash(&source).unwrap(),
+        },
+    };
+    link.install(&live).unwrap();
+    {
+        let mut store = Store::open(&f.paths).unwrap();
+        store.ledger.skills.roots.insert(HarnessId::Claude, root);
+        store
+            .ledger
+            .skills
+            .links
+            .entry(HarnessId::Claude)
+            .or_default()
+            .insert("demo".into(), link);
+        store.save().unwrap();
+    }
+    f.run(&["status"], 0);
+    fs::write(source.join("SKILL.md"), "updated").unwrap();
+    f.run(&["sync"], 0);
+    assert_eq!(
+        fs::read_to_string(live.join("SKILL.md")).unwrap(),
+        "updated"
+    );
+    f.run(&["status"], 0);
+    fs::write(live.join("SKILL.md"), "user edit").unwrap();
+    f.run(&["sync"], 1);
+    f.run(&["rollback"], 1);
+    assert_eq!(
+        fs::read_to_string(live.join("SKILL.md")).unwrap(),
+        "user edit"
+    );
+    fs::write(live.join("SKILL.md"), "updated").unwrap();
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(live.join("SKILL.md")).unwrap(), MARKDOWN);
+    assert_eq!(
+        fs::read_to_string(source.join("SKILL.md")).unwrap(),
+        "updated"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn old_antigravity_blocks_shared_skill_exclusions_before_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, src) = setup();
+    configure(&f, ALL, &format!("{BOTH}harnesses=['codex']\n"));
+    let agy = f.home.path().join("bin/agy");
+    fs::create_dir(agy.parent().unwrap()).unwrap();
+    fs::write(&agy, "#!/bin/sh\necho '1.5.31'\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(f.run(&["sync"], 1).contains("skills.json requires agy"));
+    assert!(!src.join("agents").exists());
+    assert!(!f.home.path().join(ROOTS[1]).exists());
+}

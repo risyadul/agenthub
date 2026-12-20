@@ -61,6 +61,26 @@ fn read_target(path: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
     }
 }
 
+fn check_skill_versions(
+    old: &hub_core::skills::State,
+    next: &hub_core::skills::State,
+    cache: &mut VersionCache,
+) -> Result<(), Error> {
+    if next.tracked_antigravity_excludes == old.tracked_antigravity_excludes {
+        return Ok(());
+    }
+    let adapter = adapter_for(HarnessId::Antigravity)?;
+    if let Some(version) = adapter.detect_version(cache, &CommandProbe)? {
+        for &(field, (a, b, c)) in adapter.capabilities().min_versions {
+            if matches!(field, "skills.json" | ".agents/skills") && version.version < (a, b, c) {
+                eprintln!("warning: {field} requires agy {a}.{b}.{c} or later.");
+                return Err(Error::UnsupportedVersion);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Session<'a> {
     paths: &'a HostPaths,
     adapter: &'static dyn HarnessAdapter,

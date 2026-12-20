@@ -50,6 +50,7 @@ pub fn run(
             }
         }
         let plan = hub_adapters::skills::inverse(paths, &change.after, &change.before, &tx)?;
+        super::check_skill_versions(&change.after, &change.before, &mut Default::default())?;
         for line in &plan.diff {
             println!("{line}")
         }
