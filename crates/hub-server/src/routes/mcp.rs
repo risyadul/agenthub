@@ -328,16 +328,16 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
         }
         if let Some(editor) = &input {
             editor.validate()?;
-            if existing.and_then(Item::as_table_like).is_some_and(|base| {
-                !editable(base)
-                    || connection(&Server {
-                        base,
-                        overrides: None,
-                    })
-                    .is_null()
-            }) {
-                return Err(Error::InvalidServer);
-            }
+        }
+        if existing.and_then(Item::as_table_like).is_some_and(|base| {
+            !editable(base)
+                || connection(&Server {
+                    base,
+                    overrides: None,
+                })
+                .is_null()
+        }) {
+            return Err(Error::InvalidServer);
         }
         files.mcp.config.edit(|doc| {
             let servers = doc

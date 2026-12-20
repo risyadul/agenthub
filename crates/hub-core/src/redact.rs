@@ -44,9 +44,10 @@ fn secret_flag(flag: &str) -> bool {
         .any(|part| name.contains(part))
 }
 
-// Distinguish lower-case, multi-word option syntax from opaque arguments.
+// The exception is only for option names. A trailing '=' without an
+// assignment value can be padding on an opaque token.
 static LONG_OPTION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}$").unwrap());
 
 fn opaque(word: &str) -> bool {
     word.len() >= 24

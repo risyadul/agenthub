@@ -90,6 +90,9 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
     {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    if write && single(headers, "x-agenthub-csrf")? != Some("1") {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if path == "/api/v1/auth/exchange" {
         return Ok(());
     }
@@ -102,9 +105,6 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if !path.starts_with("/api/v1/auth/") {
-        if write && single(headers, "x-agenthub-csrf")? != Some("1") {
-            return Err(StatusCode::FORBIDDEN);
-        }
         auth.life.interact(Instant::now());
     }
     Ok(())
