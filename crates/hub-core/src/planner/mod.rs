@@ -118,6 +118,14 @@ fn preserve_mutable(new: &mut Value, live: Option<&Value>, mutable: &[&str]) {
 }
 
 impl Target<'_> {
+    fn bind_ownership(&self, after: &mut Ownership, edited: bool) {
+        if after.keys.is_empty() && after.choices.is_empty() {
+            after.harness = None;
+        } else if after != self.ownership || edited {
+            after.harness = Some(self.harness);
+        }
+    }
+
     pub fn sync(
         self,
         desired: Entries,
@@ -236,6 +244,7 @@ impl Target<'_> {
                 },
             );
         }
+        self.bind_ownership(&mut after, !edits.is_empty());
         Ok(Plan {
             patch: FilePatch {
                 path: self.path,
@@ -327,6 +336,7 @@ impl Target<'_> {
                 }
             }
         }
+        self.bind_ownership(&mut after, !edits.is_empty());
         Ok(Plan {
             patch: FilePatch {
                 path: self.path,

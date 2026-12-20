@@ -46,6 +46,9 @@ pub enum Choice {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ownership {
+    // Older ledgers only bound ownership to the resolved file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
     pub keys: BTreeMap<String, Owner>,
     pub choices: BTreeMap<String, Choice>,
 }

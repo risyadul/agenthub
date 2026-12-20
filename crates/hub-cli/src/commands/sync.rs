@@ -68,7 +68,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                         "To replace the entry named {source}, use --collision {source}=takeover."
                     )
                 };
-                eprintln!("{}: {labels}. Use --collision {source}=rename:ALIAS or --collision {source}=exclude. {hint}",session.adapter.binary());
+                eprintln!("{}: {labels}. Use --collision {source}=rename:ALIAS or --collision {source}=exclude. {hint}",session.adapter.id().name());
             }
         }
         return Ok(2);

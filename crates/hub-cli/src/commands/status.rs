@@ -58,7 +58,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
                 }
             }
             for collision in collisions {
-                println!("{collision}");
+                println!("{}: {collision}", session.adapter.id().name());
             }
             print!("{diff}");
             if plan.unsafe_for_backup() {

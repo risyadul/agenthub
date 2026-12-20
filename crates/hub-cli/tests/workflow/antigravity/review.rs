@@ -262,3 +262,30 @@ fn comment_only_drift_is_previewed_and_rewritten_once() {
     f.run(&["rollback"], 0);
     assert_eq!(strict(&f)["mcpServers"], json!({}));
 }
+
+#[cfg(unix)]
+#[test]
+fn persisted_harness_binding_survives_removing_the_original_link() {
+    use std::os::unix::fs::symlink;
+    let f = fixture();
+    let shared = f.home.path().join("fixture.json");
+    let claude = f.home.path().join(".claude.json");
+    fs::write(&shared, "{}").unwrap();
+    symlink(&shared, &claude).unwrap();
+    enable(&f, "'claude'");
+    configure(
+        &f,
+        "[servers.github]\ncommand='github'\nharnesses=['claude']",
+    );
+    f.run(&["sync"], 0);
+    fs::remove_file(claude).unwrap();
+    fs::create_dir_all(f.target.parent().unwrap()).unwrap();
+    symlink(&shared, &f.target).unwrap();
+    enable(&f, "'antigravity'");
+    let before = fs::read(&shared).unwrap();
+    let state = f.paths.data_dir().join("state.json");
+    let ledger = fs::read(&state).unwrap();
+    f.run(&["sync"], 1);
+    assert_eq!(fs::read(shared).unwrap(), before);
+    assert_eq!(fs::read(state).unwrap(), ledger);
+}

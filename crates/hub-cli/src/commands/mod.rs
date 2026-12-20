@@ -94,6 +94,7 @@ impl<'a> Session<'a> {
         };
         let mut plans = vec![];
         let mut used = BTreeSet::new();
+        let mut routes = BTreeMap::<String, Vec<String>>::new();
         let mut targets = BTreeSet::new();
         let config = Config::parse(
             Kind::Mcp,
@@ -117,18 +118,25 @@ impl<'a> Session<'a> {
             if multiple && !choices.is_empty() {
                 let unresolved = adapter
                     .target(session.path.clone(), &session.entries, &session.ownership)
-                    .sync(desired.clone(), &BTreeMap::new())?
-                    .collisions;
-                for collision in unresolved {
+                    .sync(desired.clone(), &BTreeMap::new())?;
+                let names = hub_core::planner::DisplayNames::new(
+                    &session.entries,
+                    &unresolved.patch,
+                    &unresolved.collisions,
+                );
+                for collision in &unresolved.collisions {
                     let id = collision.source_key();
                     // Multiple live spellings in one target share one source.
                     if selected.contains_key(&id) {
                         continue;
                     }
                     if let Some(choice) = choices.get(&id) {
-                        if !used.insert(id.clone()) {
-                            return Err(Error::InvalidCollision);
-                        }
+                        routes.entry(id.clone()).or_default().push(format!(
+                            "{}: {}",
+                            adapter.id().name(),
+                            names.collision(collision)
+                        ));
+                        used.insert(id.clone());
                         selected.insert(id, choice.clone());
                     }
                 }
@@ -148,6 +156,14 @@ impl<'a> Session<'a> {
             }
             plans.push((session, plan));
         }
+        for matches in routes.values() {
+            if matches.len() > 1 {
+                for label in matches {
+                    eprintln!("{label}");
+                }
+                return Err(Error::InvalidCollision);
+            }
+        }
         if used.len() != choices.len() {
             return Err(Error::InvalidCollision);
         }
@@ -160,6 +176,13 @@ impl<'a> Session<'a> {
         adapter: &'static dyn HarnessAdapter,
     ) -> Result<Self, Error> {
         let path = adapter.target_path(paths)?;
+        // Resolve other harness names even when disabled, without reading
+        // their configuration. An alias must never inherit another ledger.
+        if ADAPTERS.iter().any(|other| {
+            other.id() != adapter.id() && other.target_path(paths).is_ok_and(|p| p == path)
+        }) {
+            return Err(Error::InvalidDestination);
+        }
         let raw = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -175,6 +198,9 @@ impl<'a> Session<'a> {
             adapter.read_snapshot(raw.as_deref())?
         };
         let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
+        if ownership.harness.is_some_and(|id| id != adapter.id()) {
+            return Err(Error::InvalidDestination);
+        }
         Ok(Self {
             paths,
             adapter,
