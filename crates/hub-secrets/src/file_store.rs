@@ -78,6 +78,24 @@ impl<'a> FileSecretStore<'a> {
         .map_err(permissions)
     }
 
+    /// Recheck on every CAS retry. A prior import may have already
+    /// installed the same values, but a different binding is user-owned.
+    pub fn import(&mut self, values: &BTreeMap<String, SecretValue>) -> Result<(), Error> {
+        self.update(|map| {
+            for (key, value) in values {
+                uri::validate(key)?;
+                if map
+                    .get(key)
+                    .is_some_and(|prior| prior.expose() != value.expose())
+                {
+                    return Err(Error::InvalidCollision);
+                }
+                map.insert(key.clone(), SecretValue::new(value.expose())?);
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_many(&mut self, values: &BTreeMap<String, SecretValue>) -> Result<(), Error> {
         self.update(|map| {
             for (key, value) in values {
