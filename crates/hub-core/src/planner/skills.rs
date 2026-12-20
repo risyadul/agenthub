@@ -276,8 +276,23 @@ impl Plan {
             let root = before.roots.get(&id).ok_or(Error::InvalidState)?;
             for (name, link) in links {
                 skills::validate_name(name)?;
-                skills::preflight_parent(&root.join(name))?;
-                link.verify(&root.join(name))?;
+                let destination = root.join(name);
+                skills::preflight_parent(&destination)?;
+                match link.verify(&destination) {
+                    // Missing standalone copies only invalidate their own
+                    // inverse. Do not hide a missing backup, journal, nested
+                    // file, or permission failure behind this classification.
+                    Err(Error::Io(e))
+                        if rollback
+                            && matches!(link.tier, Tier::ManagedCopy { .. })
+                            && e.kind() == std::io::ErrorKind::NotFound
+                            && fs::symlink_metadata(&destination)
+                                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        return Err(Error::SkillConflict)
+                    }
+                    result => result?,
+                }
                 if self.after.links.get(&id).and_then(|m| m.get(name)) != Some(link) {
                     if let Tier::ManagedCopy { hash } = &link.tier {
                         linker::preflight_removal(&root.join(name), hash)?
