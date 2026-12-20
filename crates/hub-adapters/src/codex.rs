@@ -405,14 +405,14 @@ pub(crate) fn disables(
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
 ) -> Result<Option<Vec<u8>>, Error> {
-    disables_with_undo(raw, old, next, &mut vec![])
+    disables_with_undo(raw, old, next, &mut Default::default())
 }
 
 pub(crate) fn disables_with_undo(
     raw: Option<&[u8]>,
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
-    undo: &mut Vec<(usize, String)>,
+    undo: &mut hub_core::skills::ManifestUndo,
 ) -> Result<Option<Vec<u8>>, Error> {
     let doc = document(raw)?;
     let text =
@@ -455,7 +455,8 @@ pub(crate) fn disables_with_undo(
     }
     let separator = removals.first().map(|span| span.start);
     for span in removals.into_iter().rev() {
-        undo.push((span.start, result[span.clone()].to_owned()));
+        undo.insertions
+            .push((span.start, result[span.clone()].to_owned()));
         result.replace_range(span, "")
     }
     let active = !next.tracked_codex_disables.is_empty();
@@ -468,7 +469,7 @@ pub(crate) fn disables_with_undo(
             if let Some(pos) =
                 separator.filter(|&pos| pos == result.len() && result[..pos].ends_with(nl))
             {
-                undo.push((pos - nl.len(), nl.into()));
+                undo.insertions.push((pos - nl.len(), nl.into()));
                 result.replace_range(pos - nl.len()..pos, "");
             }
         }
@@ -492,6 +493,7 @@ pub(crate) fn disables_with_undo(
             .get(name)
             .and_then(|slot| rules?.get(*slot)?.span())
             .map(|s| s.start);
+        let initial = result.len();
         if let Some(start) = at {
             result.insert_str(start, &block(name));
         } else {
@@ -501,6 +503,8 @@ pub(crate) fn disables_with_undo(
             }
             result.push_str(&block(name));
         }
+        undo.deletions
+            .push((at.unwrap_or(initial), result.len() - initial));
     }
     let final_doc = document(Some(result.as_bytes()))?;
     if next.codex_slots.is_empty() && active {

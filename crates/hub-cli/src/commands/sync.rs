@@ -100,9 +100,10 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         actions.push((session, action));
     }
     let skill_changes = skills.after != store.ledger.skills;
-    let changed = skill_changes || actions
-        .iter()
-        .any(|(_, action)| !matches!(action, Action::Clean));
+    let changed = skill_changes
+        || actions
+            .iter()
+            .any(|(_, action)| !matches!(action, Action::Clean));
     if dry {
         return Ok(if changed { 2 } else { 0 });
     }

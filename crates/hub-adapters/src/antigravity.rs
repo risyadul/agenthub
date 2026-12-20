@@ -165,14 +165,14 @@ pub(crate) fn exclusions(
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
 ) -> Result<Option<Vec<u8>>, Error> {
-    exclusions_with_undo(raw, old, next, &mut vec![])
+    exclusions_with_undo(raw, old, next, &mut Default::default())
 }
 
 pub(crate) fn exclusions_with_undo(
     raw: Option<&[u8]>,
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
-    undo: &mut Vec<(usize, String)>,
+    undo: &mut hub_core::skills::ManifestUndo,
 ) -> Result<Option<Vec<u8>>, Error> {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
@@ -246,7 +246,7 @@ pub(crate) fn exclusions_with_undo(
         };
         // The span contains one verified owned JSON string, a comma if
         // present, and only the intervening JSON whitespace.
-        undo.push((
+        undo.insertions.push((
             base - bytes.as_ptr() as usize + removed.start,
             array[removed.clone()].to_owned(),
         ));
@@ -263,16 +263,26 @@ pub(crate) fn exclusions_with_undo(
             .unwrap_or(kept)
             .min(kept);
         let value = format!("\"{name}\"");
+        let start;
+        let initial = array.len();
         if slot < kept {
             let tokens: Vec<&RawValue> =
                 serde_json::from_str(&array).map_err(|_| Error::UnsupportedTargetShape)?;
             let at = tokens[slot].get().as_ptr() as usize - array.as_ptr() as usize;
+            start = at;
             array.insert_str(at, &format!("{value},"));
         } else {
+            start = initial - 1;
             if kept != 0 {
                 array.insert(array.len() - 1, ',');
             }
             array.insert_str(array.len() - 1, &value);
+        }
+        if exclude.is_some() {
+            undo.deletions.push((
+                base - bytes.as_ptr() as usize + start,
+                array.len() - initial,
+            ));
         }
         kept += 1;
     }
@@ -292,25 +302,32 @@ pub(crate) fn exclusions_with_undo(
         let start = v.get().as_ptr() as usize - bytes.as_ptr() as usize;
         let end = start + v.get().len();
         if old.created_exclude && kept == 0 && text[..start].ends_with("\"exclude\":") {
-            // A generated field is handled by the normal field inverse.
-            undo.clear();
+            // The array now holds no unmanaged tokens. Record the empty
+            // field and the delimiter from whichever side supplied it.
+            text.replace_range(start..end, &array);
+            let end = start + array.len();
             let key = start - "\"exclude\":".len();
             let prefix = text[..key].trim_end();
             let tail = text[end..].trim_start();
-            if prefix.ends_with(',') {
-                text.replace_range(prefix.len() - 1..end, "");
+            let span = if prefix.ends_with(',') {
+                prefix.len() - 1..end
             } else if tail.starts_with(',') {
-                text.replace_range(key..text.len() - tail.len() + 1, "");
+                key..text.len() - tail.len() + 1
             } else {
-                text.replace_range(key..end, "");
-            }
+                key..end
+            };
+            undo.insertions
+                .push((span.start, text[span.clone()].to_owned()));
+            text.replace_range(span, "");
         } else {
             text.replace_range(start..end, &array)
         }
     } else {
         let at = text.rfind('}').ok_or(Error::UnsupportedTargetShape)?;
         let separator = if fields.is_empty() { "" } else { "," };
-        text.insert_str(at, &format!("{separator}\"exclude\":{array}"));
+        let field = format!("{separator}\"exclude\":{array}");
+        undo.deletions.push((at, field.len()));
+        text.insert_str(at, &field);
     }
     json::document(text.as_bytes(), false)?;
     Ok(if old.created_gemini_file && text == "{}" {

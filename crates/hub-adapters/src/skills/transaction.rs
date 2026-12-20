@@ -116,15 +116,14 @@ impl Step<'_> {
                 if let Some(layout) = undo.filter(|u| u.after == fingerprint(raw)) {
                     // The semantic renderer above still validates ownership.
                     // Use offsets only against the exact recorded image.
-                    let original = reinsert(raw, &layout.insertions)?;
+                    let original = restore_manifest(*id, raw, layout)?;
                     let mut check = old.clone();
-                    if fingerprint(Some(&original)) != layout.before
-                        || render(Some(&original), new, &mut check)?.as_deref() != raw
+                    if render(original.as_deref(), new, &mut check)?.as_deref() != raw
                         || check != *old
                     {
                         return Err(Error::SkillConflict);
                     }
-                    return Ok(Some(original));
+                    return Ok(original);
                 }
                 Ok(result)
             }
@@ -423,15 +422,37 @@ impl Run<'_> {
     }
 }
 
-fn reinsert(raw: Option<&[u8]>, insertions: &[(usize, String)]) -> Result<Vec<u8>, Error> {
-    let mut bytes = raw.unwrap_or_default().to_vec();
-    for (offset, part) in insertions.iter().rev() {
+fn restore_manifest(
+    id: HarnessId,
+    raw: Option<&[u8]>,
+    layout: &ManifestUndo,
+) -> Result<Option<Vec<u8>>, Error> {
+    let empty: &[u8] = if id == Antigravity { b"{}" } else { b"" };
+    let mut bytes = raw.unwrap_or(empty).to_vec();
+    // Both renderers remove spans first and then add generated syntax.
+    // Undo in reverse edit order so each offset addresses its own image.
+    for &(offset, len) in layout.deletions.iter().rev() {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(Error::SkillConflict)?;
+        bytes.drain(offset..end);
+    }
+    for (offset, part) in layout.insertions.iter().rev() {
         if *offset > bytes.len() {
             return Err(Error::SkillConflict);
         }
         bytes.splice(*offset..*offset, part.bytes());
     }
-    Ok(bytes)
+    let restored = if layout.before.is_none() && bytes == empty {
+        None
+    } else {
+        Some(bytes)
+    };
+    if fingerprint(restored.as_deref()) != layout.before {
+        return Err(Error::SkillConflict);
+    }
+    Ok(restored)
 }
 
 /// Capture the removal-time positions, which can differ from the original
@@ -440,28 +461,24 @@ pub fn change(before: State, after: State) -> Result<Change, Error> {
     let mut undo = BTreeMap::new();
     for (id, path, _) in manifests(&before, &after) {
         let raw = read(path)?;
-        let mut insertions = vec![];
+        let mut layout = ManifestUndo::default();
         let mut projected = after.clone();
         let render = match id {
             Codex => codex::disables_with_undo,
             Antigravity => antigravity::exclusions_with_undo,
             _ => return Err(Error::InvalidState),
         };
-        let output = render(raw.as_deref(), &before, &mut projected, &mut insertions)?;
+        let output = render(raw.as_deref(), &before, &mut projected, &mut layout)?;
         if projected != after {
             return Err(Error::ConcurrentWrite);
         }
-        if !insertions.is_empty()
-            && reinsert(output.as_deref(), &insertions).ok().as_ref() == raw.as_ref()
-        {
-            undo.insert(
-                id,
-                ManifestUndo {
-                    before: fingerprint(raw.as_deref()),
-                    after: fingerprint(output.as_deref()),
-                    insertions,
-                },
-            );
+        if output != raw {
+            layout.before = fingerprint(raw.as_deref());
+            layout.after = fingerprint(output.as_deref());
+            if restore_manifest(id, output.as_deref(), &layout)? != raw {
+                return Err(Error::SkillConflict);
+            }
+            undo.insert(id, layout);
         }
     }
     Ok(Change {
@@ -497,6 +514,11 @@ pub fn commit(
         }
         let raw = read(action.path())?;
         let expected = action.render(paths, old, next, raw.as_deref())?;
+        if matches!(action, Step::Manifest(..))
+            && action.render(paths, next, old, expected.as_deref())? != raw
+        {
+            return Err(Error::SkillConflict);
+        }
         files.insert(
             action.path().to_owned(),
             [

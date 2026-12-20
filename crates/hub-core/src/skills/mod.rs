@@ -101,12 +101,15 @@ impl State {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct ManifestUndo {
     pub before: Option<String>,
     pub after: Option<String>,
     // Byte positions and removed generated syntax only (including separators).
     pub insertions: Vec<(usize, String)>,
+    // Generated additions need only offsets and lengths to undo.
+    #[serde(default)]
+    pub deletions: Vec<(usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize)]
