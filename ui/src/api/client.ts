@@ -1,0 +1,56 @@
+import type { Doctor, Exchange, Overview, Session, Tab } from './generated'
+
+const storageKey = 'agenthub.session'
+export const hasSession = () => !!sessionStorage.getItem(storageKey)
+
+async function request(path: string, body?: Exchange | Tab) {
+  const token = sessionStorage.getItem(storageKey)
+  const response = await fetch('/api/v1/' + path, {
+    method: body ? 'POST' : 'GET',
+    credentials: 'omit',
+    redirect: 'error',
+    keepalive: path === 'auth/close',
+    headers: {
+      ...(body && { 'Content-Type': 'application/json' }),
+      ...(token && path !== 'auth/exchange' && { Authorization: 'Bearer ' + token }),
+    },
+    body: JSON.stringify(body),
+  })
+  if (response.status === 401 && token === sessionStorage.getItem(storageKey))
+    sessionStorage.removeItem(storageKey)
+  if (!response.ok) throw new Error('Request failed')
+  return response
+}
+
+export async function exchange(nonce: string) {
+  const session: Session = await (await request('auth/exchange', { nonce })).json()
+  sessionStorage.setItem(storageKey, session.session_token)
+}
+
+export async function overview(): Promise<Overview> {
+  return (await request('overview')).json()
+}
+
+export async function doctor(): Promise<Doctor> {
+  return (await request('doctor')).json()
+}
+
+export function registerTab(disconnected: () => void) {
+  // A reload can race its predecessor's keepalive request. Give each
+  // document a distinct ID, including tabs that share a storage snapshot.
+  const tab = { tab_id: crypto.randomUUID() }
+  const beat = () => void request('auth/heartbeat', tab).catch(disconnected)
+  const close = () => void request('auth/close', tab).catch(() => {})
+  const restore = (event: PageTransitionEvent) => {
+    if (event.persisted) beat()
+  }
+  beat()
+  const timer = setInterval(beat, 30_000)
+  window.addEventListener('pagehide', close)
+  window.addEventListener('pageshow', restore)
+  return () => {
+    clearInterval(timer)
+    window.removeEventListener('pagehide', close)
+    window.removeEventListener('pageshow', restore)
+  }
+}

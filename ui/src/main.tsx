@@ -1,0 +1,93 @@
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Brand } from './Art'
+import { Dashboard } from './Overview'
+import { exchange, hasSession, overview, registerTab } from './api/client'
+import type { Overview } from './api/generated'
+import './index.css'
+
+const nonce = new URLSearchParams(location.hash.slice(1)).get('nonce')
+if (location.hash) history.replaceState(null, '', location.pathname + location.search)
+
+function App() {
+  const [dark, setDark] = useState(() => sessionStorage.getItem('theme') === 'dark')
+  const [data, setData] = useState<Overview>()
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(true)
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle('dark', dark)
+    sessionStorage.setItem('theme', dark ? 'dark' : 'light')
+  }, [dark])
+
+  async function load(code?: string | null) {
+    setBusy(true)
+    setMessage('')
+    try {
+      if (code) await exchange(code.trim())
+      if (hasSession()) setData(await overview())
+    } catch {
+      setData(undefined)
+      setMessage(
+        hasSession()
+          ? 'Could not read the configuration. Run agenthub doctor, then try again.'
+          : 'The code is invalid or expired. Request a fresh code.',
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+  useEffect(() => {
+    void load(nonce)
+  }, [])
+  const connected = !!data
+  useEffect(() => {
+    if (connected)
+      return registerTab(() => {
+        setMessage('Disconnected. Run agenthub ui to reconnect.')
+        setData(undefined)
+      })
+  }, [connected])
+  if (data)
+    return (
+      <Dashboard
+        data={data}
+        dark={dark}
+        toggle={() => setDark(!dark)}
+        refresh={() => void load()}
+      />
+    )
+  return (
+    <main className="connect panel">
+      <Brand />
+      <h1>Connect this tab</h1>
+      {message && <p role="alert">{message}</p>}
+      {busy ? (
+        <p>Connecting…</p>
+      ) : hasSession() ? (
+        <Button className="primary" onClick={() => void load()}>
+          Retry
+        </Button>
+      ) : (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            void load(String(new FormData(event.currentTarget).get('code')))
+          }}
+        >
+          <p>
+            Run <code>agenthub ui --print-token</code> in your terminal. Paste the code within 30
+            seconds.
+          </p>
+          <label htmlFor="code">One-time code</label>
+          <Input id="code" name="code" type="password" autoComplete="off" required />
+          <Button className="primary" type="submit">
+            Connect
+          </Button>
+        </form>
+      )}
+    </main>
+  )
+}
+createRoot(document.getElementById('root')!).render(<App />)
