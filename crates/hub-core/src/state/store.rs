@@ -11,7 +11,7 @@ use serde::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::BufReader,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -69,10 +69,25 @@ struct JournalTarget {
     path: PathBuf,
 }
 
-fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeader<F>, Error> {
+// Bound allocations even when an embedded ID, path or map key is hostile.
+// The extra byte detects growth after stat, including trailing whitespace.
+const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_journal<T: DeserializeOwned>(file: &fs::File) -> Result<T, Error> {
     platform::verify_private(file)?;
-    let header: JournalHeader<F> =
-        serde_json::from_reader(BufReader::new(file)).map_err(|_| Error::InvalidState)?;
+    if file.metadata()?.len() > MAX_JOURNAL_BYTES {
+        return Err(Error::JournalTooLarge);
+    }
+    let mut input = BufReader::new(file.take(MAX_JOURNAL_BYTES + 1));
+    let value = serde_json::from_reader(&mut input).map_err(|_| Error::InvalidState)?;
+    if input.get_ref().limit() == 0 {
+        return Err(Error::JournalTooLarge);
+    }
+    Ok(value)
+}
+
+fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeader<F>, Error> {
+    let header: JournalHeader<F> = read_journal(file)?;
     if header.tx_id != tx {
         return Err(Error::InvalidState);
     }
@@ -426,18 +441,26 @@ impl<'a> Store<'a> {
 
     pub fn record(&self, journal: &Journal) -> Result<(), Error> {
         journal.validate()?;
+        let bytes = serde_json::to_vec_pretty(journal).map_err(|_| Error::InvalidState)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(Error::JournalTooLarge);
+        }
         self.paths.create_backups()?;
         CasFileWriter::update_data(self.paths, &journal_path(&journal.tx_id)?, |old| {
             if old.is_some() {
                 return Err(Error::ConcurrentWrite);
             }
-            serde_json::to_vec_pretty(journal).map_err(|_| Error::InvalidState)
+            Ok(bytes.clone())
         })
     }
 
     pub fn journal(&self, tx: &str) -> Result<Journal, Error> {
-        let raw = read(self.paths, &journal_path(tx)?)?.ok_or(Error::UnknownTransaction)?;
-        let journal: Journal = serde_json::from_slice(&raw).map_err(|_| Error::InvalidState)?;
+        let path = self.paths.runtime_destination(&journal_path(tx)?)?;
+        if !path.try_exists()? {
+            return Err(Error::UnknownTransaction);
+        }
+        let file = platform::open_target(&path, false)?;
+        let journal: Journal = read_journal(&file)?;
         if journal.tx_id != tx {
             return Err(Error::InvalidState);
         }
