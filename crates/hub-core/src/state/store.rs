@@ -251,6 +251,21 @@ impl<'a> Store<'a> {
         Self::load(paths, ProcessLock::try_lock(paths)?)
     }
 
+    /// A fresh configuration can be previewed without creating process.lock.
+    /// Never interpret an existing ledger without its corresponding lock.
+    pub fn try_preview(paths: &'a HostPaths) -> Result<Option<Self>, Error> {
+        paths.check_secret_paths()?;
+        if let Some(lock) = ProcessLock::try_existing(paths)? {
+            return Self::load(paths, lock).map(Some);
+        }
+        for file in ["state.json", "applied-mcp.json"] {
+            if paths.runtime_destination(Path::new(file))?.try_exists()? {
+                return Err(Error::LockBusy);
+            }
+        }
+        Ok(None)
+    }
+
     fn load(paths: &'a HostPaths, lock: ProcessLock) -> Result<Self, Error> {
         let original = read(paths, Path::new("state.json"))?;
         let mut ledger: Ledger = original

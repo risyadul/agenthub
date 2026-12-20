@@ -96,6 +96,41 @@ fn detach(
     let mut store = Store::open(paths)?;
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
+    execute(
+        paths,
+        store,
+        Options {
+            server,
+            policy,
+            inherit,
+            copy,
+            dry: false,
+        },
+        &mut Default::default(),
+    )
+}
+
+pub(super) struct Options<'a> {
+    pub server: Option<&'a str>,
+    pub policy: Policy,
+    pub inherit: bool,
+    pub copy: bool,
+    pub dry: bool,
+}
+
+pub(super) fn execute(
+    paths: &HostPaths,
+    mut store: Store<'_>,
+    options: Options<'_>,
+    report: &mut hub_server::dto::Review,
+) -> Result<u8, Error> {
+    let Options {
+        server,
+        policy,
+        inherit,
+        copy,
+        dry,
+    } = options;
     let mut snapshot = store.applied_snapshot()?;
     let mut versions = Default::default();
     let mut actions = vec![];
@@ -153,7 +188,11 @@ fn detach(
                 && !inherit;
             let entry = native(id, live, &spec, policy, inherit, |uri| {
                 sensitive = true;
-                stored(&files, uri)
+                if dry {
+                    Ok(PLACEHOLDER.into())
+                } else {
+                    stored(&files, uri)
+                }
             })?;
             session.runtime_before.insert(key.clone(), spec);
             patch.after.keys.remove(key);
@@ -188,7 +227,9 @@ fn detach(
             }
         }
         adapter.check_managed(&patch)?;
-        session.check_version(&patch, &mut versions)?;
+        if !dry {
+            session.check_version(&patch, &mut versions)?;
+        }
         let mut install = Install::new(sensitive);
         if sensitive && id == HarnessId::Codex {
             let mut masked = patch.clone();
@@ -200,6 +241,11 @@ fn detach(
         } else if !patch.edits.is_empty() {
             adapter.prepare_patch(session.raw.as_deref(), &mut patch)?;
         }
+        let mut row = super::review::summary(&session, &patch, !dry);
+        if dry {
+            super::review::project(&mut row, &patch, true)?;
+        }
+        report.harnesses.push(row);
         let mut history = patch.clone();
         let mut hashes = BTreeMap::new();
         for (key, edit) in &mut history.edits {
@@ -225,6 +271,12 @@ fn detach(
     } else {
         None
     };
+    if manual {
+        report.notices.push("Antigravity does not expand variables. Replace <SET_IN_MCP_CONFIG> manually before use.".into());
+    }
+    if dry {
+        return Ok(0);
+    }
     if warn {
         environment_warning();
     }
@@ -245,6 +297,7 @@ fn detach(
     super::recover_preparation(paths, &mut store)?;
     for (session, patch, prepared) in actions {
         let journal = store.record_prepared(prepared)?;
+        report.transactions.push(journal.tx_id.clone());
         session.commit(
             &mut store,
             &journal.tx_id,
@@ -270,6 +323,7 @@ fn detach(
     if let Some(prepared) = skills {
         let journal = store.record_prepared(prepared)?;
         hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
+        report.transactions.push(journal.tx_id.clone());
         println!("Detached managed skills in transaction {}.", journal.tx_id);
     }
     super::prune(paths, &mut store)?;

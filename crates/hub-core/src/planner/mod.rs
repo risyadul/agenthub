@@ -447,7 +447,11 @@ impl DisplayNames {
 
     pub fn json_diff(&self, before: &Entries, after: &Entries, name: &str) -> String {
         let render = |entries| format!("{:#}\n", self.preview(entries));
-        similar::TextDiff::from_lines(&render(before), &render(after))
+        Self::unified(&render(before), &render(after), name)
+    }
+
+    pub fn unified(before: &str, after: &str, name: &str) -> String {
+        similar::TextDiff::from_lines(before, after)
             .unified_diff()
             .context_radius(10)
             .header(name, name)

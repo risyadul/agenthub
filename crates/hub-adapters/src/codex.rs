@@ -15,6 +15,26 @@ mod patch;
 
 pub struct CodexAdapter;
 
+/// Serialize an already redacted MCP projection without copying comments or
+/// decorations from the original TOML document.
+pub fn preview_toml(preview: &Value) -> Result<String, Error> {
+    let mut doc = toml_edit::DocumentMut::new();
+    let mut servers = toml_edit::Table::new();
+    servers.set_implicit(true);
+    for (id, entry) in preview["mcpServers"]
+        .as_object()
+        .ok_or(Error::InvalidState)?
+    {
+        let mut table = toml_edit::Table::new();
+        for (field, value) in entry.as_object().ok_or(Error::InvalidState)? {
+            table.insert(field, Item::Value(patch::encode(value)?));
+        }
+        servers.insert(id, Item::Table(table));
+    }
+    doc.insert("mcp_servers", Item::Table(servers));
+    Ok(doc.to_string())
+}
+
 fn document(raw: Option<&[u8]>) -> Result<Document<&str>, Error> {
     let text =
         std::str::from_utf8(raw.unwrap_or_default()).map_err(|_| Error::UnsupportedTargetShape)?;

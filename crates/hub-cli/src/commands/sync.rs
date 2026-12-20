@@ -44,6 +44,16 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
     let plans = Session::plans(paths, &mut store, &choices)?;
+    execute(paths, store, plans, dry, &mut Default::default())
+}
+
+pub(super) fn execute(
+    paths: &HostPaths,
+    mut store: Store<'_>,
+    plans: Vec<(Session<'_>, hub_core::planner::Plan)>,
+    dry: bool,
+    report: &mut hub_server::dto::Review,
+) -> Result<u8, Error> {
     let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
     let mut skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
     for notice in &skills.notices {
@@ -220,6 +230,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                     .as_ref()
                     .map_or(&journal.files[0], |(patch, _)| patch);
                 session.commit(&mut store, &journal.tx_id, false, live, reload)?;
+                report.transactions.push(journal.tx_id.clone());
                 println!("Applied transaction {}", journal.tx_id);
             }
         }
@@ -227,6 +238,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     if let Some(prepared) = prepared_skill {
         let journal = store.record_prepared(prepared)?;
         hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
+        report.transactions.push(journal.tx_id.clone());
         println!("Applied skill transaction {}", journal.tx_id);
     }
     if let Some(snapshot) = publish {

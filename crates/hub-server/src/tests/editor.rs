@@ -38,6 +38,11 @@ async fn editor_authorization_and_busy_lock_matrix() {
     let app = session(&home);
     let lock = ProcessLock::lock(&app.paths).unwrap();
     for (method, path, body) in [
+        ("POST", "sync/preview", json!({})),
+        ("POST", "sync/apply", json!({"confirmed":true})),
+        ("POST", "sync/rollback", json!({"confirmed":true})),
+        ("POST", "eject", json!({"dry_run":true})),
+        ("POST", "eject", json!({"dry_run":false,"confirmed":true})),
         ("GET", "mcp", Value::Null),
         ("GET", "skills", Value::Null),
         ("GET", "adopt", Value::Null),
@@ -289,4 +294,31 @@ async fn preview_rejects_insecure_config_before_any_credential_write() {
     fs::set_permissions(app.paths.config_dir(), fs::Permissions::from_mode(0o755)).unwrap();
     check(&app, req("POST", "mcp?preview", command("-y")), 422).await;
     assert!(!app.paths.data_dir().join("process.lock").exists());
+}
+
+#[tokio::test]
+async fn require_explicit_confirmations_before_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    for (path, body) in [
+        ("sync/apply", json!({})),
+        ("sync/rollback", json!({"confirmed":false})),
+        ("eject", json!({"dry_run":false})),
+        ("eject", json!({"confirmed":true})),
+    ] {
+        check(&app, req("POST", path, body), 400).await;
+    }
+    for path in ["sync/rollback", "eject"] {
+        let mut body = json!({"confirmed":true,"confirm_plaintext":true});
+        if path == "eject" {
+            body["dry_run"] = false.into();
+        }
+        check(&app, req("POST", path, body.clone()), 400).await;
+        body["secrets_policy"] = "materialize-plaintext".into();
+        body["confirm_plaintext"] = false.into();
+        check(&app, req("POST", path, body.clone()), 400).await;
+        body["confirm_plaintext"] = true.into();
+        let response = check(&app, req("POST", path, body), 200).await;
+        assert!(response.contains("rotate") && response.contains("backups"));
+    }
 }

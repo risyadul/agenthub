@@ -1,8 +1,10 @@
 mod adopt;
+mod eject;
 mod mcp;
 pub(crate) mod overview;
 mod secrets;
 mod skills;
+mod sync;
 
 use crate::App;
 use axum::{
@@ -19,6 +21,10 @@ use toml_edit::{Array, Item, TableLike};
 
 pub(super) fn editor() -> Router<App> {
     Router::new()
+        .route("/api/v1/sync/preview", post(sync::preview))
+        .route("/api/v1/sync/apply", post(sync::apply))
+        .route("/api/v1/sync/rollback", post(sync::rollback))
+        .route("/api/v1/eject", post(eject::run))
         .route(
             "/api/v1/mcp",
             get(mcp::list)

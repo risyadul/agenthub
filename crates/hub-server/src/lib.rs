@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+pub type Transactions = fn(&HostPaths, dto::Operation) -> Result<dto::Review, Error>;
 pub type Adopter = fn(&HostPaths, Option<dto::Adoption>) -> Result<hub_core::adopt::Preview, Error>;
 pub type OverviewReader = fn(&HostPaths) -> Result<dto::Overview, Error>;
 
@@ -40,6 +41,7 @@ struct App {
     auth: Arc<Mutex<security::Auth>>,
     overview: OverviewReader,
     adopt: Adopter,
+    transactions: Transactions,
 }
 
 #[cfg(not(feature = "headless-no-ui"))]
@@ -87,11 +89,12 @@ pub fn run(
     options: Options,
     overview: OverviewReader,
     adopt: Adopter,
+    transactions: Transactions,
 ) -> Result<(), Error> {
     if cfg!(feature = "headless-no-ui") {
         return Err(std::io::Error::other("This build does not include the dashboard").into());
     }
-    tokio::runtime::Runtime::new()?.block_on(serve(paths, options, overview, adopt))
+    tokio::runtime::Runtime::new()?.block_on(serve(paths, options, overview, adopt, transactions))
 }
 
 async fn serve(
@@ -99,6 +102,7 @@ async fn serve(
     options: Options,
     overview: OverviewReader,
     adopt: Adopter,
+    transactions: Transactions,
 ) -> Result<(), Error> {
     let run = paths.data_dir().join("run");
     let open = options.browser.as_deref() != Some("none");
@@ -123,6 +127,7 @@ async fn serve(
         auth: Arc::new(Mutex::new(security::Auth::new(options.idle))),
         overview,
         adopt,
+        transactions,
     };
     let mut instance = rendezvous::Instance::publish(&app)?;
     let launch = browser::issue(&app, open)?;

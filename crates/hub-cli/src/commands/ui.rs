@@ -76,6 +76,7 @@ pub fn run(paths: HostPaths, args: &ArgMatches) -> Result<u8, Error> {
         Options { browser, idle },
         overview,
         super::adopt::dashboard,
+        super::review::dashboard,
     )?;
     Ok(0)
 }

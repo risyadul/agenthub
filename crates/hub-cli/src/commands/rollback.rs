@@ -78,11 +78,22 @@ fn execute(
         println!("Pruned {count} transactions.");
         return Ok(0);
     }
+    restore(paths, store, tx, materialize, &mut Default::default())
+}
+
+pub(super) fn restore(
+    paths: &HostPaths,
+    mut store: Store<'_>,
+    tx: Option<String>,
+    materialize: Option<bool>,
+    report: &mut hub_server::dto::Review,
+) -> Result<u8, Error> {
     let active = &store.ledger.active;
     let tx = tx
         .or_else(|| active.last().cloned())
         .filter(|id| active.contains(id))
         .ok_or(Error::UnknownTransaction)?;
+    report.transactions.push(tx.clone());
     let journal = store.journal(&tx)?;
     if let Some(change) = &journal.skills {
         if materialize.is_some() {
@@ -194,6 +205,9 @@ fn execute(
     if materialize.is_some() {
         session.preflight_plaintext()?;
     }
+    report
+        .harnesses
+        .push(super::review::summary(&session, &plan.patch, true));
     session.commit(&mut store, &tx, true, &plan.patch, plan.reload)?;
     println!("Rolled back transaction {tx}");
     Ok(0)
