@@ -46,6 +46,10 @@ pub enum Error {
     LockBusy,
     #[error("file kept changing during update")]
     ConcurrentWrite,
+    #[error("install outcome is uncertain. Run status to check recovery")]
+    InstallUncertain(#[source] Box<Error>),
+    #[error("transaction {0} requires recovery. Inspect the target and journal, then use rollback --tx {0} --recover applied or --recover aborted to confirm the install outcome")]
+    RecoveryRequired(String),
     #[error("replacement content did not survive verification")]
     VerificationFailed,
     #[error(transparent)]

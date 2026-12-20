@@ -81,8 +81,8 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    /// Write intent before replacing the target. The next lock holder can
-    /// finish the ledger commit if the process died just after replacement.
+    /// Persist both images before replacement. Only unambiguous transitions
+    /// of already owned keys can be completed automatically after a crash.
     pub fn begin(
         &mut self,
         tx: &str,
@@ -98,6 +98,16 @@ impl<'a> Store<'a> {
             rollback,
             path: patch.path.clone(),
             after: patch.after.clone(),
+            previous: patch
+                .edits
+                .iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        e.previous.as_ref().map(|v| canonical_hash(v, mutable)),
+                    )
+                })
+                .collect(),
             expected: patch
                 .edits
                 .iter()
@@ -122,14 +132,47 @@ impl<'a> Store<'a> {
         let Some(pending) = self.ledger.pending.as_ref() else {
             return Ok(());
         };
+        crate::config::validate_id(&pending.tx_id).map_err(|_| Error::InvalidState)?;
         if pending.path != path {
             return Err(Error::PathChanged);
         }
-        let applied = pending
-            .expected
-            .iter()
-            .all(|(k, hash)| entries.get(k).map(|v| canonical_hash(v, mutable)) == *hash);
-        self.finish(applied, persist)
+        let matches = |(key, hash): (&String, &Option<String>)| {
+            entries.get(key).map(|v| canonical_hash(v, mutable)) == *hash
+                && !entries
+                    .keys()
+                    .any(|k| k != key && k.eq_ignore_ascii_case(key))
+        };
+        let complete = pending.previous.keys().eq(pending.expected.keys());
+        let before = complete && pending.previous.iter().all(matches);
+        let after = complete && pending.expected.iter().all(matches);
+        let ownership = self.ledger.targets.get(path);
+        let first_claim = pending.expected.iter().any(|(key, value)| {
+            value.is_some() && !ownership.is_some_and(|o| o.keys.contains_key(key))
+        });
+        // The same bytes may be another writer's work. A mixed result,
+        // identical takeover, or unknown first claim needs confirmation.
+        match (before, after) {
+            (true, false) => self.finish(false, persist),
+            (false, true) if !first_claim => self.finish(true, persist),
+            _ => Err(Error::RecoveryRequired(pending.tx_id.clone())),
+        }
+    }
+
+    /// Explicit confirmation changes only the ledger, never live entries.
+    pub fn confirm(&mut self, path: &Path, tx: &str, applied: bool) -> Result<(), Error> {
+        let pending = self
+            .ledger
+            .pending
+            .as_ref()
+            .ok_or(Error::UnknownTransaction)?;
+        if pending.tx_id != tx || pending.path != path {
+            return Err(Error::UnknownTransaction);
+        }
+        let journal = self.journal(tx)?;
+        if !matches!(journal.files.as_slice(), [file] if file.path == path) {
+            return Err(Error::InvalidState);
+        }
+        self.finish(applied, true)
     }
 
     pub fn finish(&mut self, applied: bool, persist: bool) -> Result<(), Error> {
@@ -139,11 +182,36 @@ impl<'a> Store<'a> {
             if pending.rollback {
                 self.ledger.active.retain(|id| *id != pending.tx_id);
             } else {
-                self.ledger.active.push(pending.tx_id);
+                self.ledger.active.push(pending.tx_id.clone());
             }
         }
         if persist {
             self.save()?;
+            if !applied && !pending.rollback {
+                self.discard_attempt(&pending.tx_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn discard_attempt(&self, tx: &str) -> Result<(), Error> {
+        if self.ledger.active.iter().any(|id| id == tx) {
+            return Err(Error::InvalidState);
+        }
+        let path = self.paths.runtime_destination(&journal_path(tx)?)?;
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let dir = path.parent().ok_or(Error::InvalidDestination)?;
+        let name = path.file_name().ok_or(Error::InvalidDestination)?;
+        let parent = platform::Parent::pin(dir)?;
+        let file = parent.target(name, false)?;
+        platform::verify_private(&file)?;
+        let id = platform::file_identity(&file)?;
+        self.journal(tx)?;
+        parent.verify(dir)?;
+        if !parent.remove(name, id)? {
+            return Err(Error::PathChanged);
         }
         Ok(())
     }
@@ -206,7 +274,15 @@ impl<'a> Store<'a> {
                 .as_secs();
             journals.push((created.min(modified), tx.to_owned(), name, id));
         }
-        journals.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+        // A crash between journal creation and begin, or between ledger
+        // cleanup and unlink, must never evict a usable inverse.
+        journals.sort_by(|a, b| {
+            (self.ledger.active.contains(&b.1), b.0, &b.1).cmp(&(
+                self.ledger.active.contains(&a.1),
+                a.0,
+                &a.1,
+            ))
+        });
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::InvalidState)?
@@ -239,21 +315,34 @@ impl<'a> Store<'a> {
 mod tests {
     use super::*;
     #[test]
-    fn pending_intent_recovers_only_if_replacement_landed() {
+    fn interrupted_owned_update_recovers_from_distinct_images() {
         use crate::state::{Edit, HarnessId, Ownership};
         let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
         let path = temp.path().join(".claude.json");
         let new = serde_json::json!({"command":"fixture"});
+        let old = serde_json::json!({"command":"old"});
+        let mut owner = Ownership::default();
+        owner.keys.insert(
+            "demo".into(),
+            crate::state::Owner {
+                sha256: canonical_hash(&old, &[]),
+                last_tx: "old".into(),
+            },
+        );
+        let mut store = Store::open(&paths).unwrap();
+        store.ledger.targets.insert(path.clone(), owner.clone());
+        store.save().unwrap();
+        drop(store);
         let patch = FilePatch {
             harness: HarnessId::Claude,
             path: path.clone(),
-            before: Ownership::default(),
-            after: Ownership::default(),
+            before: owner.clone(),
+            after: owner,
             edits: [(
                 "demo".to_string(),
                 Edit {
-                    previous: None,
+                    previous: Some(old.clone()),
                     new: Some(new.clone()),
                     secret_refs: vec![],
                 },
@@ -268,7 +357,7 @@ mod tests {
             let entries = if applied {
                 Entries::from([("demo".into(), new.clone())])
             } else {
-                Entries::new()
+                Entries::from([("demo".into(), old.clone())])
             };
             Store::open(&paths)
                 .unwrap()

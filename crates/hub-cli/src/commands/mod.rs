@@ -108,9 +108,12 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let mutable = self.adapter.capabilities().app_mutable_subfields;
         self.store.begin(tx, rollback, patch, mutable)?;
-        // On an ambiguous failure the next session resolves the pending
-        // intent against the live target, under the same process lock.
-        self.adapter.apply(self.paths, self.store.lock(), patch)?;
+        if let Err(error) = self.adapter.apply(self.paths, self.store.lock(), patch) {
+            if !matches!(error, Error::InstallUncertain(_)) {
+                self.store.finish(false, true)?;
+            }
+            return Err(error);
+        }
         self.store.finish(true, true)?;
         if !patch.edits.is_empty() {
             match reload {

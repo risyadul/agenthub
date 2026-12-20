@@ -590,3 +590,240 @@ fn r1_clean_sync_sweeps_only_stale_private_siblings() {
         assert!(sibling(3).is_symlink());
     }
 }
+
+fn ledger(f: &Fixture) -> Value {
+    serde_json::from_slice(&fs::read(f.paths.data_dir().join("state.json")).unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+fn lose_first_sync(f: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    f.configure("command='fixture'");
+    let bin = f.home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let probe = bin.join("claude");
+    fs::write(
+        &probe,
+        r#"#!/bin/sh
+umask 077
+echo '{"mcpServers":{"demo":{"command":"fixture"}}}' > .claude.json
+echo '2.0.0'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(f.run(&["sync"], 1).contains("changing"));
+    fs::remove_file(probe).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_losing_cas_cannot_claim_an_equal_external_entry() {
+    let f = Fixture::new();
+    lose_first_sync(&f);
+    let before = fs::read(&f.target).unwrap();
+    for args in [&["status", "--json"][..], &["sync"]] {
+        assert!(f.run(args, 2).contains("FIRST_SYNC_COLLISION"));
+    }
+    f.run(&["rollback"], 1);
+    assert_eq!(fs::read(&f.target).unwrap(), before);
+    assert!(ledger(&f)["pending"].is_null());
+    assert_eq!(ledger(&f)["active"], json!([]));
+    assert_private_file(&f.target).unwrap();
+    f.check_storage();
+}
+
+fn interrupt_takeover(f: &Fixture, install: bool) -> String {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::{
+        planner::Resolution,
+        state::{Entries, Journal, Store},
+    };
+    f.configure("command='new'\n[servers.other]\ncommand='new'");
+    f.seed(&json!({"mcpServers":{"demo":{"command":"old"},"other":{"command":"old"}}}));
+    let entries: Entries = serde_json::from_value(f.document()["mcpServers"].clone()).unwrap();
+    let mut store = Store::open(&f.paths).unwrap();
+    let plan = ClaudeAdapter
+        .plan(
+            ClaudeAdapter.target_path(&f.paths).unwrap(),
+            &entries,
+            &Default::default(),
+            entries
+                .keys()
+                .map(|key| (key.clone(), json!({"command":"new"})))
+                .collect(),
+            &entries
+                .keys()
+                .map(|key| (key.clone(), Resolution::Takeover))
+                .collect(),
+        )
+        .unwrap();
+    let journal = Journal::new(vec![plan.patch]).unwrap();
+    store.record(&journal).unwrap();
+    let patch = &journal.files[0];
+    store.begin(&journal.tx_id, false, patch, &[]).unwrap();
+    if install {
+        ClaudeAdapter.apply(&f.paths, store.lock(), patch).unwrap();
+    }
+    journal.tx_id
+}
+
+#[test]
+fn r1_mixed_takeover_preserves_pending_and_inverse_across_reopens() {
+    let f = Fixture::new();
+    let tx = interrupt_takeover(&f, true);
+    let mut doc = f.document();
+    doc["mcpServers"]["demo"]["command"] = "external".into();
+    f.seed(&doc);
+    let before = fs::read(&f.target).unwrap();
+    for args in [&["status"][..], &["sync"], &["rollback"]] {
+        assert!(f.run(args, 1).contains("recover"));
+        assert_eq!(ledger(&f)["pending"]["tx_id"], tx);
+        assert_eq!(ledger(&f)["active"], json!([]));
+        assert_eq!(fs::read(&f.target).unwrap(), before);
+    }
+    assert_private_file(&f.target).unwrap();
+    f.check_storage();
+    f.run(
+        &["rollback", "--tx", "different", "--recover", "applied"],
+        1,
+    );
+    assert_eq!(ledger(&f)["pending"]["tx_id"], tx);
+    f.run(&["rollback", "--tx", &tx, "--recover", "applied"], 0);
+    assert_eq!(ledger(&f)["active"], json!([tx]));
+    f.run(&["rollback"], 1);
+    assert_eq!(fs::read(&f.target).unwrap(), before);
+    doc["mcpServers"]["demo"]["command"] = "new".into();
+    f.seed(&doc);
+    f.run(&["rollback"], 0);
+    for key in ["demo", "other"] {
+        assert_eq!(f.document()["mcpServers"][key]["command"], "old");
+    }
+}
+
+fn full_window(f: &Fixture) -> Value {
+    f.run(&["init"], 0);
+    for i in 0..20 {
+        fs::write(
+            f.paths.config_dir().join("mcp.toml"),
+            format!("schema_version=1\n[servers.base]\ncommand='fixture-{i}'"),
+        )
+        .unwrap();
+        f.run(&["sync"], 0);
+    }
+    ledger(f)["active"].clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_failed_cas_does_not_consume_the_rollback_window() {
+    let f = Fixture::new();
+    let ids = full_window(&f);
+    lose_first_sync(&f);
+    f.run(&["rollback", "--prune"], 0);
+    assert_eq!(ledger(&f)["active"], ids);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir().join("backups"))
+            .unwrap()
+            .count(),
+        20
+    );
+}
+
+#[test]
+fn r1_ambiguous_recovery_does_not_consume_the_rollback_window() {
+    let f = Fixture::new();
+    let ids = full_window(&f);
+    let tx = interrupt_takeover(&f, false);
+    let mut doc = f.document();
+    doc["mcpServers"]["demo"]["command"] = "external".into();
+    f.seed(&doc);
+    f.run(&["sync"], 1);
+    f.run(&["rollback", "--prune"], 1);
+    assert_eq!(ledger(&f)["active"], ids);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir().join("backups"))
+            .unwrap()
+            .count(),
+        21
+    );
+    f.run(&["rollback", "--tx", &tx, "--recover", "aborted"], 0);
+    f.run(&["rollback", "--prune"], 0);
+    assert_eq!(ledger(&f)["active"], ids);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir().join("backups"))
+            .unwrap()
+            .count(),
+        20
+    );
+}
+
+#[test]
+fn r1_interrupted_first_write_cannot_prove_ownership_from_equality() {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::state::{Journal, Store};
+    let f = Fixture::new();
+    f.configure("command='fixture'");
+    let mut store = Store::open(&f.paths).unwrap();
+    let plan = ClaudeAdapter
+        .plan(
+            ClaudeAdapter.target_path(&f.paths).unwrap(),
+            &Default::default(),
+            &Default::default(),
+            [("demo".into(), json!({"command":"fixture"}))].into(),
+            &Default::default(),
+        )
+        .unwrap();
+    let journal = Journal::new(vec![plan.patch]).unwrap();
+    store.record(&journal).unwrap();
+    store
+        .begin(&journal.tx_id, false, &journal.files[0], &[])
+        .unwrap();
+    drop(store);
+    f.seed(&json!({"mcpServers":{"demo":{"command":"fixture"}}}));
+    for args in [&["status"][..], &["sync"], &["rollback"]] {
+        assert!(f.run(args, 1).contains("recover"));
+        assert_eq!(ledger(&f)["pending"]["tx_id"], journal.tx_id);
+    }
+    f.run(
+        &["rollback", "--tx", &journal.tx_id, "--recover", "aborted"],
+        0,
+    );
+    assert!(f.run(&["status"], 2).contains("FIRST_SYNC_COLLISION"));
+}
+
+#[test]
+fn r1_preimage_recovery_keeps_all_twenty_installed_transactions() {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::state::{Journal, Store};
+    let f = Fixture::new();
+    let ids = full_window(&f);
+    let mut store = Store::open(&f.paths).unwrap();
+    let path = ClaudeAdapter.target_path(&f.paths).unwrap();
+    let entries = ClaudeAdapter
+        .read_entries(Some(&fs::read(&f.target).unwrap()))
+        .unwrap();
+    let plan = ClaudeAdapter
+        .plan(
+            path.clone(),
+            &entries,
+            &store.ledger.targets[&path],
+            [("base".into(), json!({"command":"planned"}))].into(),
+            &Default::default(),
+        )
+        .unwrap();
+    let journal = Journal::new(vec![plan.patch]).unwrap();
+    store.record(&journal).unwrap();
+    store
+        .begin(&journal.tx_id, false, &journal.files[0], &[])
+        .unwrap();
+    drop(store);
+    f.run(&["sync"], 0);
+    assert_eq!(ledger(&f)["active"], ids);
+    assert_eq!(
+        fs::read_dir(f.paths.data_dir().join("backups"))
+            .unwrap()
+            .count(),
+        20
+    );
+}

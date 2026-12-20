@@ -47,6 +47,13 @@ fn run() -> Result<u8, Error> {
                 .about("Undo the latest or a specified transaction")
                 .arg(Arg::new("tx").long("tx").value_name("ID"))
                 .arg(
+                    Arg::new("recover")
+                        .long("recover")
+                        .requires("tx")
+                        .value_parser(["applied", "aborted"])
+                        .help("Confirm an interrupted install without changing the harness. Aborted discards the uninstalled forward journal"),
+                )
+                .arg(
                     Arg::new("prune")
                         .long("prune")
                         .action(ArgAction::SetTrue)
@@ -76,6 +83,7 @@ fn run() -> Result<u8, Error> {
             &paths,
             args.get_one::<String>("tx").cloned(),
             args.get_flag("prune"),
+            args.get_one::<String>("recover").map(|s| s == "applied"),
         ),
         _ => unreachable!(),
     }

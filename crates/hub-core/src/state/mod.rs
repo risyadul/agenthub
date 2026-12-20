@@ -61,6 +61,8 @@ pub struct Pending {
     pub rollback: bool,
     pub path: PathBuf,
     pub after: Ownership,
+    #[serde(default)]
+    pub previous: BTreeMap<String, Option<String>>,
     pub expected: BTreeMap<String, Option<String>>,
 }
 

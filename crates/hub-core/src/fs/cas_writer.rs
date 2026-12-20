@@ -45,12 +45,20 @@ impl CasFileWriter {
         } else {
             std::env::current_dir()?.join(path)
         };
-        self.apply(
+        let mut installed = false;
+        let result = self.apply(
             || crate::paths::resolved(&absolute, None),
             None,
             patch,
-            || {},
-        )
+            || installed = true,
+        );
+        // Verification, reopening and path checks can all fail after rename.
+        // Never report such failures as a definite non-installation.
+        if installed {
+            result.map_err(|err| Error::InstallUncertain(Box::new(err)))
+        } else {
+            result
+        }
     }
 
     /// Runtime files always use restricted permissions and the HostPaths
@@ -270,6 +278,11 @@ impl CasFileWriter {
             ) {
                 Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
                     continue
+                }
+                // ReplaceFileW can fail after modifying either file.
+                #[cfg(windows)]
+                Err(err) if original.is_some() && !restricted => {
+                    return Err(Error::InstallUncertain(Box::new(err.into())));
                 }
                 result => result?,
             }

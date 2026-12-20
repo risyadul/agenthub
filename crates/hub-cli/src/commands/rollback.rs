@@ -1,10 +1,23 @@
 use super::Session;
+use hub_adapters::{ClaudeAdapter, HarnessAdapter};
 use hub_core::{
     state::{Retention, Store},
     Error, HostPaths,
 };
 
-pub fn run(paths: &HostPaths, tx: Option<String>, prune: bool) -> Result<u8, Error> {
+pub fn run(
+    paths: &HostPaths,
+    tx: Option<String>,
+    prune: bool,
+    recovery: Option<bool>,
+) -> Result<u8, Error> {
+    if let Some(applied) = recovery {
+        let mut store = Store::open(paths)?;
+        let tx = tx.ok_or(Error::UnknownTransaction)?;
+        store.confirm(&ClaudeAdapter.target_path(paths)?, &tx, applied)?;
+        println!("Confirmed transaction {tx}. Harness unchanged.");
+        return Ok(0);
+    }
     if prune {
         let mut store = Store::open(paths)?;
         let count = store.prune(Retention::default(), |_| Ok(()))?;
