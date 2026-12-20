@@ -1,0 +1,236 @@
+use super::*;
+use std::{path::Path, time::SystemTime};
+
+const ALL: &str = "'claude','codex','antigravity'";
+const MOUNT: &str = "[[skills.external_sources]]\nid='kit'\npath='~/kit'\n";
+const BOTH: &str = "[skills.overrides.demo]\nmanual_only=true\nhide_from_menu=true\n";
+const ROOTS: [&str; 3] = [".claude/skills", ".agents/skills", ".gemini/config/skills"];
+const MARKDOWN: &str = "---\r\nname: demo # keep\r\ndescription: |\r\n  example\r\n---\r\nbody\r\n";
+const AGENTS:&str="interface:\n  display_name: 'Demo'\npolicy:\n  allow_implicit_invocation: true # keep\n  other: 'yes'\n";
+
+fn configure(f: &Fixture, enabled: &str, body: &str) {
+    fs::write(
+        f.paths.config_dir().join("hub.toml"),
+        format!("schema_version=1\nenabled_harnesses=[{enabled}]\n{body}"),
+    )
+    .unwrap();
+}
+fn skill(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("SKILL.md"), MARKDOWN).unwrap();
+    path
+}
+fn setup() -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    let path = skill(&f.paths.config_dir().join("skills"), "demo");
+    (f, path)
+}
+
+#[test]
+fn all_seven_subsets_policy_status_sync_rollback() {
+    for mask in 1..8 {
+        let (f, src) = setup();
+        let enabled = ["'claude'", "'codex'", "'antigravity'"]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, id)| (mask & (1 << i) != 0).then_some(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        configure(&f, &enabled, BOTH);
+        let status: Value = serde_json::from_str(&f.run(&["status", "--json"], 2)).unwrap();
+        assert_eq!(status["skills"]["clean"], false);
+        let dry = f.run(&["sync", "--dry-run"], 2);
+        assert_eq!(dry.contains("unsupported on Codex"), mask & 2 != 0);
+        assert_eq!(dry.contains("unsupported on Antigravity"), mask & 4 != 0);
+        assert_eq!(fs::read_to_string(src.join("SKILL.md")).unwrap(), MARKDOWN);
+        assert!(!src.join("agents").exists());
+        f.run(&["sync"], 0);
+        for (i, root) in ROOTS.iter().enumerate() {
+            let path = f.home.path().join(root).join("demo");
+            assert_eq!(path.exists(), mask & (1 << i) != 0);
+            if path.exists() {
+                assert_eq!(fs::canonicalize(&path).unwrap(), src)
+            }
+        }
+        let md = fs::read_to_string(src.join("SKILL.md")).unwrap();
+        assert!(md.ends_with(&MARKDOWN[5..]));
+        assert_eq!(md.contains("disable-model-invocation: true"), mask & 1 != 0);
+        assert_eq!(md.contains("user-invocable: false"), mask & 1 != 0);
+        assert_eq!(md.contains("disable-slash-command: true"), mask & 4 != 0);
+        let yaml = src.join("agents/openai.yaml");
+        assert_eq!(yaml.exists(), mask & 2 != 0);
+        if yaml.exists() {
+            assert!(fs::read_to_string(yaml)
+                .unwrap()
+                .contains("allow_implicit_invocation: false"))
+        }
+        f.run(&["status"], 0);
+        f.run(&["sync", "--dry-run"], 0);
+        assert!(f.run(&["sync"], 0).contains("Already in sync"));
+        f.run(&["rollback"], 0);
+        assert_eq!(fs::read_to_string(src.join("SKILL.md")).unwrap(), MARKDOWN);
+        assert!(!src.join("agents").exists());
+        for root in ROOTS {
+            assert!(fs::symlink_metadata(f.home.path().join(root).join("demo")).is_err())
+        }
+    }
+}
+
+fn snapshot(dir: &Path) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
+    let mut result = vec![(
+        dir.to_owned(),
+        dir.metadata().unwrap().modified().unwrap(),
+        vec![],
+    )];
+    for item in fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.is_dir() {
+            result.extend(snapshot(&path))
+        } else {
+            result.push((
+                path.clone(),
+                path.metadata().unwrap().modified().unwrap(),
+                fs::read(path).unwrap(),
+            ))
+        }
+    }
+    result.sort();
+    result
+}
+
+#[test]
+fn external_mount_is_read_only_across_entire_lifecycle() {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    let kit = f.home.path().join("kit");
+    let src = skill(&kit, "demo");
+    fs::create_dir(src.join("agents")).unwrap();
+    fs::write(src.join("agents/openai.yaml"), AGENTS).unwrap();
+    configure(&f, ALL, &format!("{MOUNT}{BOTH}"));
+    let before = snapshot(&kit);
+    for (cmd, code) in [
+        (&["status"][..], 2),
+        (&["sync", "--dry-run"], 2),
+        (&["sync"], 0),
+        (&["status", "--json"], 0),
+        (&["rollback"], 0),
+    ] {
+        let text = f.run(cmd, code);
+        if cmd[0] != "rollback" {
+            assert!(text.contains("read-only in v0.1"), "{text}")
+        }
+        if cmd == ["sync"] {
+            for root in ROOTS {
+                assert_eq!(
+                    fs::canonicalize(f.home.path().join(root).join("demo")).unwrap(),
+                    fs::canonicalize(&src).unwrap()
+                );
+            }
+        }
+        assert_eq!(before, snapshot(&kit));
+    }
+}
+
+#[test]
+fn policy_toggle_and_scoped_manifest_roundtrip_with_mcp() {
+    let (f, src) = setup();
+    let second = skill(&f.paths.config_dir().join("skills"), "other");
+    fs::create_dir(src.join("agents")).unwrap();
+    fs::write(src.join("agents/openai.yaml"), AGENTS).unwrap();
+    configure(&f,ALL,"[skills.overrides.demo]\nharnesses=['codex']\nmanual_only=true\n[skills.overrides.other]\nharnesses=['antigravity']\nhide_from_menu=true\n");
+    let toml = f.home.path().join("custom/config.toml");
+    let json = f.home.path().join(".gemini/config/skills.json");
+    let initial = "# settings\n[[skills.config]]\nname='mine' # keep\nenabled=false\n";
+    let initial_json =
+        r#"{"entries":{"mine":1.00e2}, "include_only":["other"], "exclude":["mine"]}"#;
+    for (path, raw) in [(&toml, initial), (&json, initial_json)] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, raw).unwrap();
+    }
+    fs::write(
+        f.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.sample]\ncommand='fixture'\nharnesses=['codex']\n",
+    )
+    .unwrap();
+    f.run(&["sync"], 0);
+    f.run(&["status"], 0);
+    let synced = fs::read_to_string(&toml).unwrap();
+    assert!(
+        synced.contains("name = \"other\"")
+            && synced.contains("sample")
+            && synced.starts_with(initial)
+    );
+    assert_eq!(
+        fs::read_to_string(&json).unwrap(),
+        initial_json.replace("[\"mine\"]", "[\"mine\",\"demo\"]")
+    );
+    assert_eq!(
+        fs::read_to_string(src.join("agents/openai.yaml")).unwrap(),
+        AGENTS.replace("true", "false")
+    );
+    assert!(fs::read_to_string(second.join("SKILL.md"))
+        .unwrap()
+        .contains("disable-slash-command: true"));
+    configure(&f, ALL, "");
+    f.run(&["sync"], 0);
+    assert_eq!(fs::read_to_string(&json).unwrap(), initial_json);
+    assert_eq!(
+        fs::read_to_string(src.join("agents/openai.yaml")).unwrap(),
+        AGENTS
+    );
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(&toml).unwrap(), synced);
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(&json).unwrap(), initial_json);
+    assert_eq!(
+        fs::read_to_string(src.join("agents/openai.yaml")).unwrap(),
+        AGENTS
+    );
+    assert_eq!(
+        fs::read_to_string(second.join("SKILL.md")).unwrap(),
+        MARKDOWN
+    );
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(&toml).unwrap(), initial);
+}
+
+#[test]
+fn case_collisions_and_unmanaged_directories_fail_before_edits() {
+    let (f, src) = setup();
+    skill(&f.home.path().join("kit"), "DEMO");
+    configure(&f, ALL, MOUNT);
+    assert!(f.run(&["sync"], 1).contains("duplicate"));
+    configure(&f, ALL, BOTH);
+    let live = skill(&f.home.path().join(ROOTS[2]), "DEMO");
+    f.run(&["sync"], 1);
+    assert_eq!(fs::read_to_string(src.join("SKILL.md")).unwrap(), MARKDOWN);
+    assert_eq!(fs::read_to_string(live.join("SKILL.md")).unwrap(), MARKDOWN);
+    assert!(!f.home.path().join(ROOTS[0]).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuse_nested_symlink_redirected_root_and_redirected_rollback() {
+    use std::os::unix::fs::symlink;
+    let (f, src) = setup();
+    let kit = f.home.path().join("kit");
+    skill(&kit, "other");
+    let before = snapshot(&kit);
+    configure(&f, ALL, &format!("{MOUNT}{BOTH}"));
+    symlink(&kit, src.join("agents")).unwrap();
+    f.run(&["sync"], 1);
+    fs::remove_file(src.join("agents")).unwrap();
+    let root = f.home.path().join(".claude");
+    symlink(&kit, &root).unwrap();
+    f.run(&["sync"], 1);
+    fs::remove_file(&root).unwrap();
+    f.run(&["sync"], 0);
+    let link = root.join("skills/demo");
+    fs::remove_file(&link).unwrap();
+    symlink(&kit, &link).unwrap();
+    f.run(&["rollback"], 1);
+    assert_eq!(fs::read_link(&link).unwrap(), kit);
+    assert_eq!(snapshot(&kit), before);
+}

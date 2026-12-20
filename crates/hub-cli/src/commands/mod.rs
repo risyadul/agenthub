@@ -29,12 +29,16 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
 // A pending intent belongs to its journal's adapter, even if the user
 // changed enabled_harnesses before restarting the interrupted command.
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
+    hub_adapters::skills::guard_mounts(paths)?;
     let mut store = Store::open(paths)?;
     recover_store(paths, &mut store, write)?;
     Ok(store)
 }
 
 fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Result<(), Error> {
+    if let Some(pending) = &store.ledger.pending_skills {
+        return Err(Error::RecoveryRequired(pending.tx_id.clone()));
+    }
     if let Some(id) = store.pending_harness()? {
         let adapter = adapter_for(id)?;
         let path = adapter.target_path(paths)?;

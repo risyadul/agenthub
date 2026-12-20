@@ -30,7 +30,7 @@ fn run() -> Result<u8, Error> {
         )
         .subcommand(
             Command::new("sync")
-                .about("Reconcile managed MCP servers")
+                .about("Reconcile managed MCP servers and skills")
                 .after_help(PROFILE_SCOPE)
                 .arg(
                     Arg::new("dry-run")

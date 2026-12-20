@@ -26,12 +26,21 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             return Err(Error::InvalidCollision);
         }
     }
+    hub_adapters::skills::guard_mounts(paths)?;
     // Recovery affects planning, but cannot change the ledger or discard
     // an attempt until the journal budget is known for every destination.
     let mut store = Store::open(paths)?;
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
     let plans = Session::plans(paths, &mut store, &choices)?;
+    let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
+    let mut skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
+    for notice in &skills.notices {
+        eprintln!("{notice}")
+    }
+    for line in &skills.diff {
+        println!("{line}")
+    }
     for (session, _) in &plans {
         for notice in &session.notices {
             eprintln!("{notice}");
@@ -89,7 +98,8 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         };
         actions.push((session, action));
     }
-    let changed = actions
+    let skill_changes = skills.after != store.ledger.skills;
+    let changed = skill_changes || actions
         .iter()
         .any(|(_, action)| !matches!(action, Action::Clean));
     if dry {
@@ -134,6 +144,24 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                 println!("Applied transaction {}", journal.tx_id);
             }
         }
+    }
+    if skill_changes {
+        // MCP and skills can share the same Codex document. Refresh its
+        // insertion point and file-creation ownership after the MCP CAS.
+        if skills.after.codex_config.is_some() {
+            skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
+        }
+        skills.prepare(paths, &store.ledger.skills)?;
+        let mut journal = Journal::new(Vec::new())?;
+        journal.skills = Some(hub_core::skills::Change {
+            before: store.ledger.skills.clone(),
+            after: skills.after.clone(),
+        });
+        store.record(&journal)?;
+        store.begin_skills(&journal, false)?;
+        hub_adapters::skills::apply(paths, &store.ledger.skills, &skills, &journal.tx_id, false)?;
+        store.finish_skills(&journal.tx_id, true)?;
+        println!("Applied skill transaction {}", journal.tx_id);
     }
     if !changed {
         println!("Already in sync.");
