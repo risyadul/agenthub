@@ -868,3 +868,20 @@ fn sweep_never_removes_the_resolved_harness_itself() {
     f.run(&["sync"], 1);
     assert_eq!(fs::read(&file).unwrap(), b"{}");
 }
+
+#[test]
+fn reserved_number_objects_are_never_rewritten_as_numbers() {
+    let f = Fixture::new();
+    f.configure("command='managed'");
+    for raw in [
+        r#"{"setting":{"$serde_json::private::Number":"123"}}"#,
+        r#"{"setting":[{  "\u0024serde_json::private::Number":"123"}]}"#,
+    ] {
+        hub_core::fs::CasFileWriter::default()
+            .update(&f.target, |_| Ok(raw.as_bytes().to_vec()))
+            .unwrap();
+        assert!(f.run(&["sync"], 1).contains("UnsupportedTargetShape"));
+        assert_eq!(fs::read_to_string(&f.target).unwrap(), raw);
+        assert!(!f.paths.data_dir().join("state.json").exists());
+    }
+}
