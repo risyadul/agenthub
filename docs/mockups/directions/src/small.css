@@ -1,0 +1,249 @@
+@media (max-width: 1190px) {
+  .relay {
+    --width: 206px;
+  }
+  .relay main {
+    padding-inline: 30px;
+  }
+  .relay .bar {
+    padding-inline: 10px;
+  }
+  .harness code {
+    display: none;
+  }
+  .folio .columns {
+    gap: 36px;
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+  .folio .inventory {
+    gap: 20px;
+  }
+  .folio .hills {
+    width: 235px;
+  }
+  .folio nav {
+    gap: 15px;
+  }
+  .folio .bar,
+  .folio main {
+    padding-inline: 32px;
+  }
+  .matrix .columns {
+    grid-template-columns: minmax(0, 1fr) 270px;
+  }
+  .matrix .matrix-table code {
+    display: none;
+  }
+  .matrix form .config:first-child,
+  .folio form .config:first-child {
+    grid-template-columns: 1fr;
+  }
+  .folio form {
+    column-gap: 30px;
+  }
+  .folio form .access {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 1000px) {
+  .relay {
+    --width: 0px;
+  }
+  .relay header {
+    position: static;
+    width: auto;
+    border: none;
+  }
+  .relay .bar,
+  .relay .tools,
+  .relay nav {
+    flex-direction: row;
+    align-items: center;
+  }
+  .relay .bar {
+    padding: 15px 26px;
+    justify-content: space-between;
+  }
+  .relay nav {
+    margin: 0;
+  }
+  .relay nav button,
+  .relay .theme {
+    padding: 9px;
+  }
+  .relay nav svg,
+  .relay nav small,
+  .relay .theme span,
+  .relay .local,
+  .folio .local {
+    display: none;
+  }
+  .relay main {
+    padding-top: 30px;
+  }
+  .matrix .columns,
+  .folio .columns,
+  .matrix form,
+  .folio form,
+  form {
+    grid-template-columns: 1fr;
+  }
+  .matrix .docket,
+  .folio .docket {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+  }
+  .docket h2,
+  .docket .primary {
+    grid-column: 1/-1;
+  }
+  .change + .change {
+    border-top: 0;
+  }
+  .docket .change {
+    padding: 8px 0;
+  }
+  .docket .primary {
+    width: fit-content;
+    justify-self: end;
+  }
+  .folio .hills {
+    width: 190px;
+    right: 29%;
+  }
+  .folio h1 {
+    font-size: 60px;
+  }
+  .folio .inventory {
+    gap: 36px;
+  }
+  .matrix .bar {
+    gap: 20px;
+  }
+  .matrix nav {
+    gap: 0;
+  }
+  .matrix nav button {
+    padding-inline: 10px;
+  }
+  .matrix .matrix-table code {
+    display: inline;
+  }
+}
+@media (max-width: 740px) {
+  .bar {
+    flex-wrap: wrap;
+  }
+  .relay .bar,
+  .matrix .bar,
+  .folio .bar {
+    height: auto;
+    padding: 12px 16px 0;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .relay main,
+  .matrix main,
+  .folio main {
+    padding: 22px 16px;
+  }
+  .bar nav {
+    width: 100%;
+    order: 3;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .folio nav,
+  .relay nav {
+    gap: 0;
+  }
+  .bar nav button,
+  .relay nav button,
+  .matrix nav button,
+  .folio nav button {
+    padding: 10px 2px;
+    font-size: 12px;
+  }
+  .page-title {
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+  h1 {
+    font-size: 26px;
+  }
+  .folio h1 {
+    font-size: 47px;
+  }
+  .hills,
+  .traces,
+  .more,
+  .matrix .matrix-table code {
+    display: none;
+  }
+  .relay .banner p {
+    max-width: none;
+  }
+  .relay .banner {
+    padding: 23px;
+  }
+  .inventory,
+  .matrix .docket,
+  .folio .docket,
+  .credential {
+    grid-template-columns: 1fr;
+  }
+  .harness,
+  .folio .harness {
+    grid-template-columns: 1fr auto;
+    padding: 16px 10px;
+    gap: 14px;
+  }
+  .harness .status {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .config,
+  .folio .config,
+  .matrix .config,
+  .summary {
+    padding: 16px;
+  }
+  .folio .config {
+    padding-inline: 0;
+  }
+  .folio .config:before {
+    display: none;
+  }
+  .config .between,
+  .transport > div {
+    flex-wrap: wrap;
+  }
+  .matrix table {
+    font-size: 11px;
+  }
+  .matrix th[scope='row'] {
+    font-size: 11px;
+    padding: 6px;
+  }
+  .matrix th[scope='row'] svg {
+    display: none;
+  }
+  .matrix th:first-child {
+    width: 32%;
+    padding-left: 6px;
+  }
+  .matrix th button span {
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .matrix th button .status svg {
+    display: none;
+  }
+  .matrix .legend {
+    padding: 12px 5px;
+    justify-content: space-evenly;
+    gap: 6px;
+  }
+}
