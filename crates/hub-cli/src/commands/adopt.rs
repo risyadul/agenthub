@@ -5,7 +5,7 @@ use hub_core::{
     config::Kind,
     planner::Resolution,
     plugins::Plugins,
-    state::{AppliedSnapshot, Entries, Journal, Ownership, RuntimeSpec, Store},
+    state::{AppliedSnapshot, Entries, Journal, Ledger, Ownership, RuntimeSpec, Store},
     Error, HostPaths,
 };
 use hub_secrets::{FileSecretStore, SecretValue};
@@ -72,6 +72,13 @@ fn execute(
         super::recover_store(paths, &mut store, false)?;
         Some(store)
     };
+    // The route holds try_existing for a preview. Loading the ledger must
+    // never create a lock or publish an ownership upgrade.
+    let mut projected = if interactive && dry {
+        Some(Ledger::preview(paths)?)
+    } else {
+        None
+    };
     let mut snapshot = match store.as_ref() {
         None => AppliedSnapshot::empty(paths),
         Some(store) => match store.applied_snapshot()? {
@@ -103,6 +110,8 @@ fn execute(
         let read = adapter.read_target(raw.as_deref())?;
         let ownership = if let Some(store) = &mut store {
             store.verified_ownership(&path, id, &read.entries, id.mutable_fields())?
+        } else if let Some(ledger) = &mut projected {
+            ledger.project_ownership(paths, &path, id, &read.entries, id.mutable_fields())?
         } else {
             Ownership::default()
         };
