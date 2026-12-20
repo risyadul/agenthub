@@ -447,3 +447,49 @@ fn r1_rollback_refuses_external_edits_after_creation_or_update() {
         assert_eq!(fs::read(&f.target).unwrap(), before);
     }
 }
+
+#[test]
+fn r1_older_deletion_cannot_resurrect_a_reused_name() {
+    let f = Fixture::new();
+    let mut removals = vec![];
+    for (name, command) in [("demo", "first"), ("Demo", "second")] {
+        f.run(&["init"], 0);
+        let config = f.paths.config_dir().join("mcp.toml");
+        fs::write(
+            &config,
+            format!("schema_version=1\n[servers.{name}]\ncommand='{command}'"),
+        )
+        .unwrap();
+        f.run(&["sync"], 0);
+        fs::write(&config, "schema_version=1").unwrap();
+        removals.push(
+            f.run(&["sync"], 0)
+                .lines()
+                .find_map(|line| line.strip_prefix("Applied transaction "))
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    f.run(&["rollback", "--tx", &removals[0]], 1);
+    assert_eq!(f.document()["mcpServers"], json!({}));
+    f.run(&["rollback", "--tx", &removals[1]], 0);
+    assert_eq!(f.document()["mcpServers"]["Demo"]["command"], "second");
+}
+
+#[test]
+fn r1_disjoint_changes_can_still_be_rolled_back_out_of_order() {
+    let f = Fixture::new();
+    f.configure("command='first'");
+    let output = f.run(&["sync"], 0);
+    let tx = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Applied transaction "))
+        .unwrap();
+    f.configure("command='first'\n[servers.other]\ncommand='second'");
+    f.run(&["sync"], 0);
+    f.run(&["rollback", "--tx", tx], 0);
+    assert_eq!(
+        f.document()["mcpServers"],
+        json!({"other":{"command":"second"}})
+    );
+}
