@@ -16,7 +16,8 @@ fn session(home: &tempfile::TempDir) -> App {
             |_, _| false,
         );
         if let Some(input) = input {
-            let _guard = ProcessLock::try_lock(paths)?;
+            // The busy response must come from the route's preflight.
+            // A second lock here would hide a missing route guard.
             import.select(&input.servers)?;
             fs::write(paths.data_dir().join("applied"), "done")?;
         }
@@ -366,6 +367,7 @@ async fn r1_block_003_refuse_stale_delete_and_put() {
     let home = tempfile::tempdir().unwrap();
     let app = session(&home);
     check(&app, req("POST", "mcp", command("-y")), 200).await;
+    let revision = current_row(&app).await["revision"].clone();
     let conf = app.paths.config_dir();
     let file = conf.join("mcp.toml");
     let hub = conf.join("hub.toml");
@@ -378,6 +380,8 @@ async fn r1_block_003_refuse_stale_delete_and_put() {
         fs::write(&file, &text).unwrap();
         check(&app, req("PUT", "mcp", command("-y")), 422).await;
         check(&app, req("DELETE", "mcp", json!({"id":"docs"})), 422).await;
+        let stale = json!({"id":"docs","revision":revision,"command":"changed"});
+        check(&app, req("PUT", "mcp", stale), 409).await;
         assert!(fs::read(&file).unwrap() == text.as_bytes() && fs::read(&hub).unwrap() == initial);
     }
 }

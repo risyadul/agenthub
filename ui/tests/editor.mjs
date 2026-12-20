@@ -240,7 +240,7 @@ scenario('WARN-002 delayed response locks draft switching', async (f) => {
   })
   await f.page.route('**/api/v1/overview', async (route) => {
     const response = await route.fetch()
-    reloading.resolve()
+    reloading.resolve([route.request().method(), response.status()])
     await refresh.promise
     await route.fulfill({ response })
   })
@@ -258,7 +258,7 @@ scenario('WARN-002 delayed response locks draft switching', async (f) => {
     await held.promise
     await locked()
     put.resolve()
-    await reloading.promise
+    assert.deepEqual(await reloading.promise, ['GET', 200])
     await locked()
     assert.equal(await f.page.getByText('Server saved for the next sync.').count(), 0)
   } finally {
