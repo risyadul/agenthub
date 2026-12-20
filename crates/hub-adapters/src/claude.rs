@@ -188,6 +188,9 @@ impl HarnessAdapter for ClaudeAdapter {
         if raw.is_none_or(|s| s.ends_with(b"\n")) {
             bytes.push(b'\n');
         }
+        // Removing a key can promote a reserved numeric marker to first
+        // position. Never install a document the adapter cannot reopen.
+        self.validate_target_shape(&bytes)?;
         Ok(bytes)
     }
 }
