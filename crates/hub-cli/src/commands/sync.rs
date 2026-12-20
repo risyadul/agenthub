@@ -102,11 +102,9 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             result => result?,
         };
         if !backups.is_empty() {
-            // A plaintext preimage must never supply Codex layout tokens.
-            // The inverse uses placeholders and a semantic patch instead.
-            session.validate_patch(&live)?;
             FileSecretStore::under_lock(paths, store.lock()).list()?;
-        } else if session.rewrite || !live.edits.is_empty() {
+        }
+        if session.rewrite || !live.edits.is_empty() {
             session
                 .adapter
                 .prepare_patch(session.raw.as_deref(), &mut live)?;

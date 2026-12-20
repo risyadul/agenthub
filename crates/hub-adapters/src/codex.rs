@@ -3,7 +3,7 @@ use crate::{
 };
 use hub_core::{
     planner, redact,
-    state::{Entries, FilePatch, Ownership},
+    state::{applied_snapshot::PLACEHOLDER, CodexLayout, Entries, FilePatch, Ownership},
     Error, HostPaths,
 };
 use serde_json::{json, Value};
@@ -63,6 +63,53 @@ fn field_value(item: &Item) -> Value {
         Some(Toml::Array(v)) => Value::Array(v.iter().map(|v| json!(v.as_str())).collect()),
         _ => Value::Null,
     }
+}
+
+/// Both preflight and CAS compare the live entries before calling this.
+/// A takeover must describe the inverse of the placeholder document, never
+/// the original credential maps or their byte lengths.
+fn capture_layout(
+    doc: &Document<&str>,
+    file: &FilePatch,
+    after: &Entries,
+    changes: &patch::Changes,
+    rendered: &str,
+) -> Result<CodexLayout, Error> {
+    if file.edits.values().all(|edit| edit.secret_refs.is_empty()) {
+        return layout::capture(doc, file, changes, rendered);
+    }
+
+    let mut prior = entries(doc)?;
+    let mut sanitized = file.clone();
+    for (id, edit) in &mut sanitized.edits {
+        if edit.secret_refs.is_empty() {
+            continue;
+        }
+        let entry = prior.get_mut(id).ok_or(Error::ConcurrentWrite)?;
+        for field in ["env", "headers", "http_headers"] {
+            if let Some(map) = entry.get_mut(field) {
+                let fields = map.as_object_mut().ok_or(Error::UnsafeJournal)?;
+                for value in fields.values_mut() {
+                    *value = PLACEHOLDER.into();
+                }
+            }
+        }
+        edit.previous = Some(entry.clone());
+    }
+    let replacements = patch::changes(doc, &sanitized, &prior)?;
+    let text = patch::apply(doc.raw(), &replacements)?;
+    let masked = document(Some(text.as_bytes()))?;
+    if entries(&masked)? != prior {
+        return Err(Error::VerificationFailed);
+    }
+    // Recompute spans after substitution. Only accept an inverse that
+    // replays byte-for-byte to the actual postimage.
+    let edits = patch::changes(&masked, &sanitized, after)?;
+    let replay = patch::apply(&text, &edits)?;
+    if replay != rendered {
+        return Err(Error::UnsupportedTargetShape);
+    }
+    layout::capture(&masked, &sanitized, &edits, &replay)
 }
 
 impl HarnessAdapter for CodexAdapter {
@@ -188,8 +235,7 @@ impl HarnessAdapter for CodexAdapter {
                 entry[field] = field_value(item);
             }
         }
-        // As in PR 3, populated env/header maps are preview-only until
-        // backup secret references are available. Never silently drop one.
+        // Preserve maps for validation and placeholder rendering.
         for field in [
             "env",
             "headers",
@@ -245,7 +291,7 @@ impl HarnessAdapter for CodexAdapter {
         )?;
         let changes = patch::changes(&doc, patch, &after)?;
         let rendered = patch::apply(doc.raw(), &changes)?;
-        patch.codex_layout = Some(layout::capture(&doc, patch, &changes, &rendered)?);
+        patch.codex_layout = Some(capture_layout(&doc, patch, &after, &changes, &rendered)?);
         self.render_patch(raw, patch).map(drop)
     }
 
@@ -264,7 +310,7 @@ impl HarnessAdapter for CodexAdapter {
             }
             Some(saved) if !saved.restoring => {
                 let rendered = patch::apply(doc.raw(), &changes)?;
-                if layout::capture(&doc, patch, &changes, &rendered)? != *saved {
+                if capture_layout(&doc, patch, &after, &changes, &rendered)? != *saved {
                     return Err(Error::ConcurrentWrite);
                 }
                 rendered
