@@ -360,3 +360,6 @@ fn pr4_codex_ledger_upgrades_after_partial_or_complete_journal_expiry() {
         assert_eq!(fs::read(&codex).unwrap(), before);
     }
 }
+
+#[path = "r4.rs"]
+mod r4;

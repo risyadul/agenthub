@@ -29,12 +29,16 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
+        self.run_with_codex_home(&self.home.path().join("custom"), args, code)
+    }
+
+    fn run_with_codex_home(&self, codex: &std::path::Path, args: &[&str], code: i32) -> String {
         let root = self.home.path();
         let output = Command::new(env!("CARGO_BIN_EXE_agenthub"))
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
-            .env("CODEX_HOME", root.join("custom"))
+            .env("CODEX_HOME", codex)
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("AppData/Roaming"))
             .env("LOCALAPPDATA", root.join("AppData/Local"))
