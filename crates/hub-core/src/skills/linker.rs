@@ -252,6 +252,20 @@ fn remove_captured(
     artifact::isolate(path, entry, Some(&original), None, tracking)
 }
 
+/// Classify an existing link without creating a probe. Reject other
+/// Windows reparse points even when they expose a readable target.
+pub(crate) fn live_tier(path: &Path) -> Result<Tier, Error> {
+    #[cfg(windows)]
+    if junction::exists(path)? {
+        return Ok(Tier::Junction);
+    }
+    if std::fs::symlink_metadata(path)?.is_symlink() {
+        Ok(Tier::Symlink)
+    } else {
+        Err(Error::SkillConflict)
+    }
+}
+
 impl Link {
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
         let dir = parent(path)?;
@@ -274,18 +288,7 @@ impl Link {
         if entry.kind != Kind::Link {
             return Err(Error::SkillConflict);
         }
-        #[cfg(windows)]
-        let meta = std::fs::symlink_metadata(path)?;
-        let kind = match self.tier {
-            #[cfg(windows)]
-            Tier::Symlink => meta.is_symlink(),
-            #[cfg(unix)]
-            Tier::Symlink => true,
-            #[cfg(windows)]
-            Tier::Junction => junction::exists(path)?,
-            _ => false,
-        };
-        if !kind {
+        if live_tier(path)? != self.tier {
             return Err(Error::SkillConflict);
         }
         let actual = pinned.read_link(name)?;
@@ -403,6 +406,37 @@ mod tests {
     fn native_link_keeps_source() {
         roundtrip(None)
     }
+    #[cfg(windows)]
+    #[test]
+    fn adopt_r1_warn_001_external_junction() {
+        use crate::{
+            adopt::skills::Skills,
+            config::{Config, Kind},
+            state::{HarnessId, Store},
+            HostEnv, HostPaths,
+        };
+        let tmp = crate::private_tempdir();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let paths = HostPaths::resolve(&HostEnv::isolated(&root)).unwrap();
+        let source = root.join("kit/skills/demo");
+        let dest = root.join(".claude/skills/demo");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "body").unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        junction::create(&source, &dest).unwrap();
+        assert_eq!(live_tier(&dest).unwrap(), Tier::Junction);
+        let mut hub = Config::parse(Kind::Hub, "schema_version = 1").unwrap();
+        let id = HarnessId::Claude;
+        let plan = Skills::plan(&paths, &mut hub, &[id].into()).unwrap();
+        assert!(!paths.data_dir().exists());
+        let mut store = Store::open(&paths).unwrap();
+        plan.apply(&paths, &mut store).unwrap();
+        let link = &store.ledger.skills.links[&id]["demo"];
+        assert_eq!(link.tier, Tier::Junction);
+        link.verify(&dest).unwrap();
+        assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), b"body");
+    }
+
     #[cfg(windows)]
     #[test]
     fn ntfs_junction_remove_directory_w_keeps_source() {

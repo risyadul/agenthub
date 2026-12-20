@@ -4,7 +4,7 @@ use super::names;
 use crate::{
     config::Config,
     fs::CasFileWriter,
-    planner::skills::mounts,
+    planner::skills::{inventory, mounts},
     redact,
     skills::{
         self,
@@ -20,7 +20,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use toml_edit::{value, Array, ArrayOfTables, Item, Table};
+use toml_edit::{value, Array, Item, Table};
 
 struct Candidate {
     root: PathBuf,
@@ -72,7 +72,12 @@ impl Skills {
         let mut plan = Self::default();
         let mut groups: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
         let roots = roots(paths)?;
-        let existing = mounts(paths, hub)?;
+        let existing_mounts = mounts(paths, hub)?;
+        let existing: BTreeSet<_> = inventory(paths, hub, enabled)?
+            .into_keys()
+            .map(|key| key.to_ascii_lowercase())
+            .collect();
+        let mut blocked = BTreeSet::new();
         for (label, target, root) in &roots {
             skills::disjoint(root, paths.data_dir())?;
             skills::disjoint(root, paths.config_dir())?;
@@ -83,6 +88,11 @@ impl Skills {
             let mut leaves = dir.names()?;
             leaves.sort();
             for leaf in leaves {
+                // Reserve the name before any skip. A successful candidate
+                // can release only its own reservation, never an earlier
+                // root's conflict (including a different case spelling).
+                let folded = leaf.to_ascii_lowercase();
+                let reserved = blocked.insert(folded.clone());
                 let Some(name) = leaf.to_str() else { continue };
                 if [".system", "synced"]
                     .iter()
@@ -97,6 +107,10 @@ impl Skills {
                 if skills::validate_name(name).is_err() || redact::text(name) != name {
                     continue;
                 }
+                if *label == "codex" {
+                    plan.notices.push(format!("codex {name} is unmanaged. Manually migrate from CODEX_HOME/skills to .agents/skills before adopting."));
+                    continue;
+                }
                 let entry = dir.entry(&leaf)?;
                 let path = root.join(name);
                 let external = entry.kind == Kind::Link;
@@ -106,6 +120,7 @@ impl Skills {
                     Kind::Link => {
                         let dest = dir.read_link(&leaf)?;
                         dir.check(&leaf, entry)?;
+                        let relative = !dest.is_absolute();
                         let dest = root.join(dest);
                         if dest
                             .components()
@@ -121,7 +136,7 @@ impl Skills {
                             plan.notices.push(format!("{label} {name} dangling link queued for cleanup. Review before removal."));
                             continue;
                         }
-                        if !dest.is_absolute()
+                        if relative
                             || dest.to_str().is_none()
                             || dest.file_name() != Some(leaf.as_os_str())
                             || !dest.is_dir()
@@ -147,6 +162,9 @@ impl Skills {
                     continue;
                 }
                 dir.check(&leaf, entry)?;
+                if reserved {
+                    blocked.remove(&folded);
+                }
                 groups.entry(name.into()).or_default().push(Candidate {
                     label,
                     root: root.clone(),
@@ -157,15 +175,31 @@ impl Skills {
             }
             dir.verify()?;
         }
-        let mut mounts: BTreeMap<PathBuf, Array> = BTreeMap::new();
+        let mut additions: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for (name, candidates) in groups {
-            if !seen.insert(name.to_ascii_lowercase()) {
+            let folded = name.to_ascii_lowercase();
+            if blocked.contains(std::ffi::OsStr::new(&folded)) {
+                plan.notices.push(format!("{name} has a conflicting entry in another skill root. Left unmanaged for manual resolution."));
+                continue;
+            }
+            let targets: BTreeSet<_> = candidates
+                .iter()
+                .filter_map(|c| c.target)
+                .filter(|id| enabled.contains(id))
+                .collect();
+            if targets.is_empty() {
+                plan.notices.push(format!(
+                    "{name} has no enabled skill target. Left unmanaged."
+                ));
+                continue;
+            }
+            if !seen.insert(folded.clone()) {
                 return Err(Error::SkillConflict);
             }
             let local = paths.config_dir().join("skills").join(&name);
             skills::direct(&local)?;
-            if local.try_exists()? || existing.iter().any(|m| m.join(&name).exists()) {
+            if local.try_exists()? || existing.contains(&folded) {
                 plan.notices.push(format!(
                     "{name} already present in the hub. Copies unchanged."
                 ));
@@ -189,7 +223,10 @@ impl Skills {
             let hash = tree_hash::digest(&tree);
             let source = if first.external {
                 let parent = first.source.parent().ok_or(Error::InvalidSkill)?;
-                mounts.entry(parent.to_owned()).or_default().push(&name);
+                additions
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(name.clone());
                 plan.notices
                     .push(format!("{name} register read-only external mount"));
                 first.source.clone()
@@ -201,14 +238,13 @@ impl Skills {
                     .push(format!("{name} merge {} skill copies", candidates.len()));
                 local
             };
-            let mut targets = BTreeSet::new();
             for c in candidates {
                 let Some(id) = c.target.filter(|h| enabled.contains(h)) else {
                     continue;
                 };
-                targets.insert(id);
+                let path = c.root.join(&name);
                 let tier = if c.external {
-                    Tier::Symlink
+                    linker::live_tier(&path)?
                 } else {
                     Tier::ManagedCopy { hash: hash.clone() }
                 };
@@ -216,7 +252,7 @@ impl Skills {
                     source: source.clone(),
                     tier,
                 };
-                link.verify(&c.root.join(&name))?;
+                link.verify(&path)?;
                 plan.claims.roots.insert(id, c.root);
                 plan.claims
                     .links
@@ -248,23 +284,8 @@ impl Skills {
                 })?;
             }
         }
-        if !mounts.is_empty() {
-            hub.edit(|doc| {
-                let sources = doc["skills"]
-                    .as_table_mut()
-                    .unwrap()
-                    .entry("external_sources")
-                    .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
-                    .as_array_of_tables_mut()
-                    .unwrap();
-                for (mount, include) in mounts {
-                    let mut table = Table::new();
-                    table["id"] = value(format!("adopted_{}", sources.len() + 1));
-                    table["path"] = value(mount.to_string_lossy().as_ref());
-                    table["include"] = value(include);
-                    sources.push(table);
-                }
-            })?;
+        if !additions.is_empty() {
+            register_mounts(hub, &existing_mounts, additions)?;
         }
         Ok(plan)
     }
@@ -319,6 +340,55 @@ impl Skills {
         }
         Ok(())
     }
+}
+
+// The validated mount list retains TOML order. Extend only explicitly
+// filtered mounts, leaving all unrelated siblings outside the inventory.
+fn register_mounts(
+    hub: &mut Config,
+    existing: &[PathBuf],
+    additions: BTreeMap<PathBuf, Vec<String>>,
+) -> Result<(), Error> {
+    let mut sources = hub
+        .document()
+        .get("skills")
+        .and_then(|s| s.get("external_sources"))
+        .and_then(Item::as_array_of_tables)
+        .cloned()
+        .unwrap_or_default();
+    let mut used: BTreeSet<_> = sources
+        .iter()
+        .filter_map(|source| source.get("id")?.as_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut next = 1;
+    for (path, names) in additions {
+        if let Some(index) = existing.iter().position(|mount| *mount == path) {
+            let include = sources
+                .get_mut(index)
+                .and_then(|s| s.get_mut("include"))
+                .and_then(Item::as_array_mut)
+                .ok_or(Error::InvalidSkill)?;
+            for name in names {
+                include.push(name);
+            }
+        } else {
+            let id = loop {
+                let candidate = format!("adopted_{next}");
+                next += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            let mut table = Table::new();
+            table["id"] = value(id);
+            table["path"] = value(path.to_str().ok_or(Error::InvalidSkill)?);
+            table["include"] = value(names.into_iter().collect::<Array>());
+            sources.push(table);
+        }
+    }
+    hub.edit(|doc| doc["skills"]["external_sources"] = Item::ArrayOfTables(sources))?;
+    Ok(())
 }
 
 // Describe the exact changed range, never print arbitrary skill body text.
