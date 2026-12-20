@@ -92,7 +92,7 @@ impl Fixture {
 }
 
 #[test]
-fn lifecycle_preserves_all_siblings_and_detects_both_kinds_of_drift() {
+fn lifecycle_preserves_siblings_and_detects_removal_before_clean_rollback() {
     for indent in ["  ", "    ", "\t"] {
         let f = Fixture::new();
         f.configure("command='fixture'\nargs=['--verbose']");
@@ -122,7 +122,8 @@ fn lifecycle_preserves_all_siblings_and_detects_both_kinds_of_drift() {
         assert!(fs::read_to_string(&f.target)
             .unwrap()
             .starts_with(&format!("{{\n{indent}\"projects\"")));
-        let mut synced = f.document();
+        let clean = f.document();
+        let mut synced = clean.clone();
         assert_eq!(synced["mcpServers"]["demo"]["command"], "fixture");
         synced["mcpServers"]
             .as_object_mut()
@@ -140,9 +141,7 @@ fn lifecycle_preserves_all_siblings_and_detects_both_kinds_of_drift() {
         assert!(f
             .run(&["status", "--json"], 2)
             .contains("REMOVED_BY_HARNESS_APP"));
-        synced["mcpServers"]["demo"] = json!({"command":"modified"});
-        f.seed(&synced);
-        assert!(f.run(&["status"], 2).contains("MODIFIED_OUTSIDE_HUB"));
+        f.seed(&clean);
         f.run(&["rollback"], 0);
         assert_eq!(f.document().to_string(), original.to_string());
         f.run(&["rollback", "--prune"], 0);
@@ -429,4 +428,22 @@ fn r1_scoped_packages_are_allowed_but_opaque_arguments_are_refused() {
     }
     f.configure("command='safe'");
     f.check_storage();
+}
+
+#[test]
+fn r1_rollback_refuses_external_edits_after_creation_or_update() {
+    for update in [false, true] {
+        let f = Fixture::new();
+        f.configure("command='first'");
+        f.run(&["sync"], 0);
+        if update {
+            f.configure("command='second'");
+            f.run(&["sync"], 0);
+        }
+        f.seed(&json!({"mcpServers":{"demo":{"command":"external"}}}));
+        let before = fs::read(&f.target).unwrap();
+        assert!(f.run(&["status"], 2).contains("MODIFIED_OUTSIDE_HUB"));
+        f.run(&["rollback"], 1);
+        assert_eq!(fs::read(&f.target).unwrap(), before);
+    }
 }

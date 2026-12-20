@@ -214,8 +214,9 @@ impl Target<'_> {
                 return Err(Error::UnsafeJournal);
             }
             let live = self.entries.get(key);
+            let hash = |value: &Value| canonical_hash(value, self.mutable);
             if after.keys.get(key) != patch.after.keys.get(key)
-                || (edit.new.is_none() && live.is_some())
+                || live.map(hash) != edit.new.as_ref().map(hash)
                 || self
                     .entries
                     .keys()
