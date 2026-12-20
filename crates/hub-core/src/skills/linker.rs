@@ -53,6 +53,12 @@ pub fn absent(path: &Path) -> Result<(), Error> {
 /// Probe only at apply time so the actual tier can be journaled before
 /// publishing any skill. Never probe or create a file in the source.
 pub fn probe(source: &Path, root: &Path) -> Result<Tier, Error> {
+    #[cfg(feature = "cas-test-hooks")]
+    if super::FORCE_COPY.take() {
+        return Ok(Tier::ManagedCopy {
+            hash: tree_hash(source)?,
+        });
+    }
     probe_with(source, root, |dir, name| dir.symlink(source, name))
 }
 
@@ -132,6 +138,8 @@ pub fn copy_tracked(
     #[cfg(all(test, unix))]
     super::swaps::hit("install", target);
     anchor.mkdir(&temp)?;
+    #[cfg(feature = "cas-test-hooks")]
+    super::fail_at("copy-root").expect("simulate restart");
     let created = anchor.entry(&temp)?;
     let mut artifact = Artifact::new(target, &stage, created)?;
     let result = (|| -> Result<(), Error> {
@@ -143,6 +151,8 @@ pub fn copy_tracked(
             let name = leaf(&path)?;
             if let Some(bytes) = content {
                 let mut file = parent.pin.new_temp(name)?;
+                #[cfg(feature = "cas-test-hooks")]
+                super::fail_at("created-file").expect("simulate restart");
                 let id = crate::permissions::platform::file_identity(&file)?;
                 artifact.child(
                     &key,
@@ -180,6 +190,8 @@ pub fn copy_tracked(
                 parent.verify()?;
             } else {
                 parent.mkdir(name)?;
+                #[cfg(feature = "cas-test-hooks")]
+                super::fail_at("created-dir").expect("simulate restart");
                 artifact.child(&key, parent.entry(name)?, &mut tracking)?;
             }
         }
@@ -304,6 +316,9 @@ impl Link {
             Tier::Junction => return Err(Error::InvalidState),
             Tier::ManagedCopy { hash } => return copy_tracked(tracking, &self.source, path, hash),
         }
+
+        #[cfg(feature = "cas-test-hooks")]
+        super::fail_at("link-root").expect("simulate restart");
         let entry = pinned.entry(&temp)?;
         let mut artifact = Artifact::new(path, &stage, entry)?;
         artifact.record(&mut tracking)?;

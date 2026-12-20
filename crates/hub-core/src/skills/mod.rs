@@ -302,6 +302,7 @@ pub fn interrupt() -> Result<(), Error> {
 }
 #[cfg(feature = "cas-test-hooks")]
 thread_local! {
+    pub static FORCE_COPY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub static FAIL_AT:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
 }
 #[cfg(feature = "cas-test-hooks")]
