@@ -114,6 +114,24 @@ impl CasFileWriter {
     pub fn update(
         &self,
         path: &Path,
+        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        self.update_resolved(path, false, patch)
+    }
+
+    /// Refuse redirection before opening or tightening a preflighted target.
+    pub fn update_canonical(
+        &self,
+        path: &Path,
+        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        self.update_resolved(path, true, patch)
+    }
+
+    fn update_resolved(
+        &self,
+        path: &Path,
+        canonical: bool,
         mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         let absolute = if path.is_absolute() {
@@ -123,7 +141,13 @@ impl CasFileWriter {
         };
         let mut installed = false;
         let result = self.apply(
-            || crate::paths::resolved(&absolute, None),
+            || {
+                let path = crate::paths::resolved(&absolute, None)?;
+                if canonical && path != absolute {
+                    return Err(Error::PathChanged);
+                }
+                Ok(path)
+            },
             None,
             |raw| patch(raw).map(Some),
             || {

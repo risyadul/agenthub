@@ -155,10 +155,8 @@ impl<'a> Dir<'a> {
         if entry.kind != Kind::File || platform::file_identity(&f)? != entry.id {
             return Err(Error::PathChanged);
         }
-        if limit != u64::MAX {
-            // Do not import a hard link to another file, e.g. a store.
-            platform::check_plugin_file(&f)?;
-        }
+        // Reject hard links for both bounded imports and standalone copies.
+        platform::require_single_link(&f)?;
         let mut bytes = Vec::new();
         f.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {

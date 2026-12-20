@@ -285,6 +285,7 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
             if matches!(link.tier, skills::linker::Tier::ManagedCopy { .. }) {
                 continue;
             }
+            skills::preflight_parent(&root.join(name))?;
             if !approved.iter().any(|base| base.join(name) == link.source) {
                 return Err(Error::InvalidSkill);
             }

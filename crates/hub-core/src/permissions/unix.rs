@@ -177,7 +177,7 @@ fn owned(file: &File) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn check_plugin_file(file: &File) -> Result<(), Error> {
+pub(crate) fn require_single_link(file: &File) -> Result<(), Error> {
     if file.metadata()?.nlink() != 1 {
         return Err(Error::InvalidDestination);
     }
