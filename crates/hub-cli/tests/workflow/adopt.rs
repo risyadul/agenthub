@@ -309,3 +309,6 @@ fn adopt_byte_drift_in_assets_or_line_endings_blocks_merge() {
     assert_eq!(f.run(&["adopt"], 0).matches("Drift in").count(), 2);
     assert!(!f.paths.config_dir().join("skills").exists());
 }
+
+#[path = "adopt_r1.rs"]
+mod round_one;
