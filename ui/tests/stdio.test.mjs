@@ -1,0 +1,31 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { sensitiveArgument, identifier } from '../src/lib/stdio.ts'
+
+test('WARN-004 accepts benign underscore option assignments', () => {
+  for (const arg of [
+    '--max_old_space_size=4096',
+    '--max-old-space-size=4096',
+    '--http2-max-session-memory',
+    '--foo_bar=abc123',
+  ])
+    assert.equal(sensitiveArgument(arg), false)
+})
+test('WARN-004 rejects opaque values, padding and credential flags', () => {
+  for (const arg of [
+    'abcd_EFGH_12345678901234',
+    '--flag=abcd_EFGH_abcdefghijklmno',
+    '--flag=abcd_EFGH_12345678901234',
+    '--some_option=abcd_EFGH_12345678901234',
+    'abcd_EFGH_123456789012==',
+    '--abcd_EFGH_1234567890==',
+    '--api_key=x',
+    '--token',
+    '-H',
+  ])
+    assert.equal(sensitiveArgument(arg), true)
+})
+test('IDs and binding keys are bounded ASCII identifiers', () => {
+  for (const id of ['', 'a/b', 'a.b', 'é', 'a'.repeat(65)]) assert.equal(identifier.test(id), false)
+  assert.ok(identifier.test('a_-1'.repeat(16)))
+})

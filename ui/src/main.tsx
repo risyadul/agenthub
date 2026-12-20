@@ -66,7 +66,7 @@ function App() {
         data={data}
         dark={dark}
         toggle={() => setDark(!dark)}
-        refresh={() => void load()}
+        refresh={() => load()}
       />
     )
   return (

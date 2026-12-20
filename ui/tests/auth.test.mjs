@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { exchange, hasSession, overview, registerTab } from '../src/api/client.ts'
+import { api, StoreBusy, exchange, hasSession, overview, registerTab } from '../src/api/client.ts'
 
 test('exchange and tab lifecycle use a port-scoped bearer and no cookies', async (t) => {
   const values = new Map()
@@ -34,4 +34,19 @@ test('exchange and tab lifecycle use a port-scoped bearer and no cookies', async
   } finally {
     cleanup()
   }
+})
+
+test('editor writes use the same session, JSON and CSRF guard and report lock conflicts', async (t) => {
+  globalThis.sessionStorage = { getItem: () => 'fixture' }
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    assert.equal(options.headers.Authorization, 'Bearer fixture')
+    assert.equal(options.headers['Content-Type'], 'application/json')
+    assert.equal(options.headers['X-AgentHub-CSRF'], '1')
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.redirect, 'error')
+    assert.equal(path, '/api/v1/mcp')
+    return new Response(null, { status: 409 })
+  })
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'])
+    await assert.rejects(api('mcp', method, {}), StoreBusy)
 })
