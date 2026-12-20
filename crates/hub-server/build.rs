@@ -1,18 +1,15 @@
 use std::{env, fs, io::Write, path::Path};
 
-const MARKER: &str = "<!-- AGENTHUB_DEBUG_UI_STUB -->";
-const LEGACY_MESSAGE: &str = "Debug build without dashboard.";
+#[path = "src/ui_index.rs"]
+mod ui_index;
+use ui_index::{LEGACY_MESSAGE, MARKER};
 
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=ui-dist/index.html");
+    println!("cargo:rerun-if-changed=src/ui_index.rs");
     let index = Path::new("ui-dist/index.html");
     if env::var("PROFILE").as_deref() == Ok("release") {
-        if !cfg!(feature = "headless-no-ui")
-            && (!index.is_file() || {
-                let html = fs::read_to_string(index)?;
-                html.trim().is_empty() || html.contains(MARKER) || html.contains(LEGACY_MESSAGE)
-            })
-        {
+        if !ui_index::release_ready(index, cfg!(feature = "headless-no-ui"))? {
             panic!("Release requires a built ui-dist/index.html. Build the dashboard or enable headless-no-ui.");
         }
     } else if !index.try_exists()? {

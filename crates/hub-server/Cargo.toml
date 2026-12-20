@@ -8,3 +8,6 @@ publish = false
 
 [features]
 headless-no-ui = []
+
+[dev-dependencies]
+tempfile.workspace = true
