@@ -86,6 +86,11 @@ impl Home {
     }
 
     fn run(&self, expected: &[&str], extra: &[&str]) -> Value {
+        self.outputs(expected, extra).1
+    }
+
+    fn outputs(&self, expected: &[&str], extra: &[&str]) -> (String, Value) {
+        let mut human = String::new();
         let root = self.root.path();
         let before = snapshot(root);
         let mut report = Value::Null;
@@ -115,22 +120,18 @@ impl Home {
                 Some(if expected.is_empty() { 0 } else { 2 }),
                 "{text}"
             );
-            if expected == ["unsafe_paths"] {
-                assert!(!text.contains("store_malformed"));
-                if !json {
-                    assert_eq!(text.lines().count(), 1);
-                }
-            }
             for needle in expected {
                 assert!(text.contains(needle), "missing {needle} in {text}");
             }
             if json {
                 report = serde_json::from_str(&text).unwrap();
                 assert_eq!(report["clean"], expected.is_empty());
+            } else {
+                human = text;
             }
             assert_eq!(before, snapshot(root));
         }
-        report
+        (human, report)
     }
 }
 
@@ -439,8 +440,12 @@ fn doctor_r1_block_001_rejects_linked_ancestors_and_trailing_components() {
     symlink(data, &link).unwrap();
     symlink(data.parent().unwrap(), &ancestor).unwrap();
     for path in [link.join("."), link.join(""), ancestor.join("agenthub")] {
-        let report = home.run(&["unsafe_paths"], &["--data-dir", path.to_str().unwrap()]);
+        let (human, report) =
+            home.outputs(&["unsafe_paths"], &["--data-dir", path.to_str().unwrap()]);
+        assert_eq!(human.lines().count(), 1);
+        assert!(!human.contains("store_malformed"));
         assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(report["diagnostics"][0]["code"], "unsafe_paths");
     }
 }
 
