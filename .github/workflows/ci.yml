@@ -48,7 +48,11 @@ jobs:
       - name: Check generated browser contracts
         run: git diff --exit-code -- ui/src/api/generated.ts
       - run: cargo build --release -p hub-cli
-      - run: cargo build --release -p hub-cli --features headless-no-ui
+      - name: Check Relay against the embedded release
+        run: |
+          pnpm --dir ui exec playwright install chromium --only-shell
+          pnpm --dir ui e2e
+      - run: cargo build --release -p hub-cli --no-default-features --features headless-no-ui
       - name: Record CLI cold starts
         continue-on-error: true
         shell: bash
