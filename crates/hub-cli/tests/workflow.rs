@@ -493,3 +493,21 @@ fn r1_disjoint_changes_can_still_be_rolled_back_out_of_order() {
         json!({"other":{"command":"second"}})
     );
 }
+
+#[test]
+fn r1_unmanaged_integer_survives_both_writes_exactly() {
+    let f = Fixture::new();
+    f.configure("command='managed'");
+    let number = "18446744073709551617";
+    hub_core::fs::CasFileWriter::default()
+        .update(&f.target, |_| {
+            Ok(format!(r#"{{"setting":{number}}}"#).into_bytes())
+        })
+        .unwrap();
+    for command in ["sync", "rollback"] {
+        f.run(&[command], 0);
+        assert!(fs::read_to_string(&f.target)
+            .unwrap()
+            .contains(&format!(r#""setting": {number}"#)));
+    }
+}
