@@ -152,7 +152,22 @@ pub trait HarnessAdapter {
     fn is_app_managed_mcp(&self, _id: &str, _entry: &Value) -> bool {
         false
     }
-    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    /// Resolve only the primary destination, independently of migration
+    /// links or other conditions specific to an enabled harness.
+    fn canonical_target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    fn validate_links(&self, _paths: &HostPaths, _target: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+        let target = self.canonical_target_path(paths)?;
+        for other in crate::ADAPTERS {
+            if self.id() != other.id() && other.canonical_target_path(paths)? == target {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        self.validate_links(paths, &target)?;
+        Ok(target)
+    }
     fn warnings(
         &self,
         _paths: &HostPaths,

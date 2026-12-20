@@ -4,7 +4,7 @@ use hub_core::{
     Error, HostPaths,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct AntigravityAdapter;
 
@@ -71,19 +71,20 @@ impl HarnessAdapter for AntigravityAdapter {
             reload_requirement: ReloadRequirement::RestartPanel,
         }
     }
-    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
-        let gemini = paths.home()?.join(".gemini");
-        let target = paths.harness_destination(&gemini.join("config/mcp_config.json"))?;
+    fn canonical_target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+        paths.harness_destination(&paths.home()?.join(".gemini/config/mcp_config.json"))
+    }
+    fn validate_links(&self, paths: &HostPaths, target: &Path) -> Result<(), Error> {
         // On migrated installs both names must resolve to the same file.
         // A dangling migration link is harmless before the first sync.
-        let legacy = gemini.join("antigravity/mcp_config.json");
+        let legacy = paths.home()?.join(".gemini/antigravity/mcp_config.json");
         if legacy.is_symlink()
             && legacy.try_exists()?
             && paths.harness_destination(&legacy)? != target
         {
             return Err(Error::PathChanged);
         }
-        Ok(target)
+        Ok(())
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
         json::entries(&document(raw)?.0)

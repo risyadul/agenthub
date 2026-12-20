@@ -4,8 +4,7 @@ pub mod status;
 pub mod sync;
 
 use hub_adapters::{
-    AntigravityAdapter, ClaudeAdapter, CodexAdapter, CommandProbe, HarnessAdapter, HarnessId,
-    ReloadRequirement, VersionCache,
+    CommandProbe, HarnessAdapter, HarnessId, ReloadRequirement, VersionCache, ADAPTERS,
 };
 use hub_core::{
     config::{Config, Kind},
@@ -18,8 +17,6 @@ use std::{
     fs, io,
     path::PathBuf,
 };
-
-const ADAPTERS: &[&dyn HarnessAdapter] = &[&ClaudeAdapter, &CodexAdapter, &AntigravityAdapter];
 
 fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
     ADAPTERS
@@ -177,13 +174,6 @@ impl<'a> Session<'a> {
         adapter: &'static dyn HarnessAdapter,
     ) -> Result<Self, Error> {
         let path = adapter.target_path(paths)?;
-        // Resolve other harness names even when disabled, without reading
-        // their configuration. An alias must never inherit another ledger.
-        if ADAPTERS.iter().any(|other| {
-            other.id() != adapter.id() && other.target_path(paths).is_ok_and(|p| p == path)
-        }) {
-            return Err(Error::InvalidDestination);
-        }
         let raw = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,

@@ -95,8 +95,10 @@ impl HarnessAdapter for CodexAdapter {
     fn is_app_managed_mcp(&self, id: &str, _: &Value) -> bool {
         id.eq_ignore_ascii_case("node_repl")
     }
-    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
-        let path = paths.harness_destination(&paths.codex_home()?.join("config.toml"))?;
+    fn canonical_target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+        paths.harness_destination(&paths.codex_home()?.join("config.toml"))
+    }
+    fn validate_links(&self, paths: &HostPaths, path: &std::path::Path) -> Result<(), Error> {
         // A linked default config must never turn a named profile into a write target.
         if path.file_name().is_some_and(|name| {
             name.to_string_lossy()
@@ -109,11 +111,11 @@ impl HarnessAdapter for CodexAdapter {
         // The global path may be linked through a profile or both names
         // may independently resolve to the same ordinary file.
         for (_, profile) in profiles(paths)? {
-            if aliases_target(paths, profile, &path)? {
+            if aliases_target(paths, profile, path)? {
                 return Err(Error::InvalidDestination);
             }
         }
-        Ok(path)
+        Ok(())
     }
     fn read_snapshot(&self, raw: Option<&[u8]>) -> Result<(Entries, ProfileKeys), Error> {
         let doc = document(raw)?;

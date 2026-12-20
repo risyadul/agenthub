@@ -27,7 +27,7 @@ impl HarnessAdapter for ClaudeAdapter {
             reload_requirement: ReloadRequirement::ReconnectMcp,
         }
     }
-    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+    fn canonical_target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
         paths.harness_destination(&paths.home()?.join(".claude.json"))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
