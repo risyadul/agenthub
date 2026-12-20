@@ -1,0 +1,63 @@
+use super::Session;
+use hub_core::{planner, redact, Error, HostPaths};
+use serde_json::json;
+
+pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
+    let Some(session) = Session::enabled(paths, false)? else {
+        if as_json {
+            println!(
+                "{}",
+                json!({"harness":"claude","enabled":false,"clean":true})
+            );
+        } else {
+            println!("Claude Code is disabled.");
+        }
+        return Ok(0);
+    };
+    let plan = session.plan(&Default::default())?;
+    let drift: std::collections::BTreeMap<_, _> = session
+        .ownership
+        .drift(
+            &session.entries,
+            session.adapter.capabilities().app_mutable_subfields,
+        )
+        .into_iter()
+        .map(|(id, kind)| (redact::text(&id), kind))
+        .collect();
+    let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
+    let diff = session.adapter.diff(&session.entries, &plan.patch)?;
+    if as_json {
+        println!(
+            "{}",
+            json!({
+                "harness":session.adapter.id(),"clean":clean,
+                "managed":session.ownership.keys.keys().map(|s|redact::text(s)).collect::<Vec<_>>(),
+                "drift":drift,"FIRST_SYNC_COLLISION":redact::json(&json!(plan.collisions)),
+                "preview":planner::preview(&session.entries),"diff":diff,
+                "unsafe_for_backup":plan.unsafe_for_backup(),
+            })
+        );
+    } else {
+        println!(
+            "Claude Code — {}",
+            if clean { "clean" } else { "pending changes" }
+        );
+        for key in session.ownership.keys.keys() {
+            println!("Managed {}", redact::text(key));
+        }
+        for (id, kind) in drift {
+            println!("{} {}", id, json!(kind).as_str().unwrap());
+            if kind == hub_core::state::Drift::RemovedByHarnessApp {
+                println!("Close or reload Claude Code, then run agenthub sync.");
+            }
+        }
+        for id in &plan.collisions {
+            println!("FIRST_SYNC_COLLISION {}", redact::text(id));
+        }
+        print!("{diff}");
+        if plan.unsafe_for_backup() {
+            println!("{}", Error::UnsafeJournal);
+        }
+    }
+    Ok(if clean { 0 } else { 2 })
+}

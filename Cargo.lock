@@ -215,7 +215,10 @@ name = "hub-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "hub-adapters",
+ "hub-core",
  "hub-server",
+ "serde_json",
  "tempfile",
 ]
 

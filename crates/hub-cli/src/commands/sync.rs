@@ -1,0 +1,56 @@
+use super::Session;
+use hub_core::{
+    config::validate_id,
+    planner::Resolution,
+    redact,
+    state::{Journal, Retention},
+    Error, HostPaths,
+};
+use std::collections::BTreeMap;
+
+pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Error> {
+    let mut choices = BTreeMap::<String, Resolution>::new();
+    for option in options {
+        let (name, value) = option.split_once('=').ok_or(Error::InvalidCollision)?;
+        validate_id(name)?;
+        if choices
+            .insert(name.to_ascii_lowercase(), value.parse()?)
+            .is_some()
+        {
+            return Err(Error::InvalidCollision);
+        }
+    }
+    let Some(mut session) = Session::enabled(paths, !dry)? else {
+        println!("Claude Code is disabled.");
+        return Ok(0);
+    };
+    let plan = session.plan(&choices)?;
+    print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
+    if !plan.collisions.is_empty() {
+        for id in &plan.collisions {
+            eprintln!("FIRST_SYNC_COLLISION {}. Use --collision SERVER=takeover, rename:ALIAS or exclude.",redact::text(id));
+        }
+        return Ok(2);
+    }
+    if plan.unsafe_for_backup() {
+        if dry {
+            eprintln!("{}", Error::UnsafeJournal);
+            return Ok(2);
+        }
+        return Err(Error::UnsafeJournal);
+    }
+    session.check_version(&plan.patch)?;
+    if dry {
+        return Ok(if plan.changed() { 2 } else { 0 });
+    }
+    if plan.changed() {
+        let journal = Journal::new(vec![plan.patch])?;
+        session.store.record(&journal)?;
+        session.commit(&journal.tx_id, false, &journal.files[0], plan.reload)?;
+        println!("Applied transaction {}", journal.tx_id);
+    } else {
+        println!("Already in sync.");
+    }
+    session.store.prune(Retention::default(), |_| Ok(()))?;
+    Ok(0)
+}
