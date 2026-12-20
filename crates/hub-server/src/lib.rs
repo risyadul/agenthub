@@ -13,7 +13,7 @@ mod ui_index;
 
 use axum::{
     extract::DefaultBodyLimit,
-    http::{header, StatusCode, Uri},
+    http::{StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -61,7 +61,7 @@ async fn asset(uri: Uri) -> Response {
         Some("svg") => "image/svg+xml",
         _ => "application/octet-stream",
     };
-    ([(header::CONTENT_TYPE, mime)], file.contents()).into_response()
+    ([(axum::http::header::CONTENT_TYPE, mime)], file.contents()).into_response()
 }
 
 #[cfg(feature = "headless-no-ui")]
