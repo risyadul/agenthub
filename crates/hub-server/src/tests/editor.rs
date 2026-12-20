@@ -445,3 +445,21 @@ async fn r1_block_001_direct_secret_creation_cannot_overwrite_a_live_uri() {
     body["value"] = json!("replacement");
     check(&app, req("POST", "secrets", body), 409).await;
 }
+
+#[tokio::test]
+async fn r1_block_002_server_rejects_repeated_writes_but_permits_reference_reuse() {
+    for http in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let app = session(&home);
+        let mut editor = if http {
+            json!({"transport":"http","id":"docs","url":"https://example.invalid","harnesses":["claude"]})
+        } else {
+            command("-y")
+        };
+        editor["bindings"] = json!([{"key":"First","uri":"secret://docs/API"},{"key":"Second","uri":"secret://docs/API"}]);
+        let input = json!({"editor":editor,"create":true,"replacements":[{"key":"First","value":"one"},{"key":"Second","value":"two"}]});
+        check(&app, req("POST", "secrets?stage", input), 422).await;
+        assert!(!app.paths.data_dir().join("secrets.json").exists());
+        check(&app, req("POST", "mcp", editor), 200).await;
+    }
+}

@@ -60,7 +60,7 @@ struct Configs {
     hub: Document,
     mcp: Document,
     enabled: BTreeSet<HarnessId>,
-    _guard: Option<ProcessLock>,
+    guard: Option<ProcessLock>,
 }
 impl Configs {
     fn open(paths: &HostPaths, write: bool) -> Result<Self, Error> {
@@ -79,11 +79,11 @@ impl Configs {
             hub,
             mcp,
             enabled,
-            _guard: guard,
+            guard,
         })
     }
 
-    fn save(self, paths: &HostPaths) -> Result<Value, Error> {
+    fn save(&self, paths: &HostPaths) -> Result<Value, Error> {
         paths.create_config_dir()?;
         self.hub.verify()?;
         self.mcp.verify()?;

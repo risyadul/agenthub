@@ -12,8 +12,10 @@ use hub_core::{
     redact,
     state::{safe_entry, Choice, Entries, Ledger, Ownership},
 };
+use hub_secrets::{FileSecretStore, SecretValue};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use toml_edit::{value, Table};
 
 #[derive(Deserialize)]
@@ -24,8 +26,8 @@ struct Binding {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Editor {
-    id: String,
+pub(super) struct Editor {
+    pub(super) id: String,
     transport: String,
     command: Option<String>,
     #[serde(default)]
@@ -348,76 +350,179 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
         Some("preview") if input.is_some() => true,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    blocking(move || {
-        visible_id(&id)?;
-        let paths = &app.paths;
-        let mut files = Configs::open(paths, !preview)?;
-        paths.check_config_dir()?;
-        let existing = files
-            .mcp
-            .config
-            .document()
-            .get("servers")
-            .and_then(|v| v.get(&id));
-        if existing.is_some() == (method == Method::POST) {
-            return Err(Error::InvalidCollision);
-        }
-        if let Some(editor) = &input {
-            editor.validate()?;
-        }
-        if existing.and_then(Item::as_table_like).is_some_and(|base| {
-            !editable(base)
-                || connection(&Server {
-                    base,
-                    overrides: None,
-                })
-                .is_null()
-        }) {
-            return Err(Error::InvalidServer);
-        }
-        let mut before = BTreeSet::new();
-        if let Some(base) = existing.and_then(Item::as_table_like) {
-            for adapter in ADAPTERS {
-                let h = adapter.id();
-                if effective_name(base, &id, h.name(), files.mcp.config.document())?.is_some() {
-                    before.insert(h);
-                }
+    blocking(move || commit(&app.paths, method, id, input, preview, BTreeMap::new())).await
+}
+
+pub(super) fn commit(
+    paths: &HostPaths,
+    method: Method,
+    id: String,
+    mut input: Option<Editor>,
+    preview: bool,
+    mut replacements: BTreeMap<String, SecretValue>,
+) -> Result<Value, Error> {
+    visible_id(&id)?;
+    let mut files = Configs::open(paths, !preview)?;
+    paths.check_config_dir()?;
+    let existing = files
+        .mcp
+        .config
+        .document()
+        .get("servers")
+        .and_then(|v| v.get(&id));
+    if existing.is_some() == (method == Method::POST) {
+        return Err(Error::InvalidCollision);
+    }
+    let mut draft = BTreeMap::new();
+    if let Some(editor) = &mut input {
+        editor.validate()?;
+        let mut requested = BTreeSet::new();
+        for binding in &mut editor.bindings {
+            let Some(value) = replacements.remove(&binding.key) else {
+                continue;
+            };
+            if !binding.uri.starts_with("secret://")
+                || !requested.insert(binding.uri.clone())
+                || (editor.transport == "http"
+                    && value.expose().iter().any(|b| matches!(b, b'\n' | b'\r')))
+            {
+                return Err(Error::InvalidServer);
+            }
+            // A replacement is a new binding. The old runtime and any
+            // other destinations sharing its URI continue to use it.
+            binding.uri = format!("secret://{id}/r_{}", crate::security::random::<10>()?);
+            if draft.insert(binding.uri.clone(), value).is_some() {
+                return Err(Error::InvalidCollision);
             }
         }
-        files.mcp.config.edit(|doc| {
-            let servers = doc
-                .entry("servers")
-                .or_insert(Item::Table(Table::new()))
-                .as_table_like_mut()
-                .unwrap();
-            if let Some(input) = &input {
-                let table = child(servers, &id);
-                input.update(table);
-                if method == Method::POST {
-                    set(table, "harnesses", targets(&input.harnesses));
-                } else {
-                    retarget(table, &before, &files.enabled, &input.harnesses);
-                }
+    }
+    if !replacements.is_empty() {
+        return Err(Error::InvalidServer);
+    }
+    if existing.and_then(Item::as_table_like).is_some_and(|base| {
+        !editable(base)
+            || connection(&Server {
+                base,
+                overrides: None,
+            })
+            .is_null()
+    }) {
+        return Err(Error::InvalidServer);
+    }
+    let mut before = BTreeSet::new();
+    if let Some(base) = existing.and_then(Item::as_table_like) {
+        for adapter in ADAPTERS {
+            let h = adapter.id();
+            if effective_name(base, &id, h.name(), files.mcp.config.document())?.is_some() {
+                before.insert(h);
+            }
+        }
+    }
+    files.mcp.config.edit(|doc| {
+        let servers = doc
+            .entry("servers")
+            .or_insert(Item::Table(Table::new()))
+            .as_table_like_mut()
+            .unwrap();
+        if let Some(input) = &input {
+            let table = child(servers, &id);
+            input.update(table);
+            if method == Method::POST {
+                set(table, "harnesses", targets(&input.harnesses));
             } else {
-                servers.remove(&id);
+                retarget(table, &before, &files.enabled, &input.harnesses);
             }
+        } else {
+            servers.remove(&id);
+        }
+    })?;
+    let output = inventory(&files, paths)?;
+    if preview {
+        return Ok(output);
+    }
+    if method == Method::POST
+        && !output["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["id"] == id)
+            .flat_map(|row| row["effective"].as_array().into_iter().flatten())
+            .any(|target| target["state"] == "active")
+    {
+        return Err(Error::InvalidServer);
+    }
+    if draft.is_empty() {
+        return files.save(paths);
+    }
+    publish(paths, &files, &draft, || files.save(paths))
+}
+
+fn publish(
+    paths: &HostPaths,
+    files: &Configs,
+    draft: &BTreeMap<String, SecretValue>,
+    save: impl FnOnce() -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let lock = files.guard.as_ref().ok_or(Error::InvalidState)?;
+    let mut store = FileSecretStore::under_lock(paths, lock);
+    store.create_many(draft)?;
+    let result = save();
+    if result.is_err() {
+        // A post-rename error can still mean the config landed. Never
+        // delete an installed reference, including a harness override.
+        store.discard_draft(draft, || {
+            let current = Document::load(paths.config_dir(), Kind::Mcp)?;
+            let mut keep = BTreeSet::new();
+            fn collect(item: &Item, keep: &mut BTreeSet<String>) {
+                if let Some(value) = item.as_str().filter(|s| s.starts_with("secret://")) {
+                    keep.insert(value.to_owned());
+                }
+                if let Some(table) = item.as_table_like() {
+                    for (_, child) in table.iter() {
+                        collect(child, keep);
+                    }
+                }
+            }
+            collect(current.config.document().as_item(), &mut keep);
+            Ok(keep)
         })?;
-        let output = inventory(&files, paths)?;
-        if preview {
-            return Ok(output);
-        }
-        if method == Method::POST
-            && !output["servers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|row| row["id"] == id)
-                .flat_map(|row| row["effective"].as_array().into_iter().flatten())
-                .any(|target| target["state"] == "active")
-        {
-            return Err(Error::InvalidServer);
-        }
-        files.save(paths)
-    })
-    .await
+    }
+    result
+}
+
+#[test]
+fn r1_block_001_config_conflict_discards_only_unreferenced_fresh_keys() {
+    use hub_secrets::SecretStore;
+    let home = tempfile::tempdir().unwrap();
+    let paths = HostPaths::resolve(&hub_core::HostEnv::isolated(home.path())).unwrap();
+    paths.create_config_dir().unwrap();
+    let files = Configs::open(&paths, true).unwrap();
+    let mut store = FileSecretStore::under_lock(&paths, files.guard.as_ref().unwrap());
+    let live = "secret://demo/live";
+    store.set(live, SecretValue::new("old").unwrap()).unwrap();
+    let draft = |key: &str| {
+        (
+            format!("secret://demo/{key}"),
+            SecretValue::new("draft").unwrap(),
+        )
+    };
+    // Even a late collision must abort the entire insertion.
+    assert!(matches!(
+        store.create_many(&BTreeMap::from([draft("first"), draft("live")])),
+        Err(Error::InvalidCollision)
+    ));
+    assert_eq!(store.list().unwrap(), [live]);
+    let result = publish(
+        &paths,
+        &files,
+        &BTreeMap::from([draft("fresh"), draft("claimed")]),
+        || {
+            assert_eq!(store.list()?.len(), 3);
+            std::fs::write(paths.config_dir().join("mcp.toml"),"schema_version=1\n[servers.other]\ncommand='example'\nsecret_env={VALUE='secret://demo/claimed'}")?;
+            files.save(&paths)
+        },
+    );
+    assert!(matches!(result, Err(Error::ConcurrentWrite)));
+    assert_eq!(store.list().unwrap(), ["secret://demo/claimed", live]);
+    assert!(store.get(live).unwrap().expose() == b"old");
 }
