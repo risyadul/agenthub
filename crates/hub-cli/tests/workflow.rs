@@ -347,3 +347,86 @@ fn symlinks_into_agenthub_storage_are_refused() {
         fs::remove_file(&f.target).unwrap();
     }
 }
+
+#[test]
+fn r1_sensitive_assignments_and_url_segments_are_never_exported() {
+    for (key, prefix) in [
+        ("args", "API_KEY="),
+        ("url", concat!("https://example.invalid/a/", "sk", "-")),
+    ] {
+        let entry = |label: &str| {
+            let value = format!("{prefix}{label}");
+            if key == "args" {
+                json!({"command":"env","args":[value,"fixture"]})
+            } else {
+                json!({"type":"http","url":value})
+            }
+        };
+        let f = Fixture::new();
+        f.configure("command='new'");
+        for (label, args, code) in [
+            ("SYNTHETIC_1", &["status", "--json"][..], 2),
+            (
+                "SYNTHETIC_2",
+                &["sync", "--dry-run", "--collision", "demo=takeover"],
+                2,
+            ),
+            ("SYNTHETIC_3", &["sync", "--collision", "demo=takeover"], 1),
+        ] {
+            let old = json!({"mcpServers":{"demo":entry(label)}});
+            f.seed(&old);
+            let before = fs::read(&f.target).unwrap();
+            f.run(args, code);
+            assert_eq!(fs::read(&f.target).unwrap(), before);
+            f.check_storage();
+        }
+        let forward = Fixture::new();
+        let value = format!("{prefix}SYNTHETIC_4");
+        forward.configure(&if key == "args" {
+            format!("command='env'\nargs=['{value}','fixture']")
+        } else {
+            format!("url='{value}'")
+        });
+        forward.run(&["status", "--json"], 2);
+        forward.run(&["sync", "--dry-run"], 2);
+        forward.run(&["sync"], 1);
+        assert!(!forward.target.exists());
+        forward.configure("command='safe'");
+        forward.check_storage();
+    }
+}
+
+#[test]
+fn r1_url_segment_and_assignment_mask_the_entire_value() {
+    for arg in [
+        concat!("https://example.invalid/", "sk", "-example.1"),
+        "API_TOKEN=example.2",
+    ] {
+        let entry = json!({"args":[arg]});
+        assert!(!hub_core::state::safe_entry(&entry));
+        assert!(
+            !hub_core::redact::json(&entry).to_string().contains(".1")
+                && !hub_core::redact::json(&entry).to_string().contains(".2")
+        );
+    }
+}
+
+#[test]
+fn r1_scoped_packages_are_allowed_but_opaque_arguments_are_refused() {
+    let f = Fixture::new();
+    let package = "@modelcontextprotocol/server-filesystem";
+    f.configure(&format!("command='npx'\nargs=['{package}']"));
+    f.run(&["sync"], 0);
+    assert_eq!(f.document()["mcpServers"]["demo"]["args"][0], package);
+    let before = fs::read(&f.target).unwrap();
+    for arg in [
+        "SYNTHETIC_opaque_argument_123",
+        concat!("sk", "-SYNTHETIC_5"),
+    ] {
+        f.configure(&format!("command='npx'\nargs=['{package}','{arg}']"));
+        f.run(&["sync"], 1);
+        assert_eq!(fs::read(&f.target).unwrap(), before);
+    }
+    f.configure("command='safe'");
+    f.check_storage();
+}

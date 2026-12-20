@@ -199,16 +199,17 @@ pub fn safe_entry(entry: &Value) -> bool {
         return false;
     };
     obj.iter().all(|(k, v)| match k.as_str() {
-        "command" | "url" | "cwd" => v.is_string(),
+        "command" | "url" | "cwd" => v.as_str().is_some_and(|s| redact::safe_inline(s, false)),
         "type" => matches!(v.as_str(), Some("stdio" | "http" | "sse")),
-        "args" => v
-            .as_array()
-            .is_some_and(|args| args.iter().all(Value::is_string)),
+        "args" => v.as_array().is_some_and(|args| {
+            args.iter()
+                .all(|arg| arg.as_str().is_some_and(|s| redact::safe_inline(s, true)))
+        }),
         "timeout" => v.is_number(),
         "enabled" | "disabled" => v.is_boolean(),
         "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),
         _ => false,
-    }) && redacted_entry(entry) == *entry
+    })
 }
 
 pub fn canonical_hash(entry: &Value, mutable: &[&str]) -> String {
