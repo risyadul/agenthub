@@ -14,7 +14,10 @@ pub fn run(
     if let Some(applied) = recovery {
         let mut store = Store::open(paths)?;
         let tx = tx.ok_or(Error::UnknownTransaction)?;
-        store.confirm(&ClaudeAdapter.target_path(paths)?, &tx, applied)?;
+        let path = ClaudeAdapter.target_path(paths)?;
+        store.confirm(&path, &tx, applied, |absent| {
+            ClaudeAdapter.check_absence(paths, &path, absent)
+        })?;
         println!("Confirmed transaction {tx}. Harness unchanged.");
         return Ok(0);
     }

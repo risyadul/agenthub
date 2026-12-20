@@ -38,7 +38,7 @@ impl CasFileWriter {
     pub fn update(
         &self,
         path: &Path,
-        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         let absolute = if path.is_absolute() {
             path.to_owned()
@@ -49,7 +49,7 @@ impl CasFileWriter {
         let result = self.apply(
             || crate::paths::resolved(&absolute, None),
             None,
-            patch,
+            |raw| patch(raw).map(Some),
             || installed = true,
         );
         // Verification, reopening and path checks can all fail after rename.
@@ -61,18 +61,35 @@ impl CasFileWriter {
         }
     }
 
+    /// Check a harness precondition against a stable snapshot without
+    /// replacing, reformatting or creating the file.
+    pub fn check(
+        path: &Path,
+        mut validate: impl FnMut(Option<&[u8]>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !path.is_absolute() {
+            return Err(Error::InvalidDestination);
+        }
+        Self::default().apply(
+            || crate::paths::resolved(path, None),
+            None,
+            |raw| validate(raw).map(|()| None),
+            || unreachable!(),
+        )
+    }
+
     /// Runtime files always use restricted permissions and the HostPaths
     /// boundary check for the destination and its temporary sibling.
     pub fn update_data(
         paths: &HostPaths,
         relative: &Path,
-        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         paths.create_data_dir()?;
         Self::new(PermissionMode::EnforceRestricted).apply(
             || paths.runtime_destination(relative),
             Some(paths),
-            patch,
+            |raw| patch(raw).map(Some),
             || {},
         )
     }
@@ -81,7 +98,7 @@ impl CasFileWriter {
         &self,
         resolve: impl Fn() -> Result<PathBuf, Error>,
         runtime: Option<&HostPaths>,
-        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, Error>,
         after_replace: impl FnOnce(),
     ) -> Result<(), Error> {
         let path = resolve()?;
@@ -160,6 +177,20 @@ impl CasFileWriter {
                     platform::verify_private(&file)?;
                 }
             }
+            let Some(output) = output else {
+                let current = open(&parent, name, false)?;
+                if !same_snapshot(&original, &current)?
+                    || current.as_ref().map(read).transpose()? != bytes
+                {
+                    continue;
+                }
+                recheck()?;
+                // The directory entry can change while reading a handle.
+                if !same_snapshot(&current, &open(&parent, name, false)?)? {
+                    continue;
+                }
+                return Ok(());
+            };
             let random =
                 getrandom::u64().map_err(|_| io::Error::other("cannot generate temporary name"))?;
             let sibling = OsString::from(format!("{PREFIX}{}-{random:016x}", std::process::id()));

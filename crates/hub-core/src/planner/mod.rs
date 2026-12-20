@@ -311,6 +311,12 @@ pub fn patched(
     patch: &FilePatch,
     mutable: &[&str],
 ) -> Result<Entries, Error> {
+    if patch
+        .required_absences()
+        .any(|key| entries.contains_key(key))
+    {
+        return Err(Error::ConcurrentWrite);
+    }
     for (key, edit) in &patch.edits {
         let hash = |v: &Value| canonical_hash(v, mutable);
         if entries.get(key).map(hash) != edit.previous.as_ref().map(hash)

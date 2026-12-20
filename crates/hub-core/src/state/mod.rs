@@ -5,7 +5,10 @@ use crate::{redact, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 pub use store::{Retention, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -61,6 +64,8 @@ pub struct Pending {
     pub rollback: bool,
     pub path: PathBuf,
     pub after: Ownership,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub require_absent: BTreeSet<String>,
     #[serde(default)]
     pub previous: BTreeMap<String, Option<String>>,
     pub expected: BTreeMap<String, Option<String>>,
@@ -112,6 +117,15 @@ pub struct FilePatch {
 }
 
 impl FilePatch {
+    /// Restoring a missing owner without writing its entry is conditional
+    /// on that exact spelling staying absent, even if a case variant exists.
+    pub fn required_absences(&self) -> impl Iterator<Item = &String> {
+        self.after
+            .keys
+            .keys()
+            .filter(|key| !self.before.keys.contains_key(*key) && !self.edits.contains_key(*key))
+    }
+
     pub fn touched_names(&self) -> std::collections::BTreeSet<String> {
         self.edits
             .keys()

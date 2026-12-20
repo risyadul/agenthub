@@ -51,12 +51,31 @@ impl<'a> Store<'a> {
     pub fn open(paths: &'a HostPaths) -> Result<Self, Error> {
         let lock = ProcessLock::lock(paths)?;
         let original = read(paths, Path::new("state.json"))?;
-        let ledger = original
+        let mut ledger: Ledger = original
             .as_deref()
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| Error::InvalidState)?
             .unwrap_or_default();
+        // Older pending inverses predate the explicit absence list. Recover
+        // their ownership-only preconditions from the durable ledger images.
+        if let Some(pending) = ledger
+            .pending
+            .as_mut()
+            .filter(|p| p.rollback && p.require_absent.is_empty())
+        {
+            let current = ledger.targets.get(&pending.path);
+            pending.require_absent = pending
+                .after
+                .keys
+                .keys()
+                .filter(|key| {
+                    !pending.expected.contains_key(*key)
+                        && !current.is_some_and(|o| o.keys.contains_key(*key))
+                })
+                .cloned()
+                .collect();
+        }
         Ok(Self {
             paths,
             lock,
@@ -98,6 +117,7 @@ impl<'a> Store<'a> {
             rollback,
             path: patch.path.clone(),
             after: patch.after.clone(),
+            require_absent: patch.required_absences().cloned().collect(),
             previous: patch
                 .edits
                 .iter()
@@ -136,6 +156,13 @@ impl<'a> Store<'a> {
         if pending.path != path {
             return Err(Error::PathChanged);
         }
+        if pending
+            .require_absent
+            .iter()
+            .any(|key| entries.contains_key(key))
+        {
+            return Err(Error::RecoveryRequired(pending.tx_id.clone()));
+        }
         let matches = |(key, hash): (&String, &Option<String>)| {
             entries.get(key).map(|v| canonical_hash(v, mutable)) == *hash
                 && !entries
@@ -159,7 +186,13 @@ impl<'a> Store<'a> {
     }
 
     /// Explicit confirmation changes only the ledger, never live entries.
-    pub fn confirm(&mut self, path: &Path, tx: &str, applied: bool) -> Result<(), Error> {
+    pub fn confirm(
+        &mut self,
+        path: &Path,
+        tx: &str,
+        applied: bool,
+        validate: impl FnOnce(&std::collections::BTreeSet<String>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let pending = self
             .ledger
             .pending
@@ -171,6 +204,9 @@ impl<'a> Store<'a> {
         let journal = self.journal(tx)?;
         if !matches!(journal.files.as_slice(), [file] if file.path == path) {
             return Err(Error::InvalidState);
+        }
+        if applied && !pending.require_absent.is_empty() {
+            validate(&pending.require_absent)?;
         }
         self.finish(applied, true)
     }

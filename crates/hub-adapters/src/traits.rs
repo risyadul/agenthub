@@ -205,6 +205,27 @@ pub trait HarnessAdapter {
         Ok(planner::DisplayNames::new(entries, patch).json_diff(entries, &after, self.id().name()))
     }
 
+    fn check_absence(
+        &self,
+        paths: &HostPaths,
+        path: &Path,
+        absent: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Error> {
+        if absent.is_empty() {
+            return Ok(());
+        }
+        CasFileWriter::check(path, |raw| {
+            if self.target_path(paths)? != path {
+                return Err(Error::PathChanged);
+            }
+            let entries = self.read_entries(raw)?;
+            if absent.iter().any(|key| entries.contains_key(key)) {
+                return Err(Error::ConcurrentWrite);
+            }
+            Ok(())
+        })
+    }
+
     /// The same CAS path installs forward and inverse semantic patches.
     fn apply(
         &self,
@@ -231,7 +252,11 @@ pub trait HarnessAdapter {
             .values()
             .all(|edit| edit.previous.is_none() && edit.new.is_none())
         {
-            return Ok(());
+            return self.check_absence(
+                paths,
+                &patch.path,
+                &patch.required_absences().cloned().collect(),
+            );
         }
         CasFileWriter::default().update(&patch.path, |raw| {
             if self.target_path(paths)? != patch.path {
