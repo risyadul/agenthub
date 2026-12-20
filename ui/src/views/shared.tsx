@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, StoreBusy } from '../api/client'
+import { api, StoreBusy, TooLarge } from '../api/client'
 import { labels } from '../inventory'
 import { Mark } from '../Art'
 
@@ -17,6 +17,8 @@ export function toggle(items: string[], id: string) {
   return items.includes(id) ? items.filter((x) => x !== id) : [...items, id]
 }
 export function failure(e: unknown) {
+  if (e instanceof TooLarge)
+    return 'These choices exceed the dashboard request limit. Reduce the batch in mcp.toml and review again.'
   return e instanceof StoreBusy
     ? 'Another operation is running or the configuration changed. Refresh and try again.'
     : 'Could not complete this request. Check your settings or run agenthub doctor.'

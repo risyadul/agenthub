@@ -3,6 +3,7 @@ import type { Doctor, Overview, Session } from './generated'
 const storageKey = 'agenthub.session'
 export const hasSession = () => !!sessionStorage.getItem(storageKey)
 
+export class TooLarge extends Error {}
 export class StoreBusy extends Error {}
 
 async function request(path: string, body?: object, method = body ? 'POST' : 'GET') {
@@ -20,6 +21,7 @@ async function request(path: string, body?: object, method = body ? 'POST' : 'GE
   })
   if (response.status === 401 && token === sessionStorage.getItem(storageKey))
     sessionStorage.removeItem(storageKey)
+  if (response.status === 413) throw new TooLarge()
   if (response.status === 503 || response.status === 409) throw new StoreBusy()
   if (!response.ok) throw new Error('Request failed')
   return response

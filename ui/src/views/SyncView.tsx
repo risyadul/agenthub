@@ -3,13 +3,13 @@ import { AlertTriangle, FileCode2, History, LockKeyhole, RefreshCw } from 'lucid
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { api } from '../api/client'
+import { api, StoreBusy } from '../api/client'
 import type { Review } from '../api/generated'
 import { labels } from '../inventory'
 import { failure, HarnessName, type Props } from './shared'
 import { Diff, Result, usePreview } from './review'
 
-type Choice = { action: string; alias: string }
+type Choice = { action: string; alias: string; handle?: string }
 export function SyncView({ refresh }: Props) {
   const [version, reset] = useState(0)
   const [done, setDone] = useState<{ title: string; data: Review }>()
@@ -33,16 +33,21 @@ function Plan({ finish }: { finish: (title: string, data: Review) => Promise<voi
   const [selected, select] = useState('')
   const [choices, choose] = useState<Record<string, Choice>>({})
   const [transaction, pick] = useState('')
-  const [plain, materialize] = useState(false)
-  const [confirmed, confirm] = useState(false)
+
   const [busy, lock] = useState(false)
   const [message, notify] = useState('')
-  const resolutions = Object.entries(choices).flatMap(([key, { action, alias }]) => {
+  const resolutions = Object.entries(choices).flatMap(([key, { action, alias, handle }]) => {
     const [harness, server] = key.split('/')
     if (!action || (action === 'rename' && !/^[\w-]{1,64}$/.test(alias))) return []
-    return [{ harness, server, resolution: action === 'rename' ? 'rename:' + alias : action }]
+    return [
+      {
+        harness,
+        server: handle ?? server,
+        resolution: action === 'rename' ? 'rename:' + alias : action,
+      },
+    ]
   })
-  const { data, current, status } = usePreview('sync/preview', { resolutions })
+  const { data, current, status, reload } = usePreview('sync/preview', { resolutions })
   if (!data) return status
   const rows = data.harnesses
   const here =
@@ -54,19 +59,19 @@ function Plan({ finish }: { finish: (title: string, data: Review) => Promise<voi
     ...rows.flatMap((h) => h.collisions.map((server) => h.id + '/' + server)),
   ])
   const pending = data.skills.length > 0 || rows.some((h) => h.changed)
-  const blocked = !current || rows.some((h) => h.collisions.length > 0) || busy
+  const blocked = !current || current.blocked || rows.some((h) => h.collisions.length > 0) || busy
   const tx = data.rollback.find((t) => t.id === transaction) ?? data.rollback[0]
-  async function commit(rollback: boolean) {
+  async function commit(rollback: boolean, plaintext = false) {
     lock(true)
     notify('')
     try {
       const body = rollback
         ? {
             transaction_id: tx.id,
-            secrets_policy: plain ? 'materialize-plaintext' : 'env-placeholders',
-            confirm_plaintext: confirmed,
+            secrets_policy: plaintext ? 'materialize-plaintext' : 'env-placeholders',
+            confirm_plaintext: plaintext,
           }
-        : { resolutions }
+        : { resolutions, revision: current?.revision }
       const result = await api<Review>(rollback ? 'sync/rollback' : 'sync/apply', 'POST', {
         ...body,
         confirmed: true,
@@ -75,7 +80,10 @@ function Plan({ finish }: { finish: (title: string, data: Review) => Promise<voi
     } catch (e) {
       notify(failure(e))
       lock(false)
-      confirm(false)
+      if (e instanceof StoreBusy) {
+        choose({})
+        reload()
+      }
     }
   }
 
@@ -99,7 +107,10 @@ function Plan({ finish }: { finish: (title: string, data: Review) => Promise<voi
           (!/^[\w-]{1,64}$/.test(alias) ||
             !!current?.harnesses.find((h) => h.id === id)?.collisions.includes(server))
         function change(value: Choice) {
-          choose({ ...choices, [key]: value })
+          const handle =
+            choices[key]?.handle ??
+            (Object.hasOwn(data!.handles, server) ? data!.handles[server] : undefined)
+          choose({ ...choices, [key]: { ...value, handle } })
           notify('')
         }
         return (
@@ -223,49 +234,76 @@ function Plan({ finish }: { finish: (title: string, data: Review) => Promise<voi
               value={tx.id}
               onChange={(e) => {
                 pick(e.target.value)
-                materialize(false)
-                confirm(false)
               }}
             >
               {data.rollback.map((item, i) => (
                 <option key={item.id} value={item.id}>
                   {i === 0 ? 'Latest · ' : ''}
-                  {labels[item.target] ?? 'Skills'} · {item.id}
+                  {labels[item.target] ?? 'Skills'} · {item.id.slice(-8)}
                 </option>
               ))}
             </select>
           </label>
-          {tx.plaintext_available && (
-            <>
-              <label className="choice">
-                <Checkbox
-                  disabled={busy}
-                  checked={plain}
-                  onCheckedChange={(value) => {
-                    materialize(value)
-                    confirm(false)
-                  }}
-                />
-                Restore plaintext instead of safe placeholders
-              </label>
-              {plain && (
-                <label className="choice warning">
-                  <Checkbox disabled={busy} checked={confirmed} onCheckedChange={confirm} />I accept
-                  writing credentials to restricted files. Future backups may contain plaintext.
-                  Rotate exposed credentials.
-                </label>
-              )}
-            </>
-          )}
-          <Button
-            className="secondary justify-self-end"
-            disabled={busy || !current || (plain && !confirmed)}
-            onClick={() => void commit(true)}
-          >
-            Roll back transaction
-          </Button>
+          <code className="transaction-id">{tx.id}</code>
+          <Rollback
+            key={tx.id}
+            available={tx.plaintext_available}
+            busy={busy || !current}
+            commit={(value) => void commit(true, value)}
+          />
         </section>
       )}
+    </>
+  )
+}
+
+// Remount for the effective ID, including when refreshed history changes
+// the implicit selection or removes the transaction that was selected.
+function Rollback({
+  available,
+  busy,
+  commit,
+}: {
+  available: boolean
+  busy: boolean
+  commit: (plaintext: boolean) => void
+}) {
+  const [plain, materialize] = useState(false)
+  const [confirmed, confirm] = useState(false)
+  return (
+    <>
+      {available && (
+        <>
+          <label className="choice">
+            <Checkbox
+              disabled={busy}
+              checked={plain}
+              onCheckedChange={(value) => {
+                materialize(value)
+                confirm(false)
+              }}
+            />
+            Restore plaintext instead of safe placeholders
+          </label>
+          {plain && (
+            <label className="choice warning">
+              <Checkbox disabled={busy} checked={confirmed} onCheckedChange={confirm} />I accept
+              writing credentials to restricted files. Future backups may contain plaintext. Rotate
+              exposed credentials.
+            </label>
+          )}
+        </>
+      )}
+      <Button
+        className="secondary justify-self-end"
+        disabled={busy || (plain && !confirmed)}
+        onClick={() => {
+          commit(plain && confirmed)
+          confirm(false)
+        }}
+      >
+        Roll back transaction
+      </Button>
     </>
   )
 }

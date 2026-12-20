@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { FileOutput, Unplug, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { api } from '../api/client'
+import { api, StoreBusy } from '../api/client'
 import type { Review } from '../api/generated'
 import { failure, HarnessName, type Props } from './shared'
 import { Diff, Result, usePreview } from './review'
@@ -30,7 +30,7 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
   const [message, notify] = useState('')
   const [busy, lock] = useState(false)
   const options = { server: server || undefined, secrets_policy: policy, copy_skills: copy }
-  const { data, current, status } = usePreview('eject', { ...options, dry_run: true })
+  const { data, current, status, reload } = usePreview('eject', { ...options, dry_run: true })
   const plain = policy === 'materialize-plaintext'
   useEffect(() => {
     modal.current?.showModal()
@@ -46,6 +46,7 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
         await api<Review>('eject', 'POST', {
           ...options,
           dry_run: false,
+          revision: current?.revision,
           confirmed: true,
           confirm_plaintext: plain && ok,
         }),
@@ -53,6 +54,12 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
       modal.current?.scrollTo(0, 0)
       await refresh()
     } catch (e) {
+      if (e instanceof StoreBusy) {
+        scope('')
+        choose('env-placeholders')
+        toggle(false)
+        reload()
+      }
       notify(failure(e))
       confirm(false)
     } finally {
@@ -109,7 +116,12 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
                 >
                   <option value="">All synced servers ({data.servers.length})</option>
                   {data.servers.map((name) => (
-                    <option key={name}>{name}</option>
+                    <option
+                      key={name}
+                      value={Object.hasOwn(data.handles, name) ? data.handles[name] : name}
+                    >
+                      {name}
+                    </option>
                   ))}
                 </select>
               </label>

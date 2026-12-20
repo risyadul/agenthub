@@ -184,3 +184,9 @@
   color: var(--dim);
   border-color: var(--input-line);
 }
+.transaction-id {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+  margin-top: -9px;
+}

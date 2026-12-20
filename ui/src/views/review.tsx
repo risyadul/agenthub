@@ -8,12 +8,14 @@ import { failure } from './shared'
 // Never enable a write using a preview for a different set of options.
 // Keep the previous inventory mounted while the next preview is in flight.
 export function usePreview(path: string, options: object) {
-  const key = JSON.stringify(options)
+  const [version, bump] = useState(0)
+  const body = JSON.stringify(options)
+  const key = version + body
   const [last, set] = useState<{ key: string; data?: Review; error?: string }>()
   useEffect(() => {
     let active = true
     const timer = setTimeout(() => {
-      api<Review>(path, 'POST', JSON.parse(key))
+      api<Review>(path, 'POST', JSON.parse(body))
         .then((data) => {
           if (active) set({ key, data })
         })
@@ -25,9 +27,10 @@ export function usePreview(path: string, options: object) {
       active = false
       clearTimeout(timer)
     }
-  }, [path, key])
+  }, [path, key, body])
   const ready = last?.key === key
   return {
+    reload: () => bump((v) => v + 1),
     data: last?.data,
     current: ready && !last.error ? last.data : undefined,
     status: !ready ? (
