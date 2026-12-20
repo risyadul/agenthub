@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          PUBLISH: ${{ github.repository == 'risyadul/agenthub' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted != true }}
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          config = tomllib.loads(Path("dist-workspace.toml").read_text())
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or config["package"]["version"] != version:
+              raise SystemExit("Check Cargo and dist versions")
+          publish = os.environ["PUBLISH"]
+          if publish == "true" and os.environ["GITHUB_REF_NAME"] != "v" + version:
+              raise SystemExit("Tag must match the workspace version")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"tag=v{version}", f"publish={publish}", sep="\n", file=out)
+          PY
+
+  build:
+    needs: plan
+    name: ${{ matrix.label }} / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: macOS, os: macos-15, target: aarch64-apple-darwin}
+          - {label: macOS, os: macos-15-intel, target: x86_64-apple-darwin}
+          - {label: Linux, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {label: Linux, os: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {label: Windows Beta, os: windows-11-arm, target: aarch64-pc-windows-msvc}
+          - {label: Windows Beta, os: windows-2025, target: x86_64-pc-windows-msvc}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global --ignore-scripts pnpm@10.32.1
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui build
+      - name: Build with embedded Relay
+        shell: bash
+        run: |
+          test -s crates/hub-server/ui-dist/index.html
+          rustup target add "$TARGET"
+          if [[ $TARGET == *-linux-musl ]]; then
+            export RUSTFLAGS="-C linker=rust-lld"
+          fi
+          cargo build --locked --release -p hub-cli --target "$TARGET"
+          mkdir bin
+          binary=agenthub
+          if [[ $RUNNER_OS == Windows ]]; then binary=agenthub.exe; fi
+          cp "target/$TARGET/release/$binary" bin/
+
+      - name: Optional Developer ID signing and notarization
+        if: runner.os == 'macOS' && needs.plan.outputs.publish == 'true' && !startsWith(needs.plan.outputs.tag, 'v0.1.') && vars.ENABLE_RELEASE_SIGNING == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ vars.APPLE_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          [[ -n "$APPLE_CERTIFICATE" ]] || exit 0
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          cert="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$cert"; security delete-keychain "$keychain"' EXIT
+          pass=$(openssl rand -hex 32)
+          security create-keychain -p "$pass" "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$cert"
+          security import "$cert" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain"
+          codesign --force --keychain "$keychain" --sign "${IDENTITY:?}" --options runtime --timestamp bin/agenthub
+          ditto -c -k --keepParent bin/agenthub "$RUNNER_TEMP/notary.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notary.zip" --apple-id "$APPLE_ID" \
+            --team-id "$TEAM_ID" --password "$PASSWORD" --wait --output-format json > "$RUNNER_TEMP/result.json"
+          jq -e '.status == "Accepted"' "$RUNNER_TEMP/result.json"
+
+      - name: Check for SignPath Foundation credentials
+        id: signpath
+        if: runner.os == 'Windows' && needs.plan.outputs.publish == 'true' && !startsWith(needs.plan.outputs.tag, 'v0.1.') && vars.ENABLE_RELEASE_SIGNING == 'true'
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if [[ -n "$TOKEN" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.signpath.outputs.enabled == 'true'
+        id: unsigned
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: bin/agenthub.exe
+          if-no-files-found: error
+      - uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        if: steps.signpath.outputs.enabled == 'true'
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: agenthub
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - if: steps.signpath.outputs.enabled == 'true'
+        run: |
+          if ((Get-AuthenticodeSignature signed/agenthub.exe).Status -ne 'Valid') { throw 'Invalid signature' }
+          Move-Item -Force signed/agenthub.exe bin/agenthub.exe
+
+      - name: Check stripped size, CLI and embedded UI
+        shell: bash
+        run: |
+          python=python3
+          if [[ $RUNNER_OS == Windows ]]; then python=python; fi
+          "$python" scripts/ci/release-smoke.py bin/agenthub*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: bin/
+          if-no-files-found: error
+
+  package:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: inputs
+      - name: Package all targets with cargo-dist 0.34.0
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          curl -fsSL https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz -o dist.tar.xz
+          echo '7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5  dist.tar.xz' > dist.sha256
+          sha256sum --check dist.sha256
+          tar -xJf dist.tar.xz --strip-components=1 cargo-dist-x86_64-unknown-linux-gnu/dist
+          ./dist build --artifacts=all --tag="$TAG"
+          python3 scripts/ci/release-assets.py
+          cd release
+          sha256sum --check SHA256SUMS
+          ruby -c agenthub.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  installer:
+    needs: package
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Install from local archives and test in a fresh home
+        shell: bash
+        run: |
+          python=python3
+          if [[ $RUNNER_OS == Windows ]]; then python=python; fi
+          "$python" scripts/ci/release-smoke.py --install release
+
+  publish:
+    needs: [plan, installer]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - run: cd release && sha256sum --check SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Publish verified GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes --notes 'Windows Beta includes install.ps1 and both MSVC ZIPs. Verify SHA256SUMS and GitHub Artifact Attestations before installing.'
+      - name: Update risyadul/homebrew-tap when configured
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          [[ -n "$GH_TOKEN" ]] || exit 0
+          file=repos/risyadul/homebrew-tap/contents/Formula/agenthub.rb
+          args=()
+          if sha=$(gh api "$file" --jq .sha); then args=(-f "sha=$sha"); fi
+          gh api --method PUT "$file" "${args[@]}" -f "message=chore(formula): update agenthub to $GITHUB_REF_NAME" \
+            -f "content=$(base64 -w0 release/agenthub.rb)"

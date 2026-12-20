@@ -1,0 +1,33 @@
+[workspace]
+members = []
+
+# Package the native jobs' already stripped, smoke-tested binaries together.
+[package]
+name = "agenthub"
+version = "0.1.0"
+repository = "https://github.com/risyadul/agenthub"
+homepage = "https://github.com/risyadul/agenthub"
+description = "Manage local agent harness configuration"
+license = "MIT OR Apache-2.0"
+binaries = ["agenthub"]
+build-command = ["bash", "-ec", 'bin=agenthub; if [[ $CARGO_DIST_TARGET == *-windows-* ]]; then bin+=.exe; fi; install -m 755 "inputs/$CARGO_DIST_TARGET/$bin" "$bin"']
+
+[dist]
+cargo-dist-version = "0.34.0"
+hosting = ["github"]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
+]
+installers = ["shell", "powershell", "homebrew"]
+install-path = ["$LOCALAPPDATA/Programs/agenthub", "~/.local/bin"]
+tap = "risyadul/homebrew-tap"
+publish-jobs = ["homebrew"]
+checksum = "sha256"
+unix-archive = ".tar.gz"
+windows-archive = ".zip"
+source-tarball = false
