@@ -249,7 +249,9 @@ pub fn effective_name<'a>(
         .filter(|v| v.is_array())
         .or_else(|| doc.get("defaults")?.get("harnesses"));
     if let Some(allow) = allow {
-        if !listed(allow, harness)? {
+        // A named overlay explicitly targets this harness. Defaults only
+        // constrain harnesses for which the server makes no selection.
+        if !listed(allow, harness)? && fields.is_none() {
             return Ok(None);
         }
     }

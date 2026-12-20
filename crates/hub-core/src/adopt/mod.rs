@@ -180,14 +180,14 @@ impl Import {
         config.edit(|doc| {
             let servers = doc.entry("servers").or_insert(Item::Table(Table::new()));
             for (name, group) in &self.groups {
-                let first = group.values().next().unwrap();
-                let mut base = Table::new();
-                if group.values().all(|t| t.to_string() == first.to_string()) {
-                    base = first.clone();
+                let mut base;
+                if let Some(shared) = shared_fields(group) {
+                    base = shared;
                     base["harnesses"] = names(group.keys().copied());
                 } else {
                     // Use complete overlays so an absent map can never inherit
                     // another harness's credentials or command.
+                    base = Table::new();
                     base["exclude"] = names(ALL.into_iter().filter(|id| !group.contains_key(id)));
                     let mut overlays = Table::new();
                     for (id, fields) in group {
@@ -200,6 +200,28 @@ impl Import {
         })?;
         Ok(())
     }
+}
+
+// Only Codex emits an explicit OAuth field. When this is the only
+// difference, its presence or absence determines the shared projection.
+fn shared_fields(group: &BTreeMap<HarnessId, Table>) -> Option<Table> {
+    let codex = group.get(&HarnessId::Codex);
+    let base = codex.or_else(|| group.values().next())?;
+    let implicit_auth = codex.is_some()
+        && base.contains_key("url")
+        && !base.contains_key("auth")
+        && !base.contains_key("secret_headers");
+    let expected = base.to_string();
+    for fields in group.values() {
+        let mut projected = fields.clone();
+        if implicit_auth {
+            projected.remove("auth");
+        }
+        if projected.to_string() != expected {
+            return None;
+        }
+    }
+    Some(base.clone())
 }
 
 type Projection = (Table, BTreeMap<String, String>);
@@ -283,7 +305,9 @@ fn project(
             _ => return Err(UNSUPPORTED),
         }
     }
-    if remote.is_some() && (maps.is_empty() || public.get("auth").is_some()) {
+    if remote.is_some()
+        && (public.get("auth").is_some() || (id != HarnessId::Codex && maps.is_empty()))
+    {
         table["auth"] = value("oauth");
     }
     for (field, map) in maps {
