@@ -99,8 +99,25 @@ fn names(ids: impl IntoIterator<Item = HarnessId>) -> Item {
     value(ids.into_iter().map(HarnessId::name).collect::<Array>())
 }
 
+#[derive(serde::Serialize, Default)]
+pub struct Preview {
+    pub servers: BTreeMap<String, Vec<Discovery>>,
+    pub skills: Vec<skills::Group>,
+    pub dangling: BTreeSet<(&'static str, String)>,
+    pub rotate: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct Discovery {
+    pub harness: HarnessId,
+    pub status: &'static str,
+    pub bindings: Vec<String>,
+    pub http: bool,
+}
+
 #[derive(Default)]
 pub struct Import {
+    pub discoveries: BTreeMap<String, Vec<Discovery>>,
     groups: BTreeMap<String, BTreeMap<HarnessId, Table>>,
     credentials: BTreeMap<String, String>,
     pub notices: Vec<String>,
@@ -143,6 +160,45 @@ impl Import {
                     Err(reason) => reason,
                 }
             };
+            let bindings = self
+                .groups
+                .get(name)
+                .and_then(|group| group.get(&id))
+                .and_then(|table| {
+                    table
+                        .get("secret_env")
+                        .or_else(|| table.get("secret_headers"))
+                })
+                .and_then(Item::as_table)
+                .into_iter()
+                .flat_map(|table| table.iter())
+                .map(|(key, _)| key.to_owned())
+                .collect();
+            let status = if notice == "Adopt" {
+                "adopt"
+            } else if notice == QUARANTINE {
+                "quarantined"
+            } else if notice.starts_with("AppManaged") {
+                "locked"
+            } else if notice.starts_with("COVERED") {
+                "plugin"
+            } else if notice.starts_with("SKIPPED") {
+                "skip_headers"
+            } else {
+                "unsupported"
+            };
+            self.discoveries
+                .entry(redact::text(name))
+                .or_default()
+                .push(Discovery {
+                    harness: id,
+                    status,
+                    bindings,
+                    http: entry
+                        .get("url")
+                        .or_else(|| entry.get("serverUrl"))
+                        .is_some(),
+                });
             self.recommend_rotation |= notice == QUARANTINE || crate::state::has_plain_maps(entry);
             self.notices
                 .push(format!("{} {} {notice}", id.name(), redact::text(name)));

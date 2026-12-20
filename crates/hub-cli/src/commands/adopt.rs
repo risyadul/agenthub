@@ -12,18 +12,50 @@ use hub_secrets::{FileSecretStore, SecretValue};
 use std::collections::BTreeMap;
 
 pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
+    execute(paths, dry, None).map(|_| 0)
+}
+
+pub fn dashboard(
+    paths: &HostPaths,
+    input: Option<hub_server::dto::Adoption>,
+) -> Result<adopt::Preview, Error> {
+    execute(paths, input.is_none(), Some(input.unwrap_or_default()))
+}
+
+fn execute(
+    paths: &HostPaths,
+    dry: bool,
+    dashboard: Option<hub_server::dto::Adoption>,
+) -> Result<adopt::Preview, Error> {
+    let interactive = dashboard.is_some();
+    let options = dashboard.unwrap_or_default();
     // Guard both declared and newly discovered mounts before the first
     // possible write, including creation of the transaction lock.
     let mut hub = Document::load(paths.config_dir(), Kind::Hub)?;
     let mut mcp = Document::load(paths.config_dir(), Kind::Mcp)?;
     let enabled = adopt::enabled(&mut hub.config, &mcp.config)?;
-    let skills = Skills::plan(paths, &mut hub.config, &enabled)?;
+    let mut skills = Skills::choose(paths, &mut hub.config, &enabled, &options.choices)?;
+    let mut requested = std::collections::BTreeSet::new();
+    for (root, name) in &options.cleanup {
+        if !requested.insert((root, name))
+            || !skills
+                .dangling
+                .iter()
+                .any(|(id, n)| id == root && n == name)
+        {
+            return Err(Error::SkillConflict);
+        }
+    }
     hub_adapters::skills::guard_config(paths, &hub.config)?;
     paths.check_secret_paths()?;
     let mut store = if dry {
         None
     } else {
-        let mut store = Store::open(paths)?;
+        let mut store = if interactive {
+            Store::try_open(paths)?
+        } else {
+            Store::open(paths)?
+        };
         hub.verify()?;
         mcp.verify()?;
         store.check_retention_sizes()?;
@@ -94,8 +126,16 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
             read.rewrite_notice,
         ));
     }
-    for line in import.notices.iter().chain(&skills.notices) {
-        println!("{line}")
+    let preview = adopt::Preview {
+        servers: std::mem::take(&mut import.discoveries),
+        skills: std::mem::take(&mut skills.groups),
+        dangling: skills.dangling.clone(),
+        rotate: import.recommend_rotation,
+    };
+    if !interactive {
+        for line in import.notices.iter().chain(&skills.notices) {
+            println!("{line}")
+        }
     }
     import.merge(&mut mcp.config)?;
     let mut actions = vec![];
@@ -166,7 +206,7 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         journal.files[0].codex_layout.clone_from(&live.codex_layout);
         actions.push((session, journal.prepare()?, live, backups, plan.reload));
     }
-    if import.recommend_rotation {
+    if !interactive && import.recommend_rotation {
         eprintln!("Rotate credentials previously stored in plaintext. Check harness backups and recovery files for old copies.");
     }
     let active = import
@@ -174,7 +214,9 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         .into_iter()
         .map(|(k, v)| Ok((k, SecretValue::new(v)?)))
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
-    let Some(mut store) = store else { return Ok(0) };
+    let Some(mut store) = store else {
+        return Ok(preview);
+    };
     store.flush_changes()?;
     store.resume_prune()?;
     super::recover_preparation(paths, &mut store)?;
@@ -184,6 +226,7 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
     paths.create_config_dir()?;
     hub.save()?;
     mcp.save()?;
+    skills.cleanup(paths, &options.cleanup)?;
     skills.apply(paths, &mut store)?;
     for (session, prepared, live, backups, reload) in actions {
         if !backups.is_empty() {
@@ -192,8 +235,10 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         }
         let journal = store.record_prepared(prepared)?;
         session.commit(&mut store, &journal.tx_id, false, &live, reload)?;
-        println!("Adopted transaction {}", journal.tx_id);
+        if !interactive {
+            println!("Adopted transaction {}", journal.tx_id);
+        }
     }
     super::prune(paths, &mut store)?;
-    Ok(0)
+    Ok(preview)
 }

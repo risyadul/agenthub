@@ -4,9 +4,7 @@ mod browser;
 pub mod dto;
 mod lifecycle;
 mod rendezvous;
-mod routes {
-    pub(crate) mod overview;
-}
+mod routes;
 mod security;
 #[cfg(test)]
 mod ui_index;
@@ -26,6 +24,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+pub type Adopter = fn(&HostPaths, Option<dto::Adoption>) -> Result<hub_core::adopt::Preview, Error>;
 pub type OverviewReader = fn(&HostPaths) -> Result<dto::Overview, Error>;
 
 pub struct Options {
@@ -40,6 +39,7 @@ struct App {
     runtime: Arc<Runtime>,
     auth: Arc<Mutex<security::Auth>>,
     overview: OverviewReader,
+    adopt: Adopter,
 }
 
 #[cfg(not(feature = "headless-no-ui"))]
@@ -70,7 +70,7 @@ async fn asset(_: Uri) -> Response {
 }
 
 fn router(app: App) -> Router {
-    Router::new()
+    routes::editor()
         .route("/api/v1/auth/exchange", post(security::exchange))
         .route("/api/v1/auth/heartbeat", post(security::heartbeat))
         .route("/api/v1/auth/close", post(security::close))
@@ -82,14 +82,24 @@ fn router(app: App) -> Router {
         .with_state(app)
 }
 
-pub fn run(paths: HostPaths, options: Options, overview: OverviewReader) -> Result<(), Error> {
+pub fn run(
+    paths: HostPaths,
+    options: Options,
+    overview: OverviewReader,
+    adopt: Adopter,
+) -> Result<(), Error> {
     if cfg!(feature = "headless-no-ui") {
         return Err(std::io::Error::other("This build does not include the dashboard").into());
     }
-    tokio::runtime::Runtime::new()?.block_on(serve(paths, options, overview))
+    tokio::runtime::Runtime::new()?.block_on(serve(paths, options, overview, adopt))
 }
 
-async fn serve(paths: HostPaths, options: Options, overview: OverviewReader) -> Result<(), Error> {
+async fn serve(
+    paths: HostPaths,
+    options: Options,
+    overview: OverviewReader,
+    adopt: Adopter,
+) -> Result<(), Error> {
     let run = paths.data_dir().join("run");
     let open = options.browser.as_deref() != Some("none");
     let launcher = move |url: &str| browser::launch(options.browser.as_deref(), url);
@@ -112,6 +122,7 @@ async fn serve(paths: HostPaths, options: Options, overview: OverviewReader) -> 
         runtime,
         auth: Arc::new(Mutex::new(security::Auth::new(options.idle))),
         overview,
+        adopt,
     };
     let mut instance = rendezvous::Instance::publish(&app)?;
     let launch = browser::issue(&app, open)?;

@@ -106,7 +106,31 @@ impl ProcessLock {
         Self::register(file)
     }
     pub fn try_lock(paths: &HostPaths) -> Result<Self, Error> {
-        let file = paths.open_lock()?;
+        Self::try_file(paths.open_lock()?)
+    }
+
+    /// A preview may observe a fresh installation. Never create a directory,
+    /// change permissions or create the transaction lock just to read it.
+    pub fn try_existing(paths: &HostPaths) -> Result<Option<Self>, Error> {
+        let path = paths.destination(std::path::Path::new(LOCK_NAME))?;
+        if path != paths.data_dir().join(LOCK_NAME) {
+            return Err(Error::PathChanged);
+        }
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let parent = platform::Parent::pin(paths.data_dir())?;
+        let file = parent.target(LOCK_NAME.as_ref(), false)?;
+        platform::verify_private(&file)?;
+        let lock = Self::try_file(file)?;
+        parent.verify(paths.data_dir())?;
+        if !parent.matches(LOCK_NAME.as_ref(), lock.id)? {
+            return Err(Error::PathChanged);
+        }
+        Ok(Some(lock))
+    }
+
+    fn try_file(file: File) -> Result<Self, Error> {
         file.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => Error::LockBusy,
             TryLockError::Error(e) => Error::Io(e),

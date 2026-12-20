@@ -101,7 +101,10 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
     if !auth.sessions.iter().any(|s| matches(s)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if matches!(path, "/api/v1/overview" | "/api/v1/doctor") {
+    if !path.starts_with("/api/v1/auth/") {
+        if write && single(headers, "x-agenthub-csrf")? != Some("1") {
+            return Err(StatusCode::FORBIDDEN);
+        }
         auth.life.interact(Instant::now());
     }
     Ok(())

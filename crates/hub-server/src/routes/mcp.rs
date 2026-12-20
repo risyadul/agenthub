@@ -1,0 +1,336 @@
+use super::*;
+use axum::body::Bytes;
+use axum::{
+    extract::State,
+    http::{Method, Uri},
+};
+use hub_adapters::{Server, ADAPTERS};
+use hub_core::{
+    adopt::read,
+    config::{effective_name, validate_id, SecretUri},
+    plugins::Plugins,
+    redact,
+    state::safe_entry,
+};
+use serde::Deserialize;
+use serde_json::json;
+use toml_edit::{value, Table};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    key: String,
+    uri: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Editor {
+    id: String,
+    transport: String,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    url: Option<String>,
+    auth: Option<String>,
+    #[serde(default)]
+    bindings: Vec<Binding>,
+    harnesses: Vec<HarnessId>,
+}
+
+fn visible_id(id: &str) -> Result<(), Error> {
+    validate_id(id)?;
+    if redact::text(id) != id || id.eq_ignore_ascii_case("node_repl") {
+        return Err(Error::InvalidServer);
+    }
+    Ok(())
+}
+
+impl Editor {
+    fn validate(&self) -> Result<(), Error> {
+        visible_id(&self.id)?;
+        let entry = match (
+            self.transport.as_str(),
+            &self.command,
+            &self.url,
+            &self.auth,
+        ) {
+            ("stdio", Some(cmd), None, None)
+                if !cmd.trim().is_empty()
+                    && !cmd.contains('\0')
+                    && !self.args.iter().any(|s| s.contains('\0')) =>
+            {
+                json!({"command":cmd,"args":self.args})
+            }
+            ("http", None, Some(url), auth)
+                if self.args.is_empty()
+                    && (auth.is_none()
+                        || auth.as_deref() == Some("oauth") && self.bindings.is_empty()) =>
+            {
+                json!({"url":url})
+            }
+            _ => return Err(Error::InvalidServer),
+        };
+        // Check the fields independently too: a user-entered command must
+        // never gain the trusted agenthub shim exception in safe_entry.
+        if !safe_entry(&entry)
+            || self.command.is_some()
+                && (!safe_entry(&json!({"args":self.args}))
+                    || !safe_entry(&json!({"command":self.command})))
+            || redact::json(&entry) != entry
+        {
+            return Err(Error::InvalidServer);
+        }
+        let mut seen = BTreeSet::new();
+        for binding in &self.bindings {
+            validate_id(&binding.key)?;
+            binding.uri.parse::<SecretUri>()?;
+            if !seen.insert(binding.key.to_ascii_lowercase())
+                || redact::text(&binding.key) != binding.key
+                || redact::text(&binding.uri) != binding.uri
+            {
+                return Err(Error::InvalidServer);
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&self, table: &mut dyn TableLike) {
+        let http = self.transport == "http";
+        let field = if table.contains_key("type") {
+            "type"
+        } else {
+            "transport"
+        };
+        set(table, field, value(self.transport.as_str()));
+        for (field, input) in [
+            ("url", &self.url),
+            ("command", &self.command),
+            ("auth", &self.auth),
+        ] {
+            if let Some(s) = input {
+                set(table, field, value(s.as_str()));
+            } else {
+                table.remove(field);
+            }
+        }
+        if http {
+            table.remove("args");
+            table.remove("cwd");
+        } else if !self.args.is_empty() || table.contains_key("args") {
+            set(
+                table,
+                "args",
+                value(self.args.iter().map(String::as_str).collect::<Array>()),
+            );
+        }
+        table.remove("exclude");
+        set(table, "harnesses", targets(&self.harnesses));
+        let (key, other) = if http {
+            ("secret_headers", "secret_env")
+        } else {
+            ("secret_env", "secret_headers")
+        };
+        table.remove(other);
+        if self.bindings.is_empty() {
+            table.remove(key);
+        } else {
+            let map = child(table, key);
+            let removed: Vec<_> = map
+                .iter()
+                .filter(|(name, _)| !self.bindings.iter().any(|b| b.key == *name))
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            for key in removed {
+                map.remove(&key);
+            }
+            for b in &self.bindings {
+                set(map, &b.key, value(b.uri.as_str()));
+            }
+        }
+    }
+}
+
+fn editable(base: &dyn TableLike) -> bool {
+    !(base.get("harnesses").is_some_and(Item::is_table_like)
+        || [
+            "env",
+            "headers",
+            "http_headers",
+            "http_headers_helper",
+            "headersHelper",
+        ]
+        .iter()
+        .any(|k| base.contains_key(k))
+        || base
+            .get("enabled")
+            .is_some_and(|v| v.as_bool() == Some(false))
+        || base.contains_key("type") && base.contains_key("transport"))
+}
+
+fn connection(server: &Server) -> Value {
+    let http = server.is_http();
+    let field = if http { "secret_headers" } else { "secret_env" };
+    let bindings: Vec<_> = server
+        .get(field)
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .filter_map(|(key, item)| {
+            let uri = item.as_str()?;
+            uri.parse::<SecretUri>().ok()?;
+            validate_id(key).ok()?;
+            Some(json!({"key":key,"uri":uri}))
+        })
+        .collect();
+    let mut output = if http {
+        json!({"url":server.get("url").and_then(Item::as_str)})
+    } else {
+        let args: Vec<_> = server
+            .get("args")
+            .and_then(Item::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        json!({"command":server.get("command").and_then(Item::as_str),"args":args})
+    };
+    if !safe_entry(&output) || !http && !safe_entry(&json!({"args":output["args"]})) {
+        return Value::Null;
+    }
+    output["bindings"] = json!(bindings);
+    output["transport"] = json!(if http { "http" } else { "stdio" });
+    output["auth"] = json!(server.get("auth").and_then(Item::as_str));
+    let masked = redact::json(&output);
+    if masked == output {
+        output
+    } else {
+        Value::Null
+    }
+}
+
+fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
+    let doc = files.mcp.config.document();
+    let mut servers = vec![];
+    let mut plugins = vec![];
+    for &adapter in ADAPTERS {
+        let raw = read(&adapter.target_path(paths)?)?;
+        plugins.push(Plugins::discover(paths, adapter.id(), raw.as_deref())?);
+    }
+    for (id, item) in doc
+        .get("servers")
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(|t| t.iter())
+    {
+        let base = item.as_table_like().ok_or(Error::InvalidServer)?;
+        let mut effective = vec![];
+        let mut harnesses = vec![];
+        for (&adapter, coverage) in ADAPTERS.iter().zip(&plugins) {
+            let h = adapter.id();
+            let server = Server {
+                base,
+                overrides: base
+                    .get("harnesses")
+                    .and_then(|v| v.get(h.name()))
+                    .and_then(Item::as_table_like),
+            };
+            let alias = effective_name(base, id, h.name(), doc)?;
+            let targeted =
+                alias.is_some() && server.get("enabled").and_then(Item::as_bool) != Some(false);
+            if targeted {
+                harnesses.push(h);
+            }
+            let state = if !targeted {
+                "off"
+            } else if !files.enabled.contains(&h) {
+                "disabled"
+            } else if adapter.skip_reason(&server).is_some() {
+                "SKIPPED_NO_HEADERS_HELPER"
+            } else {
+                let logical = adapter.render_entry(&server)?;
+                if coverage.contains(&logical) {
+                    "COVERED_BY_PLUGIN"
+                } else {
+                    "active"
+                }
+            };
+            effective.push(json!({"id":h,"state":state,"alias":alias.map(redact::text),"connection":targeted.then(||connection(&server))}));
+        }
+        let data = connection(&Server {
+            base,
+            overrides: None,
+        });
+        servers.push(json!({"id":redact::text(id),"editable":editable(base)&&!data.is_null()&&visible_id(id).is_ok(),"connection":data,"harnesses":harnesses,"effective":effective}));
+    }
+    Ok(json!({"enabled":files.enabled,"servers":servers}))
+}
+
+pub(super) async fn list(State(app): State<App>) -> Reply {
+    blocking(move || inventory(&Configs::open(&app.paths, false)?, &app.paths)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delete {
+    id: String,
+}
+
+pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, body: Bytes) -> Reply {
+    let (id, input) = if method == Method::DELETE {
+        (decode::<Delete>(&body)?.id, None)
+    } else {
+        let input: Editor = decode(&body)?;
+        (input.id.clone(), Some(input))
+    };
+    let preview = match uri.query() {
+        None => false,
+        Some("preview") if input.is_some() => true,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    blocking(move || {
+        visible_id(&id)?;
+        let paths = &app.paths;
+        let mut files = Configs::open(paths, !preview)?;
+        let existing = files
+            .mcp
+            .config
+            .document()
+            .get("servers")
+            .and_then(|v| v.get(&id));
+        if existing.is_some() == (method == Method::POST) {
+            return Err(Error::InvalidCollision);
+        }
+        if let Some(editor) = &input {
+            editor.validate()?;
+            if existing.and_then(Item::as_table_like).is_some_and(|base| {
+                !editable(base)
+                    || connection(&Server {
+                        base,
+                        overrides: None,
+                    })
+                    .is_null()
+            }) {
+                return Err(Error::InvalidServer);
+            }
+        }
+        files.mcp.config.edit(|doc| {
+            let servers = doc
+                .entry("servers")
+                .or_insert(Item::Table(Table::new()))
+                .as_table_like_mut()
+                .unwrap();
+            if let Some(input) = &input {
+                let table = child(servers, &id);
+                input.update(table);
+            } else {
+                servers.remove(&id);
+            }
+        })?;
+        let output = inventory(&files, paths)?;
+        if preview {
+            return Ok(output);
+        }
+        files.save(paths)
+    })
+    .await
+}

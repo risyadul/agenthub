@@ -52,6 +52,16 @@ pub(crate) struct Tab {
     pub tab_id: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adoption {
+    pub confirmed: bool,
+    #[serde(default)]
+    pub choices: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub cleanup: Vec<(String, String)>,
+}
+
 #[test]
 fn typescript_bindings() {
     use ts_rs::{Config, TS};
