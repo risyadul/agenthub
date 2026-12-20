@@ -8,6 +8,10 @@ pub(crate) type FileId = (u64, u64);
 pub(crate) struct Parent(File);
 
 impl Parent {
+    pub(crate) fn dir(&self) -> &File {
+        &self.0
+    }
+
     pub(crate) fn pin(path: &Path) -> Result<Self, Error> {
         let mut dir = open(Path::new("/"))?;
         if !path.is_absolute() {

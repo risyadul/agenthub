@@ -140,6 +140,45 @@ impl<'a> ConfigBinding<'a> {
     }
 }
 
+/// Only create missing components of a resolved harness path. Existing
+/// vendor directories may be readable by others and must retain their modes.
+/// Use the same pinned parent checks as CAS and the private child creation
+/// primitives used by the data store (mkdirat or a restricted Windows DACL).
+pub(crate) fn prepare_harness_parent(
+    destination: &Path,
+    binding: &ConfigBinding<'_>,
+    resolve: impl Fn() -> Result<std::path::PathBuf, Error>,
+) -> Result<(), Error> {
+    let recheck = || {
+        if resolve()? != destination {
+            return Err(Error::PathChanged);
+        }
+        Ok(())
+    };
+    let mut missing = Vec::new();
+    let mut dir = destination.parent().ok_or(Error::InvalidDestination)?;
+    while !dir.try_exists()? {
+        missing.push(dir);
+        dir = dir.parent().ok_or(Error::InvalidDestination)?;
+    }
+    for path in missing.into_iter().rev() {
+        let parent = platform::Parent::pin(dir)?;
+        let name = path.file_name().ok_or(Error::InvalidDestination)?;
+        let child = platform::child(parent.dir(), name, || {
+            recheck()?;
+            parent.verify(dir)?;
+            let remaining = destination
+                .strip_prefix(dir)
+                .map_err(|_| Error::PathChanged)?;
+            binding.before_create(parent.dir(), remaining, destination)
+        })?;
+        platform::verify_directory(&child)?;
+        parent.verify(dir)?;
+        dir = path;
+    }
+    recheck()
+}
+
 pub(crate) fn create_private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<(), Error> {
     private_dir(path, binding).map(drop)
 }

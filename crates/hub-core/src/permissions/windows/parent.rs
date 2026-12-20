@@ -35,7 +35,7 @@ impl Parent {
         })
     }
 
-    fn dir(&self) -> &File {
+    pub(crate) fn dir(&self) -> &File {
         self.pins.last().unwrap()
     }
 
