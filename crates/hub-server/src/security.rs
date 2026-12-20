@@ -60,7 +60,8 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
         .ok()
         .flatten()
         .ok_or(StatusCode::MISDIRECTED_REQUEST)?;
-    if host != format!("127.0.0.1:{}", app.port) && host != format!("[::1]:{}", app.port) {
+    let authority = format!("127.0.0.1:{}", app.port);
+    if host != authority {
         return Err(StatusCode::MISDIRECTED_REQUEST);
     }
     if req.uri().authority().is_some_and(|a| a.as_str() != host) {
@@ -73,7 +74,7 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
     let origin = single(headers, "origin")?;
     let write = !matches!(*req.method(), Method::GET | Method::HEAD);
     if single(headers, "sec-fetch-site")?.is_some_and(|s| s != "same-origin")
-        || origin.is_some_and(|s| s != format!("http://{host}"))
+        || origin.is_some_and(|s| s != format!("http://{authority}"))
         || (write && origin.is_none())
     {
         return Err(StatusCode::FORBIDDEN);

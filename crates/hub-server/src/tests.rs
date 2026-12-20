@@ -63,6 +63,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         "localhost:4012",
         "127.0.0.1:4013",
         "[::1]:80",
+        "[::1]:4012",
     ] {
         check(
             &app,
@@ -74,17 +75,15 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         )
         .await;
     }
-    for valid in [host, "[::1]:4012"] {
-        check(
-            &app,
-            Request::get("/api/v1/overview")
-                .header("host", valid)
-                .body(Body::empty())
-                .unwrap(),
-            401,
-        )
-        .await;
-    }
+    check(
+        &app,
+        Request::get("/api/v1/overview")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap(),
+        401,
+    )
+    .await;
     let exchange = |origin: &str, site: &str, mime: &str| {
         Request::post("/api/v1/auth/exchange")
             .header("host", host)
@@ -95,6 +94,12 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
             .unwrap()
     };
     let origin = "http://127.0.0.1:4012";
+    check(
+        &app,
+        exchange("http://[::1]:4012", "same-origin", "application/json"),
+        403,
+    )
+    .await;
     let mut missing = exchange(origin, "same-origin", "application/json");
     missing.headers_mut().remove("origin");
     check(&app, missing, 403).await;
