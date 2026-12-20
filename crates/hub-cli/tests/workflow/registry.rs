@@ -145,22 +145,36 @@ fn reserved_json_markers_are_checked_in_both_harnesses() {
 #[test]
 fn runtime_overlays_survive_independent_rollbacks_and_http_skips() {
     use hub_adapters::{CodexAdapter, HarnessAdapter};
-    use hub_core::state::applied_snapshot::PLACEHOLDER;
     let f = all_harnesses();
     configure(&f, "command='fixture'\nsecret_env={KEY='env://EXAMPLE_ONE'}\n[servers.github.harnesses.codex]\nsecret_env={KEY='env://EXAMPLE_TWO'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nsecret_headers={Authorization='env://EXAMPLE_HEADER'}");
     assert!(f.run(&["sync"], 0).contains("SKIPPED_NO_HEADERS_HELPER"));
     f.run(&["sync", "--dry-run"], 0);
     let codex = fs::read(f.home.path().join("custom/config.toml")).unwrap();
     let entries = CodexAdapter.read_entries(Some(&codex)).unwrap();
-    assert_eq!(entries["github"]["env"]["KEY"], PLACEHOLDER);
+    assert_eq!(entries["github"]["env_vars"], json!(["EXAMPLE_TWO"]));
     assert_eq!(
-        entries["remote"]["http_headers"]["Authorization"],
-        PLACEHOLDER
+        entries["github"]["args"],
+        json!([
+            "run-mcp",
+            "github",
+            "--data-dir",
+            f.paths.data_dir(),
+            "--harness",
+            "codex"
+        ])
     );
     assert_eq!(
-        f.document()["mcpServers"]["remote"]["headers"]["Authorization"],
-        PLACEHOLDER
+        entries["remote"]["http_headers_helper_env_vars"],
+        json!(["EXAMPLE_HEADER"])
     );
+    assert!(entries["remote"]["http_headers_helper"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-headers"));
+    assert!(f.document()["mcpServers"]["remote"]["headersHelper"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-headers"));
     let runtime = || {
         serde_json::from_slice::<Value>(
             &fs::read(f.paths.data_dir().join("applied-mcp.json")).unwrap(),

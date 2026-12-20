@@ -65,6 +65,8 @@ fn run() -> Result<u8, Error> {
                         .help("Prune old journals without rolling back"),
                 ),
         )
+        .subcommand(commands::runtime::command("run-mcp"))
+        .subcommand(commands::runtime::command("mcp-headers"))
         .subcommand(commands::secret::command());
     let cli = match command.try_get_matches() {
         Ok(cli) => cli,
@@ -77,6 +79,13 @@ fn run() -> Result<u8, Error> {
         Err(error) => error.exit(),
     };
     let env = HostEnv::from_process();
+    if let Some((name @ ("run-mcp" | "mcp-headers"), args)) = cli.subcommand() {
+        let dir = cli
+            .get_one::<PathBuf>("data-dir")
+            .ok_or(Error::InvalidDataDir)?;
+        let paths = HostPaths::with_data_dir(&env, dir)?;
+        return commands::runtime::run(&paths, name, args);
+    }
     let paths = match cli.get_one::<PathBuf>("data-dir") {
         Some(dir) => HostPaths::with_data_dir(&env, dir)?,
         None => HostPaths::resolve(&env)?,
