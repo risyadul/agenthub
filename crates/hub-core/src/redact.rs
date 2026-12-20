@@ -30,13 +30,13 @@ fn secret_flag(flag: &str) -> bool {
             .any(|part| name.contains(part))
 }
 
+// Distinguish lower-case, multi-word option syntax from opaque arguments.
+static LONG_OPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
+
 fn opaque(word: &str) -> bool {
-    // Only exempt recognizable long options, never an arbitrary string
-    // beginning with a dash. Padding is part of the candidate.
-    static OPTION: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
     word.len() >= 24
-        && !OPTION.is_match(word)
+        && !LONG_OPTION.is_match(word)
         && WORD.find(word).is_some_and(|m| m.as_str() == word)
 }
 
@@ -122,6 +122,24 @@ struct Arguments {
     hide_next: bool,
 }
 impl Arguments {
+    // Array entries already have argument boundaries, but an entry may
+    // itself contain a command, a quoted value, or a compact diff.
+    fn structured(&mut self, arg: &str) -> String {
+        if arg.contains('\n') {
+            return if std::mem::take(&mut self.hide_next) {
+                MASK.into()
+            } else {
+                text(arg)
+            };
+        }
+        let safe = self.next(arg);
+        if safe == arg && arg.starts_with(['+', '-']) {
+            text(arg)
+        } else {
+            safe
+        }
+    }
+
     fn next(&mut self, arg: &str) -> String {
         let name = arg.split(['=', ' ', '\t']).next().unwrap();
         let flag = secret_flag(name);
@@ -135,14 +153,14 @@ impl Arguments {
         if flag && name != arg {
             return format!("{name}={MASK}");
         }
-        if arg.contains(char::is_whitespace) && !flag {
-            // A single argument can itself be a shell command.
-            if arg
-                .split_ascii_whitespace()
-                .any(|part| secret_flag(part.split('=').next().unwrap()))
-            {
-                return MASK.into();
-            }
+        // A structured argument may itself contain a shell command.
+        if arg.contains(char::is_whitespace)
+            && arg.split_ascii_whitespace().any(|part| {
+                let part = part.trim_matches(['\'', '"']);
+                attached_short(part) || secret_flag(part.split('=').next().unwrap())
+            })
+        {
+            return MASK.into();
         }
         scalar(arg)
     }
@@ -169,7 +187,7 @@ fn json_item(value: &mut Json, field: &str) {
             let mut args = Arguments::default();
             for v in array {
                 if let Json::String(s) = v {
-                    *s = args.next(s)
+                    *s = args.structured(s)
                 } else if std::mem::take(&mut args.hide_next) {
                     *v = MASK.into()
                 } else {
@@ -244,7 +262,7 @@ fn toml_value(value: &Value, mask: bool) -> Value {
                     .iter()
                     .map(|v| {
                         if let Some(s) = v.as_str() {
-                            args.next(s).into()
+                            args.structured(s).into()
                         } else if std::mem::take(&mut args.hide_next) {
                             MASK.into()
                         } else {
@@ -290,30 +308,26 @@ pub fn text(input: &str) -> String {
     if MAP.is_match(input) || BEARER.is_match(input) {
         return MASK.into();
     }
-    // The two sides of a unified diff have independent argument streams.
-    // Context applies to both. If they disagree, suppress the entire line.
-    let (mut old, mut new) = (Arguments::default(), Arguments::default());
+    // A leading sign may be part of an argument, or it may be a diff
+    // marker. Keep the raw parse and both diff streams independent. A
+    // removal can never consume a pending flag on the addition side.
+    let mut raw = Arguments::default();
+    let mut old = Arguments::default();
+    let mut new = Arguments::default();
     let mut output = String::new();
-    let diff = input.lines().any(|line| {
-        line.starts_with('+')
-            || line.starts_with("---")
-            || line.starts_with("- ")
-            || line.starts_with("-\"")
-    });
-    for line in input.split_inclusive('\n') {
-        let (prefix, body) = if diff
-            && line.starts_with(['+', '-', ' '])
-            && !attached_short(line)
-            && !(line.starts_with("--")
-                && !line.starts_with("---")
-                && secret_flag(line.split(['=', ' ', '\n']).next().unwrap()))
-        {
+    for (index, line) in input.split('\n').enumerate() {
+        if index != 0 {
+            output.push('\n')
+        }
+        let raw_pending = raw.hide_next;
+        let removed_pending = old.hide_next;
+        let plain = line_text(line, &mut raw);
+        let (marker, body) = if line.starts_with(['+', '-', ' ']) {
             line.split_at(1)
         } else {
             ("", line)
         };
-        output.push_str(prefix);
-        let safe = match prefix {
+        let filtered = match marker {
             "+" => line_text(body, &mut new),
             "-" => line_text(body, &mut old),
             _ => {
@@ -326,9 +340,23 @@ pub fn text(input: &str) -> String {
                 }
             }
         };
-        output.push_str(&safe);
-        if line.ends_with('\n') && !safe.ends_with('\n') {
-            output.push('\n')
+        // A leading dash can also belong to a benign option. Disambiguate
+        // only known syntax, never a pending argument on either parse.
+        let option = line.split(['=', ' ', '\t']).next().unwrap();
+        if filtered == body && !raw_pending && LONG_OPTION.is_match(body) && !secret_flag(body) {
+            output.push_str(line);
+        } else if filtered == body
+            || (!removed_pending
+                && (option == "--path" || LONG_OPTION.is_match(option))
+                && !secret_flag(option))
+        {
+            output.push_str(&plain);
+        } else if plain == line || plain.strip_prefix(marker) == Some(filtered.as_str()) {
+            output.push_str(marker);
+            output.push_str(&filtered);
+        } else {
+            // Both interpretations redact different spans. Echo neither.
+            output.push_str(MASK);
         }
     }
     output

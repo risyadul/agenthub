@@ -135,3 +135,96 @@ fn r1_block_002_opaque_before_flags_and_url_fragments() {
         assert!(!text(raw).contains(secret));
     }
 }
+
+fn assert_hidden_everywhere(input: &str, secret: &str) {
+    let scalar = toml_edit::value(input);
+    let data = format!("value = {scalar}\nargs = ['sh', '-c', {scalar}]\n");
+    let safe = toml_str(&data).parse::<DocumentMut>().unwrap();
+    let representations = [
+        text(input),
+        json(&json!(input)).as_str().unwrap().to_owned(),
+        json(&json!({"args":["sh","-c",input]}))["args"][2]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        safe["value"].as_str().unwrap().to_owned(),
+        safe["args"][2].as_str().unwrap().to_owned(),
+    ];
+    let exposed: Vec<_> = [
+        "text",
+        "JSON scalar",
+        "JSON args",
+        "TOML scalar",
+        "TOML args",
+    ]
+    .into_iter()
+    .zip(representations)
+    .filter_map(|(label, s)| s.contains(secret).then_some(label))
+    .collect();
+    assert!(exposed.is_empty(), "unmasked representations: {exposed:?}");
+}
+
+#[test]
+fn r2_block_001_compact_removal_preserves_addition_state() {
+    assert_hidden_everywhere(" --token\n-previous\n+canary", "canary");
+}
+
+#[test]
+fn r2_block_001_removal_only_hunk() {
+    for input in ["--H\n-canary", "--p\n-canary", "--u\n-canary"] {
+        assert_hidden_everywhere(input, "canary");
+    }
+}
+
+#[test]
+fn r2_block_001_embedded_shell_arguments() {
+    for input in [
+        "mysql -pcanary",
+        "curl -HX-Test:canary",
+        "curl -uuser:canary",
+        "mysql '-pcanary'",
+        "curl \"-HX-Test: canary\"",
+    ] {
+        assert_hidden_everywhere(input, "canary");
+    }
+}
+
+#[test]
+fn r2_block_002_leading_plus_is_part_of_base64() {
+    let candidate = "+QWERTYUIOPASDFGHJKLZXCV";
+    assert_eq!(candidate.len(), 24);
+    assert_hidden_everywhere(candidate, &candidate[1..]);
+    assert_eq!(text(candidate), MASK);
+    assert_hidden_everywhere("+ --token\n+canary", "canary");
+    assert_eq!(text("+foo"), "+foo");
+}
+
+#[test]
+fn r2_benign_options_survive_both_interpretations() {
+    for option in [
+        "--max-old-space-size=4096",
+        "--max_old_space_size=4096",
+        "--http2-max-session-memory",
+        "--path",
+    ] {
+        for prefix in ["", "+", "-", "+ ", "- "] {
+            let line = format!("{prefix}{option}");
+            assert_eq!(text(&line), line);
+            assert_eq!(json(&json!(line)), json!(line));
+            let out = toml_str(&format!("example = '{line}'"));
+            assert_eq!(
+                out.parse::<DocumentMut>().unwrap()["example"].as_str(),
+                Some(line.as_str())
+            );
+        }
+    }
+    for input in [
+        "--H canary",
+        "--pcanary",
+        "--token\ncanary",
+        "+--token\n-previous\n+canary",
+        "--H\n-previous\n--H\n-canary",
+    ] {
+        assert_hidden_everywhere(input, "canary");
+    }
+}
