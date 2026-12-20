@@ -86,7 +86,7 @@ fn clean_tree(root: &Path, allowed: &[PathBuf]) {
                 .iter()
                 .any(|p| p.canonicalize().unwrap() == path.canonicalize().unwrap())
         {
-            assert!(!text.contains(&canary("stored")));
+            assert!(!text.contains("SYNTHETIC"));
         }
         assert!(!path
             .file_name()
@@ -94,6 +94,177 @@ fn clean_tree(root: &Path, allowed: &[PathBuf]) {
             .to_string_lossy()
             .starts_with(".agenthub-tmp-"));
     }
+}
+
+#[test]
+fn adopt_sync_eject_round_trip() {
+    let f = Fixture::new();
+    let root = fs::canonicalize(f.home.path()).unwrap();
+    let paths = targets(&f);
+    let input = canary("input");
+    let header = canary("header");
+    let foreign = r#""foreign" : { "command":"other",  "custom":true }"#;
+    let comment = "# preserved\r\n[mcp_servers.node_repl]\r\ncommand = 'keep' # app-owned\r\n";
+    let local = json!({"command":"runner","args":["serve"],"env":{"INPUT":input}});
+    let remote =
+        json!({"type":"http","url":"https://example.invalid/mcp","headers":{"X-Api-Key":header}});
+    let cloud = json!({"serverUrl":"https://example.invalid/native"});
+    let claude = format!(
+        r#"{{"projects":{{"keep":true}},"mcpServers":{{{foreign},"demo":{local},"remote":{remote}}}}}"#
+    );
+    let codex = format!(
+        "{comment}[mcp_servers.demo]\r\ncommand='runner'\r\nargs=['serve']\r\n\
+         enabled=false\r\nenv={{INPUT='{input}'}}\r\n\
+         [mcp_servers.remote]\r\nurl='https://example.invalid/mcp'\r\n\
+         http_headers={{X-Api-Key='{header}'}}\r\n"
+    );
+    let agy = format!(r#"{{"mcpServers":{{{foreign},"demo":{local},"native":{cloud}}}}}"#);
+    for (path, text) in paths.iter().zip([claude, codex, agy]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        hub_core::fs::CasFileWriter::default()
+            .update(path, |_| Ok(text.as_bytes().to_vec()))
+            .unwrap();
+    }
+    // Adoption tracks existing native directories as managed copies. Sync
+    // also projects a hub-only skill, exercising link conversion on eject.
+    let roots =
+        [".claude/skills", ".agents/skills", ".gemini/config/skills"].map(|dir| root.join(dir));
+    for dir in &roots {
+        fs::create_dir_all(dir.join("imported")).unwrap();
+        fs::write(dir.join("imported/SKILL.md"), "imported body").unwrap();
+    }
+    f.run(&["adopt"], 0);
+    let private = f.paths.data_dir().join("secrets.json");
+    assert_private_file(&private).unwrap();
+    let secrets: Value = serde_json::from_slice(&fs::read(&private).unwrap()).unwrap();
+    assert!(secrets["secret://demo/INPUT"] == input);
+    assert!(secrets["secret://remote/X-Api-Key"] == header);
+    let config = f.paths.config_dir();
+    assert!(fs::read_to_string(config.join("mcp.toml"))
+        .unwrap()
+        .contains("secret://remote/X-Api-Key"));
+    assert_eq!(
+        fs::read(config.join("skills/imported/SKILL.md")).unwrap(),
+        b"imported body"
+    );
+    clean_tree(&root, &[]);
+    let linked = config.join("skills/linked");
+    fs::create_dir(&linked).unwrap();
+    fs::write(linked.join("SKILL.md"), "linked body").unwrap();
+    f.run(&["sync"], 0);
+    clean_tree(&root, &[]);
+    let managed = {
+        let store = Store::open(&f.paths).unwrap();
+        assert_eq!(store.ledger.skills.links.len(), 3);
+        for links in store.ledger.skills.links.values() {
+            assert!(links.contains_key("linked") && links.contains_key("imported"));
+        }
+        store.ledger
+    };
+    let wrapped = paths
+        .each_ref()
+        .map(|file| fs::read_to_string(file).unwrap());
+    for (i, raw) in wrapped.iter().enumerate() {
+        assert!(raw.contains("run-mcp"));
+        if i < 2 {
+            assert!(raw.contains("mcp-headers"));
+        }
+    }
+    #[cfg(unix)]
+    for dir in &roots {
+        assert!(dir.join("linked").is_symlink());
+    }
+    f.run(
+        &[
+            "eject",
+            "--all",
+            "--secrets",
+            "env-placeholders",
+            "--copy-skills",
+        ],
+        0,
+    );
+    clean_tree(&root, &[]);
+    for (path, adapter) in paths.iter().zip(hub_adapters::ADAPTERS) {
+        let raw = fs::read_to_string(path).unwrap();
+        for marker in ["agenthub", "run-mcp", "mcp-headers", "secret://", "env://"] {
+            assert!(!raw.contains(marker));
+        }
+        let entries = adapter.read_entries(Some(raw.as_bytes())).unwrap();
+        let demo = &entries["demo"];
+        assert_eq!(demo["command"], "runner");
+        assert_eq!(demo["args"], json!(["serve"]));
+        use hub_adapters::HarnessId;
+        if adapter.id() != HarnessId::Antigravity {
+            assert_eq!(entries["remote"]["url"], remote["url"]);
+        }
+        if adapter.id() != HarnessId::Codex {
+            assert!(raw.contains(foreign));
+        }
+        match adapter.id() {
+            HarnessId::Claude => {
+                assert!(demo["env"]["INPUT"] == "${INPUT}");
+                assert!(entries["remote"]["headers"]["X-Api-Key"] == "${X_Api_Key}");
+            }
+            HarnessId::Codex => {
+                assert!(raw.starts_with(comment));
+                assert_eq!(demo["enabled"], false);
+                assert_eq!(demo["env_vars"], json!(["INPUT"]));
+                assert!(entries["remote"]["env_http_headers"]["X-Api-Key"] == "X_Api_Key");
+            }
+            HarnessId::Antigravity => {
+                assert!(demo["env"]["INPUT"] == "<SET_IN_MCP_CONFIG>");
+                assert_eq!(entries["native"]["serverUrl"], cloud["serverUrl"]);
+            }
+        }
+    }
+    for dir in &roots {
+        for name in ["linked", "imported"] {
+            let copy = dir.join(name);
+            // direct rejects symlinks and Windows junctions in every component.
+            hub_core::skills::direct(&copy).unwrap();
+            assert_eq!(
+                fs::read_to_string(copy.join("SKILL.md")).unwrap(),
+                format!("{name} body")
+            );
+        }
+    }
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store
+            .ledger
+            .targets
+            .values()
+            .all(|o| o.keys.is_empty() && o.choices.is_empty()));
+        assert!(store.ledger.skills.empty());
+        assert_eq!(store.ledger.active.len(), managed.active.len() + 4);
+        assert!(store
+            .applied_snapshot()
+            .unwrap()
+            .unwrap()
+            .harnesses
+            .values()
+            .all(|h| h.is_empty()));
+    }
+    f.check_storage();
+    for _ in 0..4 {
+        f.run(&["rollback"], 0);
+    }
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.ledger.targets == managed.targets && store.ledger.skills == managed.skills);
+        assert_eq!(store.ledger.active, managed.active);
+    }
+    for ((file, prior), adapter) in paths.iter().zip(wrapped).zip(hub_adapters::ADAPTERS) {
+        let restored = fs::read(file).unwrap();
+        assert!(
+            adapter.read_entries(Some(&restored)).unwrap()
+                == adapter.read_entries(Some(prior.as_bytes())).unwrap()
+        );
+    }
+    f.run(&["sync", "--dry-run"], 0);
+    f.check_storage();
+    clean_tree(&root, &[]);
 }
 
 fn native(f: &Fixture) -> [Value; 3] {

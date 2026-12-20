@@ -86,6 +86,7 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
                 notices: vec![],
                 rewrite: false,
                 selected: BTreeMap::new(),
+                native_install: None,
                 snapshot: None,
                 runtime_before: BTreeMap::new(),
             },
