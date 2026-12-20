@@ -10,7 +10,7 @@ use hub_core::{
     config::{effective_name, validate_id, SecretUri},
     plugins::Plugins,
     redact,
-    state::safe_entry,
+    state::{safe_entry, Choice, Entries, Ledger, Ownership},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -220,17 +220,34 @@ fn connection(server: &Server) -> Value {
     }
 }
 
+struct Coverage {
+    plugins: Plugins,
+    entries: Entries,
+    owner: Ownership,
+}
+
 fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
     let doc = files.mcp.config.document();
     let mut servers = vec![];
     let mut plugins = vec![];
+    let mut ledger: Ledger = read(&paths.data_dir().join("state.json"))?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(|_| Error::InvalidState)?
+        .unwrap_or_default();
+    let exe = std::env::current_exe()?;
     for &adapter in ADAPTERS {
-        if files.enabled.contains(&adapter.id()) {
-            let raw = read(&adapter.target_path(paths)?)?;
-            plugins.push(Plugins::discover(paths, adapter.id(), raw.as_deref())?);
+        plugins.push(if files.enabled.contains(&adapter.id()) {
+            let path = adapter.target_path(paths)?;
+            let raw = read(&path)?;
+            Some(Coverage {
+                plugins: Plugins::discover(paths, adapter.id(), raw.as_deref())?,
+                entries: adapter.read_target(raw.as_deref())?.entries,
+                owner: ledger.targets.remove(&path).unwrap_or_default(),
+            })
         } else {
-            plugins.push(Plugins::default());
-        }
+            None
+        });
     }
     for (id, item) in doc
         .get("servers")
@@ -256,19 +273,40 @@ fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
             if targeted {
                 harnesses.push(h);
             }
+            let mut alias = alias;
             let state = if !targeted {
                 "off"
-            } else if !files.enabled.contains(&h) {
-                "disabled"
-            } else if adapter.skip_reason(&server).is_some() {
-                "SKIPPED_NO_HEADERS_HELPER"
-            } else {
-                let logical = adapter.render_entry(&server)?;
-                if coverage.contains(&logical) {
-                    "COVERED_BY_PLUGIN"
-                } else {
-                    "active"
+            } else if let Some(coverage) = coverage {
+                let source = alias.ok_or(Error::InvalidServer)?;
+                let choice = coverage.owner.choices.get(&source.to_ascii_lowercase());
+                if let Some(Choice::Rename(name)) = choice {
+                    alias = Some(name)
                 }
+                if matches!(choice, Some(Choice::Exclude)) {
+                    "off"
+                } else if adapter.skip_reason(&server).is_some() {
+                    "SKIPPED_NO_HEADERS_HELPER"
+                } else if connection(&server).is_null() {
+                    "redacted"
+                } else {
+                    let name = alias.unwrap_or(source);
+                    let key = coverage
+                        .entries
+                        .keys()
+                        .chain(coverage.owner.keys.keys())
+                        .find(|k| k.eq_ignore_ascii_case(name))
+                        .map_or(name, String::as_str);
+                    let logical = adapter.render_entry(&server)?;
+                    let mut emitted = logical.clone();
+                    hub_adapters::bind_helpers(adapter, paths, &exe, key, &mut emitted)?;
+                    if coverage.plugins.covers(&logical, &emitted) {
+                        "COVERED_BY_PLUGIN"
+                    } else {
+                        "active"
+                    }
+                }
+            } else {
+                "disabled"
             };
             effective.push(json!({
                 "id": h, "state": state, "alias": alias.map(redact::text),
@@ -367,6 +405,17 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
         let output = inventory(&files, paths)?;
         if preview {
             return Ok(output);
+        }
+        if method == Method::POST
+            && !output["servers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["id"] == id)
+                .flat_map(|row| row["effective"].as_array().into_iter().flatten())
+                .any(|target| target["state"] == "active")
+        {
+            return Err(Error::InvalidServer);
         }
         files.save(paths)
     })
