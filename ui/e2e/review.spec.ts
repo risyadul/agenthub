@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdtempSync,
   realpathSync,
+  readlinkSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
@@ -705,18 +706,29 @@ regression('R2 ambiguous legacy rename requires verified sync', async (f) => {
   check(projection(f, 'claude') === untouched, 'repaired alias still claimed by docs')
 })
 
-if (!win)
-  regression('R2 source changes during version probe cancel skill and MCP commits', async (f) => {
-    const source = f.config + 'skills/demo/SKILL.md',
-      dest = f.home + '/.claude/skills/demo'
-    write(source, 'reviewed')
-    f.configure(single('docs') + "secret_env={KEY='env://KEY'}")
-    f.cli('sync')
-    check(lstatSync(dest).isSymbolicLink(), 'expected a linked skill')
-    const probe = f.home + '/bin/claude'
-    write(
-      probe,
-      `#!/bin/sh
+async function pausedProbe(f: Fixture, external: boolean) {
+  const source = external ? f.home + '/kit/demo/SKILL.md' : f.config + 'skills/demo/SKILL.md'
+  const dest = f.home + '/.claude/skills/demo'
+  write(source, 'reviewed')
+  const server =
+    single('docs') +
+    (external ? "secret_env={KEY='secret://docs/KEY'}" : "secret_env={KEY='env://KEY'}")
+  f.configure(server)
+  const hub = f.config + 'hub.toml'
+  const original = read(hub)
+  if (external) {
+    write(hub, original + "\n[[skills.external_sources]]\nid='kit'\npath='~/kit'\n")
+    f.cli('secret', 'set', 'docs/KEY')
+  }
+  f.cli('sync')
+  if (external) chmodSync(f.file, 0o644)
+  check(lstatSync(dest).isSymbolicLink(), 'expected a linked skill')
+  const link = readlinkSync(dest)
+  const inode = lstatSync(dest).ino
+  const probe = f.home + '/bin/claude'
+  write(
+    probe,
+    `#!/bin/sh
 test "$1" = "--version" || exit 1
 : > "$HOME/entered"
 i=0
@@ -727,33 +739,77 @@ while test ! -e "$HOME/resume"; do
 done
 echo '9.0.0'
 `,
-    )
-    chmodSync(probe, 0o700)
-    const options = { server: 'docs', copy_skills: true }
-    const { revision } = await f.post('eject', { dry_run: true, ...options })
-    const before = [fingerprint(f.data), projection(f, 'claude')]
-    const confirm = f.post('eject', { dry_run: false, ...options, revision, confirmed: true }, 409)
-    try {
-      for (let i = 0; i < 400 && !existsSync(f.home + '/entered'); i++) await delay(25)
-      check(existsSync(f.home + '/entered'), 'probe barrier not reached')
-      write(source, 'not reviewed')
-    } finally {
-      write(f.home + '/resume', '')
-      await confirm
-    }
-    check(
-      fingerprint(f.data) === before[0] && projection(f, 'claude') === before[1],
-      'partial MCP or journal write',
-    )
-    check(lstatSync(dest).isSymbolicLink(), 'unreviewed skill installed')
-  })
+  )
+  chmodSync(probe, 0o700)
 
-regression('R2 missing standalone directory only stales its own inverse', async (f) => {
-  const source = f.config + 'skills/demo/SKILL.md',
-    dest = f.home + '/.claude/skills/demo'
+  const options = {
+    server: 'docs',
+    copy_skills: true,
+    secrets_policy: external ? 'materialize-plaintext' : 'env-placeholders',
+  }
+  const { revision } = await f.post('eject', { dry_run: true, ...options })
+  const snapshot = () =>
+    JSON.stringify([
+      fingerprint(f.file),
+      read(f.file),
+      fingerprint(f.data),
+      read(f.applied),
+      read(f.state),
+      readdirSync(f.data + '/backups')
+        .sort()
+        .map((name) => read(f.data + '/backups/' + name)),
+    ])
+  const before = snapshot()
+  const confirm = f.post(
+    'eject',
+    { dry_run: false, ...options, revision, confirmed: true, confirm_plaintext: external },
+    409,
+  )
+  try {
+    for (let i = 0; i < 400 && !existsSync(f.home + '/entered'); i++) await delay(25)
+    check(existsSync(f.home + '/entered'), 'probe barrier not reached')
+    if (external) write(hub, original)
+    else write(source, 'not reviewed')
+  } finally {
+    write(f.home + '/resume', '')
+    await confirm
+  }
+  check(!json(f.state).pending_skills, 'unexpected pending skill transaction')
+  check(snapshot() === before, 'partial MCP, permission, runtime, ledger or journal write')
+  check(
+    lstatSync(dest).isSymbolicLink() &&
+      lstatSync(dest).ino === inode &&
+      readlinkSync(dest) === link,
+    'original link replaced',
+  )
+  if (external) check(read(source) === 'reviewed', 'external source changed')
+}
+if (!win) {
+  regression('R2 source changes during version probe cancel skill and MCP commits', (f) =>
+    pausedProbe(f, false),
+  )
+  regression('R3 mount removal during version probe cancels before permissions or commits', (f) =>
+    pausedProbe(f, true),
+  )
+}
+
+async function deletedCopy(f: Fixture, excluded: boolean) {
+  const source = f.config + 'skills/demo/SKILL.md'
+  const dest = f.home + (excluded ? '/.agents/skills/demo' : '/.claude/skills/demo')
+  const manifest = f.home + '/.gemini/config/skills.json'
   write(source, 'source')
-  f.configure(single('docs'))
+  if (excluded) {
+    f.configure(single('docs') + "harnesses=['codex']", ['codex', 'antigravity'])
+    const hub = f.config + 'hub.toml'
+    write(hub, read(hub) + "\n[skills.overrides.demo]\nharnesses=['codex']\n")
+  } else f.configure(single('docs'))
   f.cli('sync')
+  if (excluded)
+    check(
+      json(f.state).skills.tracked_antigravity_excludes.includes('demo') &&
+        json(manifest).exclude.includes('demo'),
+      'missing Antigravity exclusion',
+    )
   await f.eject({ copy_skills: true })
   const [mcp, skill] = json(f.state).active.slice(-2)
   check(lstatSync(dest).isDirectory(), 'expected standalone copy')
@@ -762,7 +818,7 @@ regression('R2 missing standalone directory only stales its own inverse', async 
   const plan = await f.post('sync/preview')
   check(
     !plan.blocked &&
-      plan.skills.length &&
+      plan.skills.some((line) => line.includes('demo')) &&
       plan.harnesses.some((h) => h.collisions.includes('docs') || h.changed),
     'forward plan unavailable',
   )
@@ -776,8 +832,19 @@ regression('R2 missing standalone directory only stales its own inverse', async 
     'stale replay changed disk',
   )
   await f.post('sync/rollback', { confirmed: true, transaction_id: mcp })
-  check(owner(f, 'claude').keys.docs, 'independent inverse did not restore ownership')
-})
+  check(
+    owner(f, excluded ? 'codex' : 'claude').keys.docs,
+    'independent inverse did not restore ownership',
+  )
+  if (excluded)
+    check(json(manifest).exclude.includes('demo'), 'independent replay changed the exclusion')
+}
+regression('R2 missing standalone directory only stales its own inverse', (f) =>
+  deletedCopy(f, false),
+)
+regression('R3 missing Codex copy with Antigravity exclusion preserves other inverses', (f) =>
+  deletedCopy(f, true),
+)
 
 regression(
   'R2 scoped Claude eject ignores a disabled moved Codex root',
@@ -796,4 +863,114 @@ regression(
     check(!owner(f, 'claude')?.keys.docs, 'Claude stayed managed')
   },
   true,
+)
+
+regression(
+  'R3 committed eject survives a delayed overview failure and retries only inventory',
+  async (f) => {
+    f.configure(single('docs') + "secret_env={KEY='env://KEY'}")
+    f.cli('sync')
+    const { page, b } = await f.browser()
+    let release!: () => void
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    try {
+      const calls: string[] = []
+      const endpoint = '/api/v1/overview'
+      let reads = 0
+      await page.route('**' + endpoint, async (route) => {
+        reads++
+        if (reads === 1) {
+          await barrier
+          await route.fulfill({ status: 503, body: '' })
+        } else if (reads === 2) await route.continue()
+        else await route.fulfill({ status: 401, body: '' })
+      })
+      const dialog = page.getByRole('dialog')
+      const open = page.locator('nav button').filter({ hasText: 'Eject' })
+      const submit = dialog.getByRole('button', { name: 'Confirm eject' })
+      const close = dialog.getByRole('button', { name: 'Close' })
+      const done = dialog.getByText('Eject complete')
+      async function prepare() {
+        await open.click()
+        await dialog.locator('.native article').first().waitFor()
+        await dialog.getByRole('checkbox').click()
+      }
+      await prepare()
+      page.on('request', (request) => {
+        const path = new URL(request.url()).pathname
+        if (path.startsWith('/api/v1/') && !path.startsWith('/api/v1/auth/'))
+          calls.push(request.method() + ' ' + path)
+      })
+      const committed = page.waitForResponse((r) => r.url().endsWith('/api/v1/eject'))
+      const pending = page.waitForRequest((r) => r.url().endsWith(endpoint))
+      await submit.click()
+      const response = await committed
+      check(response.ok(), 'eject did not commit')
+      const result: Review = await response.json()
+      await pending
+      await page.keyboard.press('Escape')
+      check(
+        (await dialog.isVisible()) &&
+          (await submit.isDisabled()) &&
+          (await close.isDisabled()) &&
+          !(await done.isVisible()),
+        'completion did not wait for refresh',
+      )
+      const failed = page.waitForResponse((r) => r.url().endsWith(endpoint) && r.status() === 503)
+      release()
+      await failed
+      await page
+        .getByText('Eject complete')
+        .or(page.getByRole('heading', { name: 'Connect this tab' }))
+        .waitFor()
+      check(await done.isVisible(), 'successful eject was hidden by failed overview')
+      const committedState = read(f.state)
+      const evidence = async () => {
+        const text = await dialog.innerText()
+        check(
+          result.transactions.length === 1 &&
+            text.includes(result.transactions[0]) &&
+            json(f.state).active.includes(result.transactions[0]),
+          'missing committed transaction',
+        )
+        check(
+          result.harnesses.some((h) => h.restart && text.includes(h.restart)),
+          'restart guidance lost',
+        )
+        check(!(await submit.count()), 'eject can be submitted twice')
+      }
+      await evidence()
+      const retry = dialog.getByRole('button', { name: 'Retry inventory refresh' })
+      await retry.click()
+      await retry.waitFor({ state: 'detached' })
+      await evidence()
+      check(
+        read(f.state) === committedState &&
+          calls.join(',') === 'POST /api/v1/eject,GET /api/v1/overview,GET /api/v1/overview',
+        'inventory retry repeated a write or fetched unrelated data',
+      )
+      await close.click()
+      await page.locator('dialog.eject').waitFor({ state: 'detached' })
+      check(
+        await open.evaluate((el) => el === document.activeElement),
+        'focus did not return to Eject',
+      )
+      // A later authentication failure must still discard the dashboard.
+      f.configure(single('another'))
+      f.cli('sync')
+      await prepare()
+      await submit.click()
+      await page.getByRole('heading', { name: 'Connect this tab' }).waitFor()
+      check(
+        !(await dialog.count()) &&
+          (await page.evaluate(() => !sessionStorage.getItem('agenthub.session'))),
+        'expired session retained',
+      )
+    } finally {
+      release()
+      await b.close()
+    }
+  },
 )
