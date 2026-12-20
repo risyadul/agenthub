@@ -117,8 +117,19 @@ pub enum LayoutPiece {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutPosition {
-    Field { server: usize, key: usize },
-    Line { line: usize, column: usize },
+    Field {
+        server: usize,
+        key: usize,
+    },
+    Line {
+        line: usize,
+        column: usize,
+    },
+    /// New tables, optionally preceded by an inserted LF or CRLF.
+    Appended {
+        separator: usize,
+    },
+    /// Legacy combined length. Only read for existing journals.
     Tail,
 }
 

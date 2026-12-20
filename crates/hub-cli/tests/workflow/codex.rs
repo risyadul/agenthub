@@ -532,3 +532,140 @@ fn r1_block_004_dangling_profile_would_alias_new_config() {
     assert!(!f.target.exists());
     assert!(!f.paths.data_dir().join("backups").exists());
 }
+
+#[cfg(unix)]
+fn dangling_case_variant(indirect: bool) {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    let home = f.target.parent().unwrap();
+    fs::create_dir_all(home).unwrap();
+    fs::write(home.join("probe"), "").unwrap();
+    let folding = home.join("PROBE").try_exists().unwrap();
+    eprintln!("case-folding directory = {folding}, indirect = {indirect}");
+    let profile = home.join("work.config.toml");
+    if indirect {
+        symlink("CONFIG.TOML", home.join("link.toml")).unwrap();
+        symlink("link.toml", &profile).unwrap();
+    } else {
+        symlink("CONFIG.TOML", &profile).unwrap();
+    }
+    if folding {
+        f.run(&["sync"], 1);
+        assert!(!f.target.exists());
+        assert!(!f.paths.data_dir().join("state.json").exists());
+        assert!(!f.paths.data_dir().join("backups").exists());
+    } else {
+        f.run(&["sync"], 0);
+        assert!(f.toml().contains("[mcp_servers.github]"));
+    }
+    assert!(profile.is_symlink());
+    assert!(!profile.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_001_direct_case_variant() {
+    dangling_case_variant(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_001_indirect_case_variant() {
+    dangling_case_variant(true);
+}
+
+fn rollback_inline(toggle: &str) {
+    for (before, after) in [
+        (", enabled = false", toggle),
+        (
+            "enabled = false, ",
+            if toggle.is_empty() {
+                ""
+            } else {
+                "enabled = true, "
+            },
+        ),
+    ] {
+        let f = Fixture::codex("[servers.github]\ncommand='new'");
+        let fields = if before.starts_with(',') {
+            format!("command = 'old'{before}")
+        } else {
+            format!("{before}command = 'old'")
+        };
+        let raw = format!("# synthetic\n[mcp_servers]\ngithub = {{ {fields} }}");
+        f.seed_codex(&raw);
+        f.run(&["sync", "--collision", "github=takeover"], 0);
+        let synced = f.toml();
+        assert_eq!(synced, raw.replace("'old'", "\"new\""));
+        f.seed_codex(&synced.replace(before, after));
+        f.run(&["rollback"], 0);
+        assert_eq!(f.toml(), raw.replace(before, after));
+    }
+}
+
+#[test]
+fn r2_warn_001_inline_toggle_removed() {
+    rollback_inline("");
+}
+
+#[test]
+fn r2_warn_001_inline_toggle_changed() {
+    rollback_inline(", enabled = true");
+}
+
+fn rollback_after_append(suffix: &str) {
+    for newline in ["\n", "\r\n"] {
+        let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+        let initial = format!("[features]{newline}example=true");
+        f.seed_codex(&initial);
+        f.run(&["sync"], 0);
+        let appended = suffix.replace('\n', newline);
+        f.seed_codex(&format!("{}{appended}", f.toml()));
+        f.run(&["rollback"], 0);
+        assert_eq!(f.toml(), format!("{initial}{newline}{appended}"));
+    }
+}
+
+#[test]
+fn r2_warn_002_later_comment() {
+    rollback_after_append(
+        "# Synthetic comment much longer than the managed server block, written after sync.\n",
+    );
+}
+
+#[test]
+fn r2_warn_002_later_table() {
+    rollback_after_append("[profiles.work]\nmodel='example' # synthetic");
+}
+
+#[test]
+fn r2_warn_002_replay_rejects_interleaved_unmanaged_content() {
+    let f =
+        Fixture::codex("[servers.github]\ncommand='fixture'\n[servers.linear]\ncommand='other'");
+    f.seed_codex("[features]\nexample=true");
+    f.run(&["sync"], 0);
+    let raw = f.toml().replace(
+        "[mcp_servers.linear]",
+        "[profiles.work]\nmodel='example'\n[mcp_servers.linear]",
+    );
+    f.seed_codex(&raw);
+    let before = storage(&f);
+    f.run(&["rollback"], 1);
+    assert_eq!(f.toml(), raw);
+    assert_eq!(storage(&f), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_001_same_name_in_distinct_directory_is_safe() {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    let parent = f.target.parent().unwrap();
+    fs::create_dir_all(parent.join("other")).unwrap();
+    let profile = parent.join("work.config.toml");
+    std::os::unix::fs::symlink("other/config.toml", &profile).unwrap();
+    let warning = f.run(&["sync"], 0);
+    assert!(warning.contains("Cannot inspect Codex profile work"));
+    assert!(f.target.is_file());
+    assert!(!profile.exists());
+    assert!(profile.is_symlink());
+}

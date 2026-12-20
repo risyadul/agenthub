@@ -29,7 +29,7 @@ pub(super) fn encode(value: &Value) -> Result<Toml, Error> {
 
 pub(super) type Changes = Vec<(Range<usize>, String)>;
 
-fn line_end(text: &str, pos: usize) -> usize {
+pub(super) fn line_end(text: &str, pos: usize) -> usize {
     text[pos..].find('\n').map_or(text.len(), |i| pos + i + 1)
 }
 
@@ -141,8 +141,23 @@ pub(super) fn changes(
     patch: &FilePatch,
     after: &Entries,
 ) -> Result<Changes, Error> {
+    changes_at(doc, patch, after, doc.raw().len())
+}
+
+// Forward replay inserts at the original boundary, before any newer suffix.
+pub(super) fn changes_at(
+    doc: &Document<&str>,
+    patch: &FilePatch,
+    after: &Entries,
+    append_at: usize,
+) -> Result<Changes, Error> {
     let text = doc.raw();
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let prefix = text.get(..append_at).ok_or(Error::StaleTransaction)?;
+    let newline = if prefix.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut changes = Changes::new();
     let mut append = String::new();
     let servers = doc.get("mcp_servers");
@@ -168,7 +183,16 @@ pub(super) fn changes(
             return Err(Error::UnsupportedTargetShape);
         }
         let header = current.span().ok_or(Error::UnsupportedTargetShape)?;
-        if current.is_inline_table() {
+        // A value-only edit uses the same individual CST spans for inline
+        // and ordinary tables. In particular, the inverse must not span
+        // an adjacent enabled field which Codex can change or remove.
+        let same_keys = next.is_some_and(|next| {
+            next.keys().all(|key| fields.contains_key(key))
+                && fields
+                    .iter()
+                    .all(|(key, _)| key == "tools" || next.contains_key(key))
+        });
+        if current.is_inline_table() && !same_keys {
             if let Some(next) = next {
                 let mut inline = text[header.clone()]
                     .parse::<Toml>()
@@ -236,10 +260,10 @@ pub(super) fn changes(
         }
     }
     if !append.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
+        if !prefix.is_empty() && !prefix.ends_with('\n') {
             append.insert_str(0, newline);
         }
-        changes.push((text.len()..text.len(), append));
+        changes.push((append_at..append_at, append));
     }
     changes.sort_by_key(|(span, _)| (span.start, span.end));
     changes.retain(|(span, value)| text[span.clone()] != *value);

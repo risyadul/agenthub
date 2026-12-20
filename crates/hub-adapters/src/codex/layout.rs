@@ -100,13 +100,14 @@ fn location(
 ) -> LayoutPosition {
     let text = post.raw();
     if len > 0 && pos + len == text.len() && text[pos..].trim_start().starts_with("[mcp_servers.") {
-        return LayoutPosition::Tail;
+        let separator = text[pos..].len() - text[pos..].trim_start().len();
+        return LayoutPosition::Appended { separator };
     }
     for (server, id) in file.edits.keys().enumerate() {
         if let Some(table) = post
             .get("mcp_servers")
             .and_then(|s| s.get(id))
-            .and_then(|v| v.as_table())
+            .and_then(|v| v.as_table_like())
         {
             for (name, field) in table.iter() {
                 if field.span() == Some(pos..pos + len) {
@@ -156,6 +157,34 @@ pub(super) fn capture(
     Ok(layout)
 }
 
+// Bound the generated tables by their live headers and last field, not
+// by EOF. Forward replay will reject a non-contiguous or rewritten block
+// if regenerating it would consume any unrelated bytes.
+fn appended_block(
+    doc: &Document<&str>,
+    file: &FilePatch,
+    prior: &Entries,
+) -> Result<std::ops::Range<usize>, Error> {
+    let mut start = doc.raw().len();
+    let mut end = 0;
+    for id in file.edits.keys().filter(|id| !prior.contains_key(*id)) {
+        let Some(item) = doc.get("mcp_servers").and_then(|servers| servers.get(id)) else {
+            continue;
+        };
+        let table = item.as_table().ok_or(Error::StaleTransaction)?;
+        let header = item.span().ok_or(Error::StaleTransaction)?;
+        start = start.min(header.start);
+        end = end.max(header.end);
+        for (_, field) in table.iter() {
+            end = end.max(field.span().ok_or(Error::StaleTransaction)?.end);
+        }
+    }
+    if start >= end {
+        return Err(Error::StaleTransaction);
+    }
+    Ok(start..patch::line_end(doc.raw(), end))
+}
+
 pub(super) fn restore(
     text: &str,
     file: &FilePatch,
@@ -167,6 +196,7 @@ pub(super) fn restore(
     let mut lines = vec![0];
     lines.extend(text.match_indices('\n').map(|(i, _)| i + 1));
     let mut changes = vec![];
+    let mut suffix_len = 0;
     for edit in &layout.edits {
         let start = match edit.position {
             LayoutPosition::Field { server, key } => {
@@ -185,7 +215,31 @@ pub(super) fn restore(
             LayoutPosition::Line { line, column } => {
                 lines.get(line).and_then(|i| i.checked_add(column))
             }
-            LayoutPosition::Tail => text.len().checked_sub(edit.written),
+            LayoutPosition::Appended { .. } | LayoutPosition::Tail => {
+                let mut block = appended_block(&doc, file, prior)?;
+                suffix_len = text.len() - block.end;
+                // The generated separator belongs to the following content
+                // once something else has been appended.
+                if suffix_len == 0 {
+                    let separator = match edit.position {
+                        LayoutPosition::Appended { separator } => separator,
+                        _ => edit
+                            .written
+                            .checked_sub(block.len())
+                            .ok_or(Error::StaleTransaction)?,
+                    };
+                    let start = block
+                        .start
+                        .checked_sub(separator)
+                        .ok_or(Error::StaleTransaction)?;
+                    if !matches!(text.get(start..block.start), Some("" | "\n" | "\r\n")) {
+                        return Err(Error::StaleTransaction);
+                    }
+                    block.start = start;
+                }
+                changes.push((block, String::new()));
+                continue;
+            }
         }
         .ok_or(Error::StaleTransaction)?;
         let end = start
@@ -210,7 +264,11 @@ pub(super) fn restore(
     // shifted boundary must survive a byte-for-byte forward replay.
     let candidate = document(Some(restored.as_bytes()))?;
     let live = entries(&doc)?;
-    let redo = patch::changes(&candidate, file, &live)?;
+    let append_at = restored
+        .len()
+        .checked_sub(suffix_len)
+        .ok_or(Error::StaleTransaction)?;
+    let redo = patch::changes_at(&candidate, file, &live, append_at)?;
     if patch::apply(&restored, &redo)? != text {
         return Err(Error::StaleTransaction);
     }
