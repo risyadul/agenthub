@@ -27,7 +27,7 @@ fn private<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Zeroizing<String>>,
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
-    editor: super::mcp::Editor,
+    editor: super::mcp::Change,
     create: bool,
     replacements: Vec<Replacement>,
 }
@@ -63,14 +63,7 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
                 }
                 replacements.insert(input.key, SecretValue::new(std::mem::take(&mut *text))?);
             }
-            super::mcp::commit(
-                &app.paths,
-                method,
-                stage.editor.id.clone(),
-                Some(stage.editor),
-                false,
-                replacements,
-            )
+            super::mcp::commit(&app.paths, method, stage.editor, false, replacements)
         })
         .await;
     }

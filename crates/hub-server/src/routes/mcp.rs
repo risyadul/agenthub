@@ -10,7 +10,7 @@ use hub_core::{
     config::{effective_name, validate_id, SecretUri},
     plugins::Plugins,
     redact,
-    state::{safe_entry, Choice, Entries, Ledger, Ownership},
+    state::{canonical_hash, safe_entry, Choice, Entries, Ledger, Ownership},
 };
 use hub_secrets::{FileSecretStore, SecretValue};
 use serde::Deserialize;
@@ -26,8 +26,8 @@ struct Binding {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Editor {
-    pub(super) id: String,
+struct Editor {
+    id: String,
     transport: String,
     command: Option<String>,
     #[serde(default)]
@@ -108,41 +108,53 @@ impl Editor {
         Ok(())
     }
 
-    fn update(&self, table: &mut dyn TableLike) {
+    fn update(&self, table: &mut dyn TableLike, change: &Change, reset: bool, replacing: bool) {
+        let changed = |field: &str| reset || change.fields.contains_key(field);
         let http = self.transport == "http";
         let field = if table.contains_key("type") {
             "type"
         } else {
             "transport"
         };
-        set(table, field, value(self.transport.as_str()));
+        if reset {
+            set(table, field, value(self.transport.as_str()));
+        }
         for (field, input) in [
             ("url", &self.url),
             ("command", &self.command),
             ("auth", &self.auth),
         ] {
+            if !changed(field) {
+                continue;
+            }
             if let Some(s) = input {
                 set(table, field, value(s.as_str()));
             } else {
                 table.remove(field);
             }
         }
-        if http {
+        if http && reset {
             table.remove("args");
             table.remove("cwd");
-        } else if !self.args.is_empty() || table.contains_key("args") {
+        } else if !http && changed("args") && (!self.args.is_empty() || table.contains_key("args"))
+        {
             set(
                 table,
                 "args",
                 value(self.args.iter().map(String::as_str).collect::<Array>()),
             );
         }
+        if !replacing && !changed("bindings") {
+            return;
+        }
         let (key, other) = if http {
             ("secret_headers", "secret_env")
         } else {
             ("secret_env", "secret_headers")
         };
-        table.remove(other);
+        if reset {
+            table.remove(other);
+        }
         if self.bindings.is_empty() {
             table.remove(key);
         } else {
@@ -319,9 +331,11 @@ fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
             base,
             overrides: None,
         });
+        let can_edit = editable(base) && !data.is_null() && visible_id(id).is_ok();
         servers.push(json!({
             "id": redact::text(id),
-            "editable": editable(base) && !data.is_null() && visible_id(id).is_ok(),
+            "editable":can_edit,
+            "revision":can_edit.then(||revision(id,&data,&harnesses,&files.enabled)),
             "connection": data, "harnesses": harnesses, "effective": effective
         }));
     }
@@ -332,50 +346,118 @@ pub(super) async fn list(State(app): State<App>) -> Reply {
     blocking(move || inventory(&Configs::open(&app.paths, false)?, &app.paths)).await
 }
 
+// Only hash the same public fields already in this response. Neither file
+// contents, comments, nor resolved credentials participate in the revision.
+fn revision(
+    id: &str,
+    connection: &Value,
+    harnesses: &[HarnessId],
+    enabled: &BTreeSet<HarnessId>,
+) -> String {
+    canonical_hash(&json!([id, connection, harnesses, enabled]), &[])
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Delete {
+pub(super) struct Change {
     id: String,
+    revision: Option<String>,
+    // Editor denies unknown fields after merging the sparse input. Keeping
+    // presence separate distinguishes clearing OAuth with null from omission.
+    #[serde(flatten)]
+    fields: BTreeMap<String, Value>,
+}
+
+impl Change {
+    fn merge(
+        &self,
+        mut current: Value,
+        targets: &[HarnessId],
+        reset: bool,
+    ) -> Result<Editor, Error> {
+        if reset {
+            current = json!({});
+        }
+        current["id"] = json!(self.id);
+        current["harnesses"] = json!(targets);
+        for (key, v) in &self.fields {
+            current[key] = v.clone();
+        }
+        let editor: Editor = serde_json::from_value(current).map_err(|_| Error::InvalidServer)?;
+        editor.validate()?;
+        Ok(editor)
+    }
 }
 
 pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, body: Bytes) -> Reply {
-    let (id, input) = if method == Method::DELETE {
-        (decode::<Delete>(&body)?.id, None)
-    } else {
-        let input: Editor = decode(&body)?;
-        (input.id.clone(), Some(input))
-    };
+    let input: Change = decode(&body)?;
+    if method == Method::DELETE && !input.fields.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let preview = match uri.query() {
         None => false,
-        Some("preview") if input.is_some() => true,
+        Some("preview") if method != Method::DELETE => true,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    blocking(move || commit(&app.paths, method, id, input, preview, BTreeMap::new())).await
+    blocking(move || commit(&app.paths, method, input, preview, BTreeMap::new())).await
 }
 
 pub(super) fn commit(
     paths: &HostPaths,
     method: Method,
-    id: String,
-    mut input: Option<Editor>,
+    change: Change,
     preview: bool,
     mut replacements: BTreeMap<String, SecretValue>,
 ) -> Result<Value, Error> {
-    visible_id(&id)?;
+    let id = change.id.as_str();
+    visible_id(id)?;
     let mut files = Configs::open(paths, !preview)?;
     paths.check_config_dir()?;
-    let existing = files
-        .mcp
-        .config
-        .document()
-        .get("servers")
-        .and_then(|v| v.get(&id));
+    let doc = files.mcp.config.document();
+    let existing = doc.get("servers").and_then(|v| v.get(id));
     if existing.is_some() == (method == Method::POST) {
         return Err(Error::InvalidCollision);
     }
+    let mut before = vec![];
+    let mut current = Value::Null;
+    if let Some(item) = existing {
+        let base = item.as_table_like().ok_or(Error::InvalidServer)?;
+        current = connection(&Server {
+            base,
+            overrides: None,
+        });
+        if !editable(base) || current.is_null() {
+            return Err(if change.revision.is_some() {
+                Error::ConcurrentWrite
+            } else {
+                Error::InvalidServer
+            });
+        }
+        for adapter in ADAPTERS {
+            let h = adapter.id();
+            if effective_name(base, id, h.name(), doc)?.is_some() {
+                before.push(h)
+            }
+        }
+        if change.revision.as_deref()
+            != Some(revision(id, &current, &before, &files.enabled).as_str())
+        {
+            return Err(Error::ConcurrentWrite);
+        }
+    } else if change.revision.is_some() || !change.fields.contains_key("harnesses") {
+        return Err(Error::InvalidServer);
+    }
+    let reset = existing.is_none()
+        || change
+            .fields
+            .get("transport")
+            .is_some_and(|v| *v != current["transport"]);
+    let mut input = if method == Method::DELETE {
+        None
+    } else {
+        Some(change.merge(current, &before, reset)?)
+    };
     let mut draft = BTreeMap::new();
     if let Some(editor) = &mut input {
-        editor.validate()?;
         let mut requested = BTreeSet::new();
         for binding in &mut editor.bindings {
             let Some(value) = replacements.remove(&binding.key) else {
@@ -399,25 +481,7 @@ pub(super) fn commit(
     if !replacements.is_empty() {
         return Err(Error::InvalidServer);
     }
-    if existing.and_then(Item::as_table_like).is_some_and(|base| {
-        !editable(base)
-            || connection(&Server {
-                base,
-                overrides: None,
-            })
-            .is_null()
-    }) {
-        return Err(Error::InvalidServer);
-    }
-    let mut before = BTreeSet::new();
-    if let Some(base) = existing.and_then(Item::as_table_like) {
-        for adapter in ADAPTERS {
-            let h = adapter.id();
-            if effective_name(base, &id, h.name(), files.mcp.config.document())?.is_some() {
-                before.insert(h);
-            }
-        }
-    }
+    let before = before.into_iter().collect();
     files.mcp.config.edit(|doc| {
         let servers = doc
             .entry("servers")
@@ -425,15 +489,15 @@ pub(super) fn commit(
             .as_table_like_mut()
             .unwrap();
         if let Some(input) = &input {
-            let table = child(servers, &id);
-            input.update(table);
+            let table = child(servers, id);
+            input.update(table, &change, reset, !draft.is_empty());
             if method == Method::POST {
                 set(table, "harnesses", targets(&input.harnesses));
-            } else {
+            } else if change.fields.contains_key("harnesses") {
                 retarget(table, &before, &files.enabled, &input.harnesses);
             }
         } else {
-            servers.remove(&id);
+            servers.remove(id);
         }
     })?;
     let output = inventory(&files, paths)?;

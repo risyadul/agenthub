@@ -21,6 +21,7 @@ type Connection = {
 type Server = {
   id: string
   editable: boolean
+  revision: string | null
   connection: Connection | null
   harnesses: string[]
   effective: { id: string; state: string; alias: string | null; connection: Connection | null }[]
@@ -154,9 +155,28 @@ function Editor({
     validEndpoint &&
     validBindings &&
     harnesses.length > 0
-  const payload = { id, ...fields, harnesses }
+  const baseline = current?.connection
+  const switched = baseline?.transport !== fields.transport
+  const changes = Object.fromEntries(
+    Object.entries(fields).filter(
+      ([field, value]) =>
+        switched || JSON.stringify(value) !== JSON.stringify(baseline?.[field as keyof Connection]),
+    ),
+  )
+  const targetsChanged =
+    !current ||
+    harnesses.length !== current.harnesses.length ||
+    harnesses.some((h) => !current.harnesses.includes(h))
+  // Preview and commit both use the revision loaded when the draft opened.
+  // Never refresh the precondition from an intervening preview.
+  const payload = {
+    id,
+    ...(current && { revision: current.revision }),
+    ...changes,
+    ...(targetsChanged && { harnesses }),
+  }
   const method = current ? 'PUT' : 'POST'
-  const key = JSON.stringify(payload)
+  const key = JSON.stringify({ id, ...fields, harnesses })
   const effective =
     checked?.key === key
       ? checked.row
@@ -587,7 +607,7 @@ function Editor({
               if (confirm('Remove this definition from mcp.toml?'))
                 void action(async () => {
                   clear()
-                  await api('mcp', 'DELETE', { id })
+                  await api('mcp', 'DELETE', { id, revision: current.revision })
                   await reload('')
                 })
             }}
