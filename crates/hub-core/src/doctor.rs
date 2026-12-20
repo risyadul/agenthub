@@ -845,13 +845,13 @@ impl Checks {
 // Check required scalar fields only. Ignore nested metadata, comments
 // and examples in the Markdown body. Accept folded/literal descriptions.
 fn frontmatter(raw: &str) -> bool {
-    let mut lines = raw.trim_start_matches('\u{feff}').lines();
+    let mut lines = raw.trim_start_matches('\u{feff}').lines().peekable();
     if lines.next().map(str::trim_end) != Some("---") {
         return false;
     }
     let mut found = BTreeSet::new();
     let mut block = None;
-    for line in lines {
+    while let Some(line) = lines.next() {
         if line.trim_end() == "---" {
             return found.len() == 2;
         }
@@ -879,7 +879,7 @@ fn frontmatter(raw: &str) -> bool {
         let value = value.trim();
         if value.starts_with(['|', '>']) {
             block = Some(field);
-        } else if yaml_string(value) {
+        } else if yaml_string(value, &mut lines) {
             found.insert(field);
         }
     }
@@ -888,13 +888,31 @@ fn frontmatter(raw: &str) -> bool {
 
 // Required fields support plain and quoted scalars plus the block
 // forms handled above. Only plain scalars undergo YAML type resolution.
-fn yaml_string(value: &str) -> bool {
+fn yaml_string(value: &str, lines: &mut std::iter::Peekable<std::str::Lines<'_>>) -> bool {
     use std::sync::LazyLock;
     static QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:[ \t]+#.*)?$"#).unwrap()
     });
     if value.starts_with(['"', '\'']) {
-        let Some(captures) = QUOTED.captures(value) else {
+        // Fold indented continuations before checking the closing quote.
+        // Leave the next top-level field or header delimiter for the caller.
+        let mut scalar = String::new();
+        let mut part = value;
+        while let Some(line) =
+            lines.next_if(|line| line.is_empty() || line.starts_with([' ', '\t']))
+        {
+            // A final unpaired backslash in double quotes escapes the break.
+            let backslashes = part.len() - part.trim_end_matches('\\').len();
+            if value.starts_with('"') && backslashes % 2 == 1 {
+                scalar.push_str(&part[..part.len() - 1]);
+            } else {
+                scalar.push_str(part);
+                scalar.push(' ');
+            }
+            part = line.trim();
+        }
+        scalar.push_str(part);
+        let Some(captures) = QUOTED.captures(scalar.trim_end()) else {
             return false;
         };
         let quoted = &captures[1];
@@ -904,7 +922,13 @@ fn yaml_string(value: &str) -> bool {
             !quoted[1..quoted.len() - 1].trim().is_empty()
         };
     }
-    let plain = value.split(" #").next().unwrap_or_default().trim_end();
+    // Only a separated hash starts a comment in a plain scalar.
+    let plain = value
+        .match_indices('#')
+        .map(|(index, _)| &value[..index])
+        .find(|prefix| prefix.ends_with([' ', '\t']))
+        .unwrap_or(value)
+        .trim_end();
     static TYPED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?x-u)^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|

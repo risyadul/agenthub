@@ -653,3 +653,75 @@ fn doctor_r1_warn_004_profile_can_also_be_a_backup() {
     );
     home.check(&["legacy_backup", "linked_profile", "omit_skill_descriptions"]);
 }
+
+fn check_description(value: &str, newline: &str, valid: bool) {
+    let home = Home::configured();
+    let header = format!("---\nname: review\ndescription: {value}\n---\n")
+        .replace("\r\n", "\n")
+        .replace('\n', newline);
+    write(
+        home.root.path().join(".agents/skills/review/SKILL.md"),
+        header,
+    );
+
+    if valid {
+        let (text, report) = home.outputs(&[], &[]);
+        assert_eq!(text.trim(), "No problems found.");
+        assert_eq!(report, json!({"clean":true,"diagnostics":[]}));
+    } else {
+        let report = home.check(&["skill_frontmatter"]);
+        assert_eq!(report["clean"], false);
+        assert_eq!(count(&report, "skill_frontmatter"), 1);
+    }
+}
+
+#[test]
+fn doctor_r2_warn_003_wrapped_double_quotes() {
+    for newline in ["\n", "\r\n"] {
+        check_description("\"Review changes\n  before merging.\"", newline, true);
+        check_description("\"Review changes\\\n  before merging.\"\n", newline, true);
+        check_description(
+            "\"Review \\\"notes\\\"\n  and # details.\"\t# comment",
+            newline,
+            true,
+        );
+    }
+}
+
+#[test]
+fn doctor_r2_warn_003_wrapped_single_quotes() {
+    for newline in ["\n", "\r\n"] {
+        check_description("'Review changes\n  before merging.'", newline, true);
+        check_description(
+            "'Review the team''s\n  notes # first.' # comment",
+            newline,
+            true,
+        );
+    }
+}
+
+#[test]
+fn doctor_r2_warn_003_commented_nulls() {
+    for newline in ["\n", "\r\n"] {
+        for null in ["Null", "~", "null", "NULL"] {
+            check_description(&format!("{null}\t# comment"), newline, false);
+        }
+        for description in ["\"null\"", "\"a # b\"", "review#notes", "Review\t# comment"] {
+            check_description(description, newline, true);
+        }
+    }
+}
+
+#[test]
+fn doctor_r2_warn_003_empty_and_unterminated_quotes() {
+    for newline in ["\n", "\r\n"] {
+        for description in [
+            "\"\n  \"",
+            "'\n  '",
+            "\"Review\n  changes",
+            "'Review\n  changes",
+        ] {
+            check_description(description, newline, false);
+        }
+    }
+}
