@@ -101,6 +101,10 @@ fn probe() {
     if std::env::var_os("IS_SHIM_PROBE").is_none() {
         return;
     }
+    #[cfg(windows)]
+    if let Ok(mode) = std::env::var("TEST_ACTION") {
+        return review::action(&mode);
+    }
     fs::write("launched", "yes").unwrap();
     let values = ["FIRST", "SECOND", "MODE"].map(|name| std::env::var(name).unwrap());
     fs::write("observed", values.join("/")).unwrap();
@@ -419,3 +423,6 @@ fn info_002_no_appdata_uses_roaming_folder_for_both_direct_helpers() {
         }
     }
 }
+
+#[path = "shims/review.rs"]
+mod review;
