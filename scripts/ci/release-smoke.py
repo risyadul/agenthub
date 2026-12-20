@@ -14,11 +14,25 @@ def smoke(home, source, install):
     windows = os.name == "nt"
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "COMSPEC") if k in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), TEMP=str(home), TMP=str(home))
-    if windows:
-        env.update(LOCALAPPDATA=str(home / "Local"), APPDATA=str(home / "Roaming"))
 
     def run(*args, **kwargs):
         subprocess.run(args, env=env, cwd=home, check=True, timeout=60, **kwargs)
+
+    if windows:
+        # CPython grants OWNER RIGHTS on its temp directory. AgentHub requires
+        # a concrete trusted SID on the nearest existing config parent.
+        run("pwsh", "-NoProfile", "-NonInteractive", "-Command", """
+            $ErrorActionPreference = 'Stop'
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;$sid)")
+            $dir = [IO.DirectoryInfo]::new([IO.Path]::Combine($env:USERPROFILE, 'profile'))
+            if ($dir.Exists) { throw 'Smoke profile already exists' }
+            [IO.FileSystemAclExtensions]::Create($dir, $acl)
+        """)
+        home = home / "profile"
+        env.update(HOME=str(home), USERPROFILE=str(home), TEMP=str(home), TMP=str(home),
+                   LOCALAPPDATA=str(home / "Local"), APPDATA=str(home / "Roaming"))
 
     binary = source
     if install:
