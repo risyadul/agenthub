@@ -421,7 +421,7 @@ impl Run<'_> {
                 }
             }
         }
-        check_exclusions(self.paths, &current, to)?;
+        check_exclusions(self.paths, &current, to, false)?;
         let mut order: Vec<_> = if applied {
             (done..steps.len()).collect()
         } else {
@@ -488,7 +488,7 @@ impl Run<'_> {
                 }
             }
         }
-        check_exclusions(self.paths, to, to)?;
+        check_exclusions(self.paths, to, to, false)?;
         store.finish_skills(self.tx, applied)
     }
 }
@@ -599,7 +599,7 @@ pub fn commit(
     guard_mounts(paths)?;
     let [old, next] = endpoints(journal, rollback)?;
     let actions = steps(paths, old, next, journal, None)?;
-    check_exclusions(paths, old, next)?;
+    check_exclusions(paths, old, next, rollback)?;
     let mut files = Images::new();
     let mut rollback_undo = BTreeMap::new();
     for action in &actions {

@@ -187,7 +187,12 @@ fn manifests<'a>(old: &'a State, next: &'a State) -> Vec<(HarnessId, &'a Path, R
     result
 }
 
-fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), Error> {
+fn check_exclusions(
+    paths: &HostPaths,
+    old: &State,
+    next: &State,
+    rollback: bool,
+) -> Result<(), Error> {
     for (id, names, dir) in [
         (Codex, &next.tracked_codex_disables, ".agents/skills"),
         (
@@ -204,7 +209,7 @@ fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), 
         for name in names {
             let path = root.join(name);
             if let Some(link) = old.links.get(&id).and_then(|links| links.get(name)) {
-                link.verify(&path)?;
+                link.verify_preflight(&path, rollback)?;
             } else {
                 skills::linker::absent(&path)?
             }
@@ -223,7 +228,7 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
             plan.diff.push(format!("~ {} skill exclusions", id.name()));
         }
     }
-    check_exclusions(paths, old, &plan.after)?;
+    check_exclusions(paths, old, &plan.after, rollback)?;
     plan.check(old, rollback)
 }
 
@@ -370,7 +375,7 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
             };
         }
     }
-    check_exclusions(paths, old, &after)?;
+    check_exclusions(paths, old, &after, false)?;
     change(old.clone(), after, None)
 }
 

@@ -267,6 +267,23 @@ pub(crate) fn live_tier(path: &Path) -> Result<Tier, Error> {
 }
 
 impl Link {
+    /// Only a confirmed missing destination makes a managed-copy inverse
+    /// stale. Preserve failures reading nested files, backups and journals.
+    pub fn verify_preflight(&self, path: &Path, rollback: bool) -> Result<(), Error> {
+        match self.verify(path) {
+            Err(Error::Io(e))
+                if rollback
+                    && matches!(self.tier, Tier::ManagedCopy { .. })
+                    && e.kind() == io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                Err(Error::SkillConflict)
+            }
+            result => result,
+        }
+    }
+
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
         let dir = parent(path)?;
         let name = path.file_name().ok_or(Error::InvalidSkill)?;
