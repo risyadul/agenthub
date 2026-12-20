@@ -49,6 +49,44 @@ impl<'a> Dir<'a> {
     pub fn verify(&self) -> Result<(), Error> {
         self.pin.verify(self.path)
     }
+    pub fn identity(&self) -> Result<Entry, Error> {
+        Ok(Entry {
+            kind: Kind::Directory,
+            id: platform::file_identity(self.pin.dir())?,
+        })
+    }
+    pub fn publish_from(&self, source: &Dir, from: &OsStr, to: &OsStr) -> Result<(), Error> {
+        self.verify()?;
+        source.verify()?;
+        #[cfg(unix)]
+        rustix::fs::renameat_with(
+            source.pin.dir(),
+            from,
+            self.pin.dir(),
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+            let wide = |path: PathBuf| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>()
+            };
+            let src = wide(source.path.join(from));
+            let dst = wide(self.path.join(to));
+            // SAFETY: both buffers are terminated and both ancestor chains
+            // remain pinned. Zero flags prohibit overwriting an existing name.
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        Ok(())
+    }
     pub fn names(&self) -> Result<Vec<OsString>, Error> {
         let mut names = self.pin.names()?;
         names.retain(|s| s != "." && s != "..");

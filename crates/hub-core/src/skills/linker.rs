@@ -24,7 +24,7 @@ pub struct Link {
 }
 
 use super::artifact::{self, Artifact, Tracking};
-use super::pinned::{leaf, sibling, Dir, Entry, Kind};
+use super::pinned::{leaf, Dir, Entry, Kind};
 use crate::state::Store;
 
 fn parent(path: &Path) -> Result<&Path, Error> {
@@ -133,35 +133,43 @@ pub fn copy_tracked(
     }
     absent(target)?;
     let anchor = Dir::parent(target)?;
-    let temp = sibling()?;
-    let stage = target.with_file_name(&temp);
     #[cfg(all(test, unix))]
     super::swaps::hit("install", target);
-    anchor.mkdir(&temp)?;
-    #[cfg(feature = "cas-test-hooks")]
-    super::fail_at("copy-root").expect("simulate restart");
-    let created = anchor.entry(&temp)?;
-    let mut artifact = Artifact::new(target, &stage, created)?;
+    let mut artifact = Artifact::reserve(target, &anchor, None, &mut tracking)?;
+    let stage = artifact.path()?;
     let result = (|| -> Result<(), Error> {
-        artifact.record(&mut tracking)?;
+        let workspace = Dir::parent(&stage)?;
+        let temp = leaf(&stage)?;
+        workspace.mkdir(temp)?;
+        #[cfg(feature = "cas-test-hooks")]
+        super::fail_at("copy-root").expect("simulate restart");
+        let created = workspace.entry(temp)?;
+        if let Err(error) = artifact.root_created(created, &mut tracking) {
+            workspace.unlink(temp, created)?;
+            return Err(error);
+        }
         for (key, content) in original.tree {
-            anchor.check(&temp, created)?;
+            workspace.check(temp, created)?;
             let path = native(&stage, &key);
             let parent = Dir::parent(&path)?;
             let name = leaf(&path)?;
             if let Some(bytes) = content {
+                artifact.intend(&key, &parent, Kind::File, &mut tracking)?;
                 let mut file = parent.pin.new_temp(name)?;
                 #[cfg(feature = "cas-test-hooks")]
                 super::fail_at("created-file").expect("simulate restart");
                 let id = crate::permissions::platform::file_identity(&file)?;
-                artifact.child(
-                    &key,
-                    Entry {
-                        kind: Kind::File,
-                        id,
-                    },
-                    &mut tracking,
-                )?;
+                let entry = Entry {
+                    kind: Kind::File,
+                    id,
+                };
+                if let Err(error) = artifact.child(&key, entry, &mut tracking) {
+                    #[cfg(windows)]
+                    crate::permissions::platform::delete_handle(&file)?;
+                    #[cfg(unix)]
+                    parent.unlink(name, entry)?;
+                    return Err(error);
+                }
                 #[cfg(all(test, unix))]
                 if super::swaps::hit("write", &path) {
                     file.write_all(&bytes[..bytes.len() / 2])?;
@@ -189,10 +197,15 @@ pub fn copy_tracked(
                 file.sync_all()?;
                 parent.verify()?;
             } else {
+                artifact.intend(&key, &parent, Kind::Directory, &mut tracking)?;
                 parent.mkdir(name)?;
                 #[cfg(feature = "cas-test-hooks")]
                 super::fail_at("created-dir").expect("simulate restart");
-                artifact.child(&key, parent.entry(name)?, &mut tracking)?;
+                let entry = parent.entry(name)?;
+                if let Err(error) = artifact.child(&key, entry, &mut tracking) {
+                    parent.unlink(name, entry)?;
+                    return Err(error);
+                }
             }
         }
         let staged = tree_hash::snapshot(&stage)?;
@@ -306,23 +319,30 @@ impl Link {
         }
         absent(path)?;
         let pinned = Dir::parent(path)?;
-        let temp = sibling()?;
-        let stage = path.with_file_name(&temp);
-        match &self.tier {
-            Tier::Symlink => pinned.symlink(&self.source, &temp)?,
-            #[cfg(windows)]
-            Tier::Junction => junction::create(&self.source, &stage)?,
-            #[cfg(unix)]
-            Tier::Junction => return Err(Error::InvalidState),
-            Tier::ManagedCopy { hash } => return copy_tracked(tracking, &self.source, path, hash),
+        if let Tier::ManagedCopy { hash } = &self.tier {
+            return copy_tracked(tracking, &self.source, path, hash);
         }
-
-        #[cfg(feature = "cas-test-hooks")]
-        super::fail_at("link-root").expect("simulate restart");
-        let entry = pinned.entry(&temp)?;
-        let mut artifact = Artifact::new(path, &stage, entry)?;
-        artifact.record(&mut tracking)?;
-        if let Err(error) = self.verify(&stage) {
+        let mut artifact = Artifact::reserve(path, &pinned, Some(&self.source), &mut tracking)?;
+        let stage = artifact.path()?;
+        let result = (|| -> Result<(), Error> {
+            let workspace = Dir::parent(&stage)?;
+            let temp = leaf(&stage)?;
+            match &self.tier {
+                Tier::Symlink => workspace.symlink(&self.source, temp)?,
+                #[cfg(windows)]
+                Tier::Junction => junction::create(&self.source, &stage)?,
+                _ => return Err(Error::InvalidState),
+            }
+            #[cfg(feature = "cas-test-hooks")]
+            super::fail_at("link-root").expect("simulate restart");
+            let entry = workspace.entry(temp)?;
+            if let Err(error) = artifact.root_created(entry, &mut tracking) {
+                workspace.unlink(temp, entry)?;
+                return Err(error);
+            }
+            self.verify(&stage)
+        })();
+        if let Err(error) = result {
             artifact.cleanup(&mut tracking)?;
             return Err(error);
         }

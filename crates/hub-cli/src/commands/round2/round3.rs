@@ -183,3 +183,41 @@ fn r3_block_010_link() {
 fn r3_block_010_copy() {
     generated(true)
 }
+
+#[test]
+fn r3_block_009_empty_area_restart() {
+    for applied in [false, true] {
+        created("area-created", applied)
+    }
+}
+#[test]
+fn r3_block_009_save_failure_removes_new_object() {
+    for (copy, point) in [
+        (false, "root-save"),
+        (true, "root-save"),
+        (true, "child-save"),
+    ] {
+        let c = Case::new();
+        let link = c.link(copy);
+        skills::FAIL_AT.set(Some(point));
+        assert!(c.install(&link).is_err());
+        clean(c.live.parent().unwrap());
+        c.recover(true).unwrap();
+        link.verify(&c.live).unwrap();
+        clean(c.live.parent().unwrap());
+    }
+}
+
+#[test]
+fn r3_block_009_replaced_empty_child_refuses_recovery() {
+    let c = Case::new();
+    let link = c.link(true);
+    skills::FAIL_AT.set(Some("created-file"));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.install(&link))).is_err());
+    let file = sibling(c.live.parent().unwrap()).join("payload/SKILL.md");
+    fs::write(&file, "later edit").unwrap();
+    for applied in [false, true] {
+        assert!(c.recover(applied).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"later edit");
+    }
+}
