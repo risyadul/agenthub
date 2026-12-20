@@ -16,14 +16,14 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT,
+            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
         Foundation::{
-            CloseHandle, RtlNtStatusToDosError, GENERIC_ALL, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
-            OBJ_DONT_REPARSE, UNICODE_STRING,
+            CloseHandle, RtlNtStatusToDosError, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE,
+            OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
         },
         Security::*,
         Storage::FileSystem::*,
@@ -65,6 +65,15 @@ fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(data)
 }
 
+pub(crate) fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let data = info(file)?;
+    Ok((
+        data.dwVolumeSerialNumber,
+        data.nFileIndexHigh,
+        data.nFileIndexLow,
+    ))
+}
+
 pub(super) fn identity(dir: &File) -> io::Result<(u32, u32, u32)> {
     let data = info(dir)?;
     if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
@@ -101,11 +110,19 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Directory,
+    Lock,
+    Temp,
+}
+
 // Use a single relative NT name. Opening never follows a reparse point,
 // creating never opens an existing entry, and neither shares delete access.
 fn relative(
     parent: &File,
     name: &OsStr,
+    request: Request,
     descriptor: Option<&SECURITY_DESCRIPTOR>,
     before_call: impl FnOnce() -> Result<Vec<File>, Error>,
 ) -> Result<File, Error> {
@@ -133,10 +150,19 @@ fn relative(
         SecurityDescriptor: descriptor.map_or(null(), std::ptr::from_ref),
         ..Default::default()
     };
-    let (how, options) = if descriptor.is_some() {
-        (FILE_CREATE, FILE_DIRECTORY_FILE)
-    } else {
-        (FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+    let (how, options, access) = match request {
+        Request::Directory if descriptor.is_some() => (FILE_CREATE, FILE_DIRECTORY_FILE, 0),
+        Request::Directory => (FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0),
+        Request::Lock => (
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            GENERIC_READ | GENERIC_WRITE,
+        ),
+        Request::Temp => (
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            GENERIC_READ | GENERIC_WRITE,
+        ),
     };
     let mut handle = null_mut();
     let mut status = IO_STATUS_BLOCK::default();
@@ -146,7 +172,7 @@ fn relative(
     unsafe {
         let result = NtCreateFile(
             &mut handle,
-            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | access,
             &attrs,
             &mut status,
             null(),
@@ -161,7 +187,11 @@ fn relative(
             return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32).into());
         }
         let file = File::from_raw_handle(handle);
-        identity(&file)?;
+        if matches!(request, Request::Directory) {
+            identity(&file)?;
+        } else {
+            info(&file)?;
+        }
         Ok(file)
     }
 }
@@ -171,13 +201,13 @@ pub(super) fn child(
     name: &OsStr,
     before_create: impl FnOnce() -> Result<Vec<File>, Error>,
 ) -> Result<File, Error> {
-    match relative(parent, name, None, || Ok(Vec::new())) {
+    match relative(parent, name, Request::Directory, None, || Ok(Vec::new())) {
         Ok(file) => return Ok(file),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
     with_descriptor(Kind::Directory.flags(), |sd, _| {
-        relative(parent, name, Some(sd), before_create)
+        relative(parent, name, Request::Directory, Some(sd), before_create)
     })
 }
 
@@ -435,6 +465,116 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
         return Err(Error::InsecurePermissions);
     }
     Ok(())
+}
+
+pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
+    let data = info(file)?;
+    if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || data.nNumberOfLinks != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    verify(file, Kind::File)
+}
+
+pub(crate) fn lock_file(parent: &File) -> Result<File, Error> {
+    let file = with_descriptor(0, |sd, _| {
+        relative(
+            parent,
+            OsStr::new("process.lock"),
+            Request::Lock,
+            Some(sd),
+            || Ok(Vec::new()),
+        )
+    })?;
+    verify_private(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn new_temp(path: &Path) -> Result<File, Error> {
+    let parent = open(path.parent().ok_or(Error::InvalidDestination)?)?;
+    let name = path.file_name().ok_or(Error::InvalidDestination)?;
+    with_descriptor(0, |sd, _| {
+        relative(&parent, name, Request::Temp, Some(sd), || Ok(Vec::new()))
+    })
+}
+
+pub(crate) fn open_target(path: &Path, restricted: bool) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .access_mode(GENERIC_READ | if restricted { WRITE_DAC } else { 0 })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(file)
+}
+
+pub(crate) fn restrict(file: &File) -> Result<(), Error> {
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    if info(file)?.nNumberOfLinks != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    let mut current = security_descriptor(file)?;
+    with_descriptor(0, |sd, sid| {
+        let (mut owner, mut defaulted) = (null_mut(), 0);
+        // SAFETY: both descriptors and the handle stay live through the call.
+        unsafe {
+            succeeded(GetSecurityDescriptorOwner(
+                current.as_mut_ptr().cast(),
+                &mut owner,
+                &mut defaulted,
+            ))?;
+            if owner.is_null() || EqualSid(owner, sid) == 0 {
+                return Err(Error::InsecurePermissions);
+            }
+            let code = SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                sd.Dacl,
+                null(),
+            );
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code as i32).into());
+            }
+        }
+        verify_private(file)
+    })
+}
+
+pub(crate) fn replace_existing(path: &Path, temp: &Path) -> io::Result<()> {
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (target, source) = (wide(path), wide(temp));
+    // SAFETY: canonical NUL-terminated paths, no backup or reserved arguments.
+    unsafe {
+        succeeded(ReplaceFileW(
+            target.as_ptr(),
+            source.as_ptr(),
+            null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            null(),
+            null(),
+        ))
+    }
+}
+
+pub(crate) fn dead(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    // SAFETY: only query a process handle and close it on success.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        CloseHandle(process);
+        exited
+    }
 }
 
 #[cfg(test)]

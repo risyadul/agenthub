@@ -196,6 +196,24 @@ impl HostPaths {
         self.recheck()
     }
 
+    pub(crate) fn open_lock(&self) -> Result<fs::File, Error> {
+        let name = Path::new("process.lock");
+        let expected = self.data.join(name);
+        let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
+        if self.destination(name)? != expected {
+            return Err(Error::PathChanged);
+        }
+        self.create_data_dir()?;
+        if self.destination(name)? != expected {
+            return Err(Error::PathChanged);
+        }
+        let file = permissions::lock_file(&expected, &binding)?;
+        if self.destination(name)? != expected {
+            return Err(Error::PathChanged);
+        }
+        Ok(file)
+    }
+
     /// Validate before creating a lock, temporary file or final file. Before
     /// replacement, resolve again and require the same returned path.
     pub fn destination(&self, relative: &Path) -> Result<PathBuf, Error> {

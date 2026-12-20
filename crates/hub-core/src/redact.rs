@@ -1,0 +1,310 @@
+//! Output-only copies. Redact whole structures *before* formatting or diffing:
+//! a detached line like "A = 1" has lost the enclosing env/header context.
+use regex::{Captures, Regex};
+use serde_json::Value as Json;
+use std::sync::LazyLock;
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+const PREFIXES: [&str; 5] = ["sk-", "ghp_", "github_pat_", "xoxb-", "lin_api_"];
+pub const MASK: &str = "<REDACTED>";
+
+fn sensitive_map(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "env" | "headers" | "http_headers" | "httpheaders" | "secret_env" | "secret_headers"
+    )
+}
+
+fn secret_flag(flag: &str) -> bool {
+    if flag == "-H" {
+        return true;
+    }
+    let Some(name) = flag.strip_prefix("--") else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    name == "header"
+        || name.starts_with("auth")
+        || ["key", "token", "secret", "pass"]
+            .iter()
+            .any(|part| name.contains(part))
+}
+
+fn opaque(word: &str) -> bool {
+    let token = word.trim_start_matches('-').trim_end_matches('=');
+    // Options with several lower-case words and a version digit (e.g. http2)
+    // are common. Check the option separately from any assigned value.
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    static OPTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
+    if OPTION.is_match(word) {
+        return false;
+    }
+    let mixed = token.bytes().any(|b| b.is_ascii_alphabetic())
+        && (has_digit
+            || (token.bytes().any(|b| b.is_ascii_uppercase())
+                && token.bytes().any(|b| b.is_ascii_lowercase())));
+    word.len() >= 24
+        && (mixed || token.bytes().all(|b| b.is_ascii_hexdigit()) || word.ends_with('='))
+}
+
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+/-]+={0,2}").unwrap());
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
+static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
+
+fn url(input: &str) -> String {
+    let (scheme, rest) = input.split_once("://").unwrap();
+    if rest.contains("://") {
+        return MASK.into();
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let mut output = format!("{scheme}://");
+    if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        if let Some((user, _)) = userinfo.split_once(':') {
+            output.push_str(&words(user));
+            output.push(':');
+        }
+        output.push_str(MASK);
+        output.push('@');
+        output.push_str(host);
+    } else {
+        output.push_str(authority);
+    }
+    if let Some((base, query)) = path.split_once('?') {
+        output.push_str(&words(base));
+        output.push('?');
+        for part in query.split_inclusive(['&', ';']) {
+            let param = part.trim_end_matches(['&', ';']);
+            if let Some((name, _)) = param.split_once('=') {
+                output.push_str(name);
+                output.push('=');
+            }
+            output.push_str(MASK);
+            output.push_str(&part[param.len()..]);
+        }
+    } else {
+        output.push_str(&words(path));
+    }
+    output
+}
+
+fn words(input: &str) -> String {
+    WORD.replace_all(input, |m: &Captures<'_>| {
+        let token = &m[0];
+        let bare = token.trim_start_matches('-');
+        if opaque(token) || PREFIXES.iter().any(|p| bare.starts_with(p)) {
+            MASK.to_owned()
+        } else {
+            token.to_owned()
+        }
+    })
+    .into_owned()
+}
+
+fn scalar(input: &str) -> String {
+    if BEARER.is_match(input) || PREFIXES.iter().any(|p| input.starts_with(p)) {
+        return MASK.into();
+    }
+    let mut output = String::new();
+    let mut start = 0;
+    for found in URL.find_iter(input) {
+        output.push_str(&words(&input[start..found.start()]));
+        output.push_str(&url(found.as_str()));
+        start = found.end();
+    }
+    output.push_str(&words(&input[start..]));
+    output
+}
+
+#[derive(Default)]
+struct Arguments {
+    hide_next: bool,
+}
+impl Arguments {
+    fn next(&mut self, arg: &str) -> String {
+        let name = arg.split(['=', ' ', '\t']).next().unwrap();
+        let flag = secret_flag(name);
+        let hide = std::mem::replace(
+            &mut self.hide_next,
+            flag && (name == arg || arg.strip_prefix(name) == Some("=")),
+        );
+        if hide {
+            return MASK.into();
+        }
+        if flag && name != arg {
+            return format!("{name}={MASK}");
+        }
+        if arg.contains(char::is_whitespace) && !flag {
+            // A single argument can itself be a shell command.
+            if arg
+                .split_ascii_whitespace()
+                .any(|part| secret_flag(part.split('=').next().unwrap()))
+            {
+                return MASK.into();
+            }
+        }
+        scalar(arg)
+    }
+}
+
+fn json_item(value: &mut Json, field: &str) {
+    if sensitive_map(field) {
+        if let Json::Object(map) = value {
+            for v in map.values_mut() {
+                *v = MASK.into()
+            }
+        } else {
+            *value = MASK.into()
+        }
+        return;
+    }
+    match value {
+        Json::Object(map) => {
+            for (key, v) in map {
+                json_item(v, key)
+            }
+        }
+        Json::Array(array) => {
+            let mut args = Arguments::default();
+            for v in array {
+                if let Json::String(s) = v {
+                    *s = args.next(s)
+                } else if std::mem::take(&mut args.hide_next) {
+                    *v = MASK.into()
+                } else {
+                    json_item(v, "")
+                }
+            }
+        }
+        Json::String(s) => *s = text(s),
+        _ => (),
+    }
+}
+
+pub fn json(input: &Json) -> Json {
+    let mut output = input.clone();
+    json_item(&mut output, "");
+    output
+}
+
+// Rebuild the display document without source decorations. Comments can
+// themselves contain secrets and do not belong in a status/API representation.
+fn toml_table(table: &Table, mask: bool) -> Table {
+    table
+        .iter()
+        .map(|(name, item)| {
+            let safe = if mask {
+                toml_edit::value(MASK)
+            } else if let Some(t) = item.as_table() {
+                Item::Table(toml_table(t, sensitive_map(name)))
+            } else if let Some(v) = item.as_value() {
+                Item::Value(toml_value(v, sensitive_map(name)))
+            } else if let Some(array) = item.as_array_of_tables() {
+                Item::ArrayOfTables(
+                    array
+                        .iter()
+                        .map(|t| toml_table(t, sensitive_map(name)))
+                        .collect(),
+                )
+            } else {
+                Item::None
+            };
+            (name, safe)
+        })
+        .collect()
+}
+
+fn toml_value(value: &Value, mask: bool) -> Value {
+    if let Value::InlineTable(table) = value {
+        return Value::InlineTable(
+            table
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        if mask {
+                            Value::from(MASK)
+                        } else {
+                            toml_value(v, sensitive_map(k))
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+    if mask {
+        return MASK.into();
+    }
+    match value {
+        Value::Array(array) => {
+            let mut args = Arguments::default();
+            Value::Array(
+                array
+                    .iter()
+                    .map(|v| {
+                        if let Some(s) = v.as_str() {
+                            args.next(s).into()
+                        } else if std::mem::take(&mut args.hide_next) {
+                            MASK.into()
+                        } else {
+                            toml_value(v, false)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        Value::String(s) => text(s.value()).into(),
+        _ => {
+            let mut out = value.clone();
+            out.decor_mut().clear();
+            out
+        }
+    }
+}
+
+pub fn toml(input: &DocumentMut) -> DocumentMut {
+    DocumentMut::from(toml_table(input.as_table(), false))
+}
+
+pub fn toml_str(input: &str) -> String {
+    input
+        .parse::<DocumentMut>()
+        .map(|doc| toml(&doc).to_string())
+        .unwrap_or_else(|_| MASK.into())
+}
+
+static MAP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i-u:\b(?:env|headers|http_?headers|secret_env|secret_headers)\b)["']?[ \t]*[:=.\]]"#,
+    )
+    .unwrap()
+});
+static ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+|"(?:\\.|[^"\\])*"|'[^']*'|[^ \t\r\n,"'\[\]{}]+"#).unwrap()
+});
+
+/// Free-form CLI text and diff fragments. Prefer json/toml whenever the
+/// enclosing document is available. Fail closed on partial sensitive maps.
+pub fn text(input: &str) -> String {
+    if MAP.is_match(input) || BEARER.is_match(input) {
+        return MASK.into();
+    }
+    let mut args = Arguments::default();
+    ARG.replace_all(input, |m: &Captures<'_>| {
+        let token = &m[0];
+        let value = token.trim_matches(['"', '\'']);
+        let safe = args.next(value);
+        if safe == value {
+            token.to_owned()
+        } else {
+            safe
+        }
+    })
+    .into_owned()
+}
+
+#[cfg(test)]
+#[path = "redact_tests.rs"]
+mod tests;

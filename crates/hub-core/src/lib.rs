@@ -1,7 +1,10 @@
 //! Host paths and local storage permissions.
 
+pub mod config;
+pub mod fs;
 pub mod paths;
 pub mod permissions;
+pub mod redact;
 
 pub use paths::{HostEnv, HostPaths};
 
@@ -19,6 +22,12 @@ pub enum Error {
     PathChanged,
     #[error("local storage permissions are not private to the current user")]
     InsecurePermissions,
+    #[error("another process holds the lock")]
+    LockBusy,
+    #[error("file kept changing during update")]
+    ConcurrentWrite,
+    #[error("replacement content did not survive verification")]
+    VerificationFailed,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

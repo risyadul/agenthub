@@ -28,7 +28,8 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     }
 }
 
-pub(super) fn identity(dir: &File) -> io::Result<(u64, u64)> {
+pub(crate) use identity as file_identity;
+pub(crate) fn identity(dir: &File) -> io::Result<(u64, u64)> {
     let meta = dir.metadata()?;
     Ok((meta.dev(), meta.ino()))
 }
@@ -137,5 +138,140 @@ pub(super) fn verify_directory(dir: &File) -> Result<(), Error> {
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
         return Err(Error::InsecurePermissions);
     }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(dir)?;
     Ok(())
+}
+
+pub(crate) fn lock_file(dir: &File) -> Result<File, Error> {
+    // SAFETY: single literal component relative to a pinned, private directory.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c"process.lock".as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: openat returned a new descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    verify_private(&file)?;
+    Ok(file)
+}
+
+fn owned(file: &File) -> Result<(), Error> {
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
+    owned(file)?;
+    if file.metadata()?.mode() & 0o7777 != 0o600 {
+        return Err(Error::InsecurePermissions);
+    }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(file)?;
+    Ok(())
+}
+
+// macOS ACL entries can grant access independently of mode bits. Refuse
+// extended ACLs on private objects rather than guessing at effective access.
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(file: &File) -> Result<(), Error> {
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    // SAFETY: borrow a live fd; release the returned ACL exactly once.
+    unsafe {
+        let acl = acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED);
+        if !acl.is_null() {
+            acl_free(acl);
+            return Err(Error::InsecurePermissions);
+        }
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(())
+    } else {
+        Err(error.into())
+    }
+}
+
+pub(crate) fn restrict(file: &File) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    owned(file)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    verify_private(file)
+}
+
+pub(crate) fn open_target(path: &Path, _restricted: bool) -> Result<File, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(file)
+}
+
+pub(crate) fn new_temp(path: &Path) -> Result<File, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?)
+}
+
+pub(crate) fn preserve(source: &File, temp: &File) -> Result<(), Error> {
+    use xattr::FileExt;
+    // A Linux default directory ACL may create named grants that are
+    // initially masked by 0600 but would take effect after restoring mode.
+    #[cfg(target_os = "linux")]
+    if temp.get_xattr("system.posix_acl_access")?.is_some() {
+        temp.remove_xattr("system.posix_acl_access")?;
+    }
+    for key in source.list_xattr()? {
+        let value = source.get_xattr(&key)?.ok_or(Error::ConcurrentWrite)?;
+        temp.set_xattr(key, &value)?;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: both descriptors are live; copy only the ACL, never file bytes.
+    if unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            temp.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_ACL,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let meta = source.metadata()?;
+    temp.set_permissions(meta.permissions())?;
+    if temp.metadata()?.mode() & 0o7777 != meta.mode() & 0o7777 {
+        return Err(Error::InsecurePermissions);
+    }
+    Ok(())
+}
+
+pub(crate) fn dead(pid: u32) -> bool {
+    // SAFETY: signal zero tests existence only. EPERM means possibly alive.
+    pid > 0
+        && pid <= i32::MAX as u32
+        && unsafe { libc::kill(pid as i32, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }

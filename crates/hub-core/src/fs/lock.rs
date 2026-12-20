@@ -1,0 +1,75 @@
+use crate::{Error, HostPaths};
+use std::fs::{File, TryLockError};
+
+/// The handle owns the exclusive flock (Unix) or LockFileEx (Windows).
+/// Closing the last handle releases it. Never unlink a contended lock.
+#[derive(Debug)]
+pub struct ProcessLock {
+    _file: File,
+}
+
+impl ProcessLock {
+    pub fn lock(paths: &HostPaths) -> Result<Self, Error> {
+        let file = paths.open_lock()?;
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+    pub fn try_lock(paths: &HostPaths) -> Result<Self, Error> {
+        let file = paths.open_lock()?;
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::LockBusy,
+            TryLockError::Error(e) => Error::Io(e),
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{permissions::assert_private_file, HostEnv};
+    #[test]
+    fn contention_and_release() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
+        let held = ProcessLock::try_lock(&paths).unwrap();
+        assert_private_file(&paths.data_dir().join("process.lock")).unwrap();
+        assert!(matches!(
+            ProcessLock::try_lock(&paths),
+            Err(Error::LockBusy)
+        ));
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| ProcessLock::lock(&paths).unwrap());
+            drop(held);
+            drop(waiter.join().unwrap());
+        });
+        ProcessLock::try_lock(&paths).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn refuses_broad_modes_links_and_overlap() {
+        use std::{
+            fs,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
+        paths.create_data_dir().unwrap();
+        let lock = paths.data_dir().join("process.lock");
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            ProcessLock::lock(&paths),
+            Err(Error::InsecurePermissions)
+        ));
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        let target = paths.config_dir().join("file");
+        symlink(&target, &lock).unwrap();
+        assert!(matches!(
+            ProcessLock::lock(&paths),
+            Err(Error::UnsafeDataDirOverlap)
+        ));
+        assert!(!target.exists());
+    }
+}
