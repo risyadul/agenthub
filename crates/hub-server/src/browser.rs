@@ -1,10 +1,8 @@
 use crate::{security::random, App};
-use axum::{extract::State, http::StatusCode, Json};
-use hub_core::{fs::CasFileWriter, Error};
+use hub_core::{permissions::ui::Published, Error};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -12,15 +10,8 @@ use std::{
 pub(crate) struct Ticket {
     pub nonce: String,
     pub expires: Instant,
-    file: Option<PathBuf>,
-}
-
-impl Drop for Ticket {
-    fn drop(&mut self) {
-        if let Some(file) = &self.file {
-            let _ = fs::remove_file(file);
-        }
-    }
+    _file: Option<Published>,
+    _reply: Option<Published>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,41 +21,46 @@ pub(crate) struct Launch {
 }
 
 pub(crate) fn issue(app: &App, open: bool) -> Result<Launch, Error> {
+    issue_for(app, open, None)
+}
+
+pub(crate) fn issue_for(app: &App, open: bool, reply: Option<&str>) -> Result<Launch, Error> {
     let nonce = random::<16>()?;
     let id = open.then(random::<16>).transpose()?;
-    let mut ticket = Ticket {
-        nonce: nonce.clone(),
-        expires: Instant::now() + Duration::from_secs(30),
-        file: None,
-    };
-    if let Some(id) = &id {
-        let relative = format!("run/ui-open-{id}.html");
+    let file = if let Some(id) = &id {
+        let name = format!("ui-open-{id}.html");
         // The fragment never travels in the HTTP request, referrer or argv.
         let html = format!(
             r#"<!doctype html><meta name="referrer" content="no-referrer"><title>AgentHub</title><script>location.replace("http://127.0.0.1:{}/#nonce={nonce}")</script>"#,
             app.port
         );
-        CasFileWriter::update_data(&app.paths, Path::new(&relative), |old| {
-            if old.is_some() {
-                return Err(Error::ConcurrentWrite);
-            }
-            Ok(html.as_bytes().to_vec())
-        })?;
-        ticket.file = Some(app.paths.data_dir().join(relative));
-    }
+        Some(app.runtime.publish(&app.paths, &name, html.as_bytes())?)
+    } else {
+        None
+    };
+    let launch = Launch {
+        nonce: nonce.clone(),
+        id,
+    };
+    let mut ticket = Ticket {
+        nonce,
+        expires: Instant::now() + Duration::from_secs(30),
+        _file: file,
+        _reply: None,
+    };
+    // Serialize publication with exchange so a fast reader cannot redeem
+    // the returned nonce before it has been registered.
     let mut auth = app.auth.lock().unwrap();
+    if let Some(name) = reply {
+        ticket._reply = Some(app.runtime.publish(
+            &app.paths,
+            name,
+            &serde_json::to_vec(&(name, app.port, &launch)).unwrap(),
+        )?);
+    }
     auth.life.opening(Instant::now());
     auth.pending.push(ticket);
-    Ok(Launch { nonce, id })
-}
-
-pub(crate) async fn bootstrap(
-    State(app): State<App>,
-    Json(open): Json<bool>,
-) -> Result<Json<Launch>, StatusCode> {
-    issue(&app, open)
-        .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    Ok(launch)
 }
 
 impl Launch {
@@ -119,7 +115,7 @@ if ($line -match '^"([^"]+\.exe)"|^([^"]+?\.exe) ') { $Matches[1] + $Matches[2] 
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn default_browser() -> Option<Command> {
-    use std::env;
+    use std::{env, path::PathBuf};
     if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
         return None;
     }

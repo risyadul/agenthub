@@ -97,13 +97,6 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
         .and_then(|h| h.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let matches = |token: &str| bool::from(token.as_bytes().ct_eq(bearer.as_bytes()));
-    if path == "/api/v1/auth/bootstrap" {
-        return if matches(&app.control) {
-            Ok(())
-        } else {
-            Err(StatusCode::UNAUTHORIZED)
-        };
-    }
     let mut auth = app.auth.lock().unwrap();
     if !auth.sessions.iter().any(|s| matches(s)) {
         return Err(StatusCode::UNAUTHORIZED);

@@ -3,6 +3,7 @@
 mod browser;
 pub mod dto;
 mod lifecycle;
+mod rendezvous;
 mod routes {
     pub(crate) mod overview;
 }
@@ -11,24 +12,19 @@ mod security;
 mod ui_index;
 
 use axum::{
-    body::{to_bytes, Body},
     extract::DefaultBodyLimit,
-    http::{header, Request, StatusCode, Uri},
+    http::{header, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
-use hub_core::{fs::CasFileWriter, permissions::assert_private_file, Error, HostPaths};
-use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
+use hub_core::{permissions::ui::Runtime, Error, HostPaths};
 use std::{
-    fs,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 pub type OverviewReader = fn(&HostPaths) -> Result<dto::Overview, Error>;
 
@@ -41,7 +37,7 @@ pub struct Options {
 struct App {
     paths: Arc<HostPaths>,
     port: u16,
-    control: String,
+    runtime: Arc<Runtime>,
     auth: Arc<Mutex<security::Auth>>,
     overview: OverviewReader,
 }
@@ -75,7 +71,6 @@ async fn asset(_: Uri) -> Response {
 
 fn router(app: App) -> Router {
     Router::new()
-        .route("/api/v1/auth/bootstrap", post(browser::bootstrap))
         .route("/api/v1/auth/exchange", post(security::exchange))
         .route("/api/v1/auth/heartbeat", post(security::heartbeat))
         .route("/api/v1/auth/close", post(security::close))
@@ -85,66 +80,6 @@ fn router(app: App) -> Router {
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(app.clone(), security::guard))
         .with_state(app)
-}
-
-#[derive(Serialize, Deserialize)]
-struct Metadata {
-    port: u16,
-    control: String,
-}
-
-const META: &str = "run/ui.json";
-
-struct Instance {
-    _lock: fs::File,
-    metadata: PathBuf,
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.metadata);
-    }
-}
-
-// The private control token may only mint one-time codes. It never reaches
-// the browser. Connect directly to loopback without proxies or redirects.
-async fn reuse(paths: &HostPaths, open: bool) -> Result<(u16, browser::Launch), Error> {
-    // A concurrent first invocation may still be publishing its metadata.
-    let file = paths.destination(Path::new(META))?;
-    if file != paths.data_dir().join(META) {
-        return Err(Error::PathChanged);
-    }
-    while !file.try_exists()? {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_private_file(&file)?;
-    let meta: Metadata =
-        serde_json::from_slice(&fs::read(file)?).map_err(|_| Error::InvalidState)?;
-    let host = format!("127.0.0.1:{}", meta.port);
-    let stream = TcpStream::connect(("127.0.0.1", meta.port)).await?;
-    let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| Error::InvalidState)?;
-    tokio::spawn(conn);
-    let req = Request::post("/api/v1/auth/bootstrap")
-        .header(header::HOST, &host)
-        .header(header::ORIGIN, format!("http://{host}"))
-        .header(header::AUTHORIZATION, format!("Bearer {}", meta.control))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(open.to_string()))
-        .map_err(|_| Error::InvalidState)?;
-    let response = client
-        .send_request(req)
-        .await
-        .map_err(|_| Error::InvalidState)?;
-    if !response.status().is_success() {
-        return Err(Error::InvalidState);
-    }
-    let bytes = to_bytes(Body::new(response.into_body()), 1024)
-        .await
-        .map_err(|_| Error::InvalidState)?;
-    let launch = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidState)?;
-    Ok((meta.port, launch))
 }
 
 pub fn run(paths: HostPaths, options: Options, overview: OverviewReader) -> Result<(), Error> {
@@ -158,37 +93,27 @@ async fn serve(paths: HostPaths, options: Options, overview: OverviewReader) -> 
     let run = paths.data_dir().join("run");
     let open = options.browser.as_deref() != Some("none");
     let launcher = move |url: &str| browser::launch(options.browser.as_deref(), url);
-    let lock = paths.open_ui_lock()?;
-    match lock.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => {
-            let (port, launch) = tokio::time::timeout(Duration::from_secs(3), reuse(&paths, open))
-                .await
-                .map_err(|_| Error::LockBusy)??;
-            launch.present(&run, port, launcher);
-            return Ok(());
-        }
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    let runtime = Arc::new(Runtime::open(&paths)?);
+    if !runtime.try_own()? {
+        let (port, launch) = tokio::time::timeout(
+            Duration::from_secs(3),
+            rendezvous::reuse(&runtime, &paths, open),
+        )
+        .await
+        .map_err(|_| Error::LockBusy)??;
+        launch.present(&run, port, launcher);
+        return Ok(());
     }
-    let _instance = Instance {
-        _lock: lock,
-        metadata: paths.data_dir().join(META),
-    };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let app = App {
         paths: Arc::new(paths),
         port,
-        control: security::random::<32>()?,
+        runtime,
         auth: Arc::new(Mutex::new(security::Auth::new(options.idle))),
         overview,
     };
-    let metadata = serde_json::to_vec(&Metadata {
-        port,
-        control: app.control.clone(),
-    })
-    .unwrap();
-    CasFileWriter::update_data(&app.paths, Path::new(META), |_| Ok(metadata.clone()))?;
+    let mut instance = rendezvous::Instance::publish(&app)?;
     let launch = browser::issue(&app, open)?;
     // Browser lookup can block. Keep serving requests and expiring tickets
     // even if the OS launcher has not returned yet.
@@ -202,6 +127,7 @@ async fn serve(paths: HostPaths, options: Options, overview: OverviewReader) -> 
         _ = async {
             loop {
                 timer.tick().await;
+                instance.poll(&app);
                 if app.auth.lock().unwrap().expire(Instant::now()) { break; }
             }
         } => (),

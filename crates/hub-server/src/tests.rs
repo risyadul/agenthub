@@ -1,6 +1,12 @@
 use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
+use hub_core::permissions::assert_private_file;
 use hub_core::HostEnv;
 use serde_json::{json, Value};
+use std::fs;
 use tower::ServiceExt;
 
 async fn check(app: &App, request: Request<Body>, status: u16) -> String {
@@ -20,7 +26,7 @@ async fn check(app: &App, request: Request<Body>, status: u16) -> String {
 async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
     let home = tempfile::tempdir().unwrap();
     let paths = HostPaths::resolve(&HostEnv::isolated(home.path())).unwrap();
-    let _lock = paths.open_ui_lock().unwrap();
+    let runtime = Arc::new(Runtime::open(&paths).unwrap());
     let run = paths.data_dir().join("run");
     assert!(!run.starts_with(paths.config_dir()));
     #[cfg(unix)]
@@ -31,7 +37,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
     let app = App {
         paths: Arc::new(paths),
         port: 4012,
-        control: security::random::<32>().unwrap(),
+        runtime,
         auth: Arc::new(Mutex::new(security::Auth::new(None))),
         overview: |_| Ok(dto::Overview::default()),
     };
@@ -143,7 +149,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         .header("authorization", format!("Bearer {session}"))
         .body(Body::from("true"))
         .unwrap();
-    check(&app, admin, 401).await;
+    check(&app, admin, 405).await;
     assert!(!file.exists());
     check(&app, valid(), 401).await;
     browser::issue(&app, true).unwrap();
@@ -167,4 +173,96 @@ fn runtime_cannot_redirect_into_configuration() {
     std::os::unix::fs::symlink(paths.config_dir(), paths.data_dir().join("run")).unwrap();
     assert!(paths.open_ui_lock().is_err());
     assert_eq!(fs::read_dir(paths.config_dir()).unwrap().count(), 0);
+}
+
+fn owner(home: &tempfile::TempDir) -> App {
+    let paths = HostPaths::resolve(&HostEnv::isolated(home.path())).unwrap();
+    let runtime = Runtime::open(&paths).unwrap();
+    assert!(runtime.try_own().unwrap());
+    App {
+        paths: Arc::new(paths),
+        port: 4012,
+        runtime: Arc::new(runtime),
+        auth: Arc::new(Mutex::new(security::Auth::new(None))),
+        overview: |_| Ok(dto::Overview::default()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ticket_cleanup_stays_with_pinned_parent_and_published_inode() {
+    let home = tempfile::tempdir().unwrap();
+    let app = owner(&home);
+    app.paths.create_config_dir().unwrap();
+    let run = app.paths.data_dir().join("run");
+    let moved = run.with_file_name("saved");
+    for _ in 0..2 {
+        browser::issue(&app, true).unwrap();
+    }
+    let html: Vec<_> = fs::read_dir(&run)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "html"))
+        .map(|e| e.file_name())
+        .collect();
+    fs::rename(run.join(&html[0]), run.join("old")).unwrap();
+    fs::write(run.join(&html[0]), b"replacement").unwrap();
+    fs::rename(&run, &moved).unwrap();
+    std::os::unix::fs::symlink(app.paths.config_dir(), &run).unwrap();
+    for name in &html {
+        fs::write(app.paths.config_dir().join(name), b"sentinel").unwrap();
+    }
+    app.auth.lock().unwrap().pending.clear();
+    assert_eq!(fs::read(moved.join(&html[0])).unwrap(), b"replacement");
+    assert!(!moved.join(&html[1]).exists());
+    for name in &html {
+        assert_eq!(
+            fs::read(app.paths.config_dir().join(name)).unwrap(),
+            b"sentinel"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reuse_retries_against_new_generation_and_launches_private_file() {
+    let home = tempfile::tempdir().unwrap();
+    let app = owner(&home);
+    let stale = rendezvous::Instance::publish(&app).unwrap();
+    let client = Runtime::open(&app.paths).unwrap();
+    let requesting = || {
+        app.runtime
+            .names()
+            .unwrap()
+            .iter()
+            .any(|n| n.to_string_lossy().starts_with("ui-request-"))
+    };
+    let publish = async {
+        while !requesting() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut live = rendezvous::Instance::publish(&app).unwrap();
+        drop(stale);
+        while app.auth.lock().unwrap().pending.is_empty() {
+            live.poll(&app);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        live
+    };
+    let (_live, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(publish, rendezvous::reuse(&client, &app.paths, true))
+    })
+    .await
+    .unwrap();
+    let (port, launch) = result.unwrap();
+    assert_eq!(port, app.port);
+    let mut called = false;
+    launch.present(&app.paths.data_dir().join("run"), port, |url| {
+        let path = url::Url::parse(url).unwrap().to_file_path().unwrap();
+        assert_private_file(&path).unwrap();
+        called = true;
+        true
+    });
+    assert!(called);
+    app.auth.lock().unwrap().pending.clear();
+    assert!(!requesting());
 }
