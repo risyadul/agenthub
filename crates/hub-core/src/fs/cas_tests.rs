@@ -609,10 +609,12 @@ thread_local! {
     static BEFORE_READ:std::cell::RefCell<Option<Box<dyn FnOnce()+Send>>>=const{std::cell::RefCell::new(None)};
     static OBSERVATIONS:std::cell::RefCell<Option<Vec<Observation>>>=const{std::cell::RefCell::new(None)};
     pub(super) static FAIL_METADATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     static DURING_METADATA_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(unix)]
 pub(super) fn during_metadata_sync() {
     if let Some(action) = DURING_METADATA_SYNC.take() {
         thread::spawn(action).join().unwrap();
@@ -798,14 +800,124 @@ fn r4_block_010_rebases_in_place_save_during_metadata_sync() {
 
 #[cfg(windows)]
 #[test]
-fn windows_unprotected_write_refuses_to_discard_named_stream() {
+fn windows_direct_replacements_refuse_named_streams_before_mutation() {
+    for (mode, runtime) in [
+        (PermissionMode::PreserveExisting, false),
+        (PermissionMode::EnforceRestricted, false),
+        (PermissionMode::EnforceRestricted, true),
+    ] {
+        let dir = crate::private_tempdir();
+        let paths = HostPaths::resolve(&HostEnv::isolated(dir.path())).unwrap();
+        let parent = if runtime {
+            paths.create_data_dir().unwrap();
+            paths.data_dir()
+        } else {
+            dir.path()
+        };
+        let path = parent.join("target");
+        platform::create_inherited_fixture(&path).unwrap();
+        let stream = parent.join("target:extra");
+        fs::write(&stream, "keep").unwrap();
+        let original = File::open(&path).unwrap();
+        let descriptor = platform::security_descriptor(&original).unwrap();
+        let mut calls = 0;
+        let patch = |_: Option<&[u8]>| {
+            calls += 1;
+            Ok(b"new".to_vec())
+        };
+        let result = if runtime {
+            CasFileWriter::update_data(&paths, Path::new("target"), patch)
+        } else {
+            CasFileWriter::new(mode).update(&path, patch)
+        };
+        assert!(matches!(result, Err(Error::InsecurePermissions)));
+        assert_eq!(calls, 0);
+        let live = File::open(&path).unwrap();
+        assert_eq!(
+            platform::file_identity(&original).unwrap(),
+            platform::file_identity(&live).unwrap()
+        );
+        assert!(platform::security_descriptor(&live).unwrap() == descriptor);
+        assert_eq!(fs::read(&path).unwrap(), b"example");
+        assert_eq!(fs::read(stream).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_restricted_rechecks_streams_before_install() {
     let dir = crate::private_tempdir();
     let path = dir.path().join("target");
     platform::create_inherited_fixture(&path).unwrap();
+    let original = File::open(&path).unwrap();
     let stream = dir.path().join("target:extra");
-    fs::write(&stream, "keep").unwrap();
-    assert!(CasFileWriter::default()
-        .update(&path, |_| Ok(b"new".to_vec()))
-        .is_err());
+    let late = stream.clone();
+    on_hash(move || fs::write(late, "keep").unwrap());
+    let result = CasFileWriter::new(PermissionMode::EnforceRestricted)
+        .update(&path, |_| Ok(b"new".to_vec()));
+    assert!(matches!(result, Err(Error::InsecurePermissions)));
+    assert_eq!(
+        platform::file_identity(&original).unwrap(),
+        platform::file_identity(&File::open(&path).unwrap()).unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"example");
     assert_eq!(fs::read(stream).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cleanup_survives_staged_dacl_without_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD};
+    let dir = crate::private_tempdir();
+    let paths = HostPaths::resolve(&HostEnv::isolated(dir.path())).unwrap();
+    paths.create_data_dir().unwrap();
+    let parent = paths.data_dir();
+    let path = parent.join("target");
+    CasFileWriter::default()
+        .update(&path, |_| Ok(b"old".to_vec()))
+        .unwrap();
+    platform::set_fixture_access(parent, FILE_ALL_ACCESS & !FILE_DELETE_CHILD).unwrap();
+    platform::set_fixture_access(&path, FILE_ALL_ACCESS & !DELETE).unwrap();
+    let original = File::open(&path).unwrap();
+    let access = platform::Access::snapshot(&original).unwrap();
+    assert!(access.direct_rename());
+    assert_eq!(
+        File::options()
+            .access_mode(DELETE)
+            .open(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let target = path.clone();
+    DURING_METADATA_SYNC.set(Some(Box::new(move || {
+        let sibling = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| writer_pid(&e.file_name()).is_some())
+            .unwrap();
+        assert!(access
+            .still_matches(&File::open(sibling.path()).unwrap())
+            .unwrap());
+        fs::write(target, "new").unwrap();
+    })));
+    let mut calls = 0;
+    let result = CasFileWriter::default().update(&path, |input| {
+        calls += 1;
+        if calls == 2 {
+            assert_eq!(input.unwrap(), b"new");
+            assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        }
+        Ok(b"patched".to_vec())
+    });
+    // First attempt conflicts, then the live target denies replacement.
+    assert_eq!(calls, 2);
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    platform::set_fixture_access(&path, FILE_ALL_ACCESS).unwrap();
+    platform::set_fixture_access(parent, FILE_ALL_ACCESS).unwrap();
 }

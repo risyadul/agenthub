@@ -171,7 +171,7 @@ fn relative(
         Request::Temp => (
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
-            GENERIC_READ | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER,
+            GENERIC_READ | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER | DELETE,
         ),
     };
     let mut handle = null_mut();
@@ -315,7 +315,7 @@ pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
     verify(&file, Kind::File)
 }
 
-fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
+pub(crate) fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
     const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
     // SAFETY: request the size first, then read into an aligned buffer
@@ -511,9 +511,9 @@ pub(crate) fn lock_file(parent: &File) -> Result<File, Error> {
 }
 
 mod access;
-pub(crate) use access::Access;
+pub(crate) use access::{check_single_stream, Access};
 mod parent;
-pub(crate) use parent::{FileId, Parent};
+pub(crate) use parent::{delete_handle, FileId, Parent};
 
 pub(crate) fn open_target(path: &Path, restricted: bool) -> Result<File, Error> {
     let file = OpenOptions::new()
@@ -582,6 +582,47 @@ pub(crate) fn create_inherited_fixture(path: &Path) -> Result<(), Error> {
         }
         Ok(())
     })
+}
+
+// Change the sole user ACE on an isolated private directory or file. Use
+// a protected legacy DACL so this fixture exercises direct replacement.
+#[cfg(test)]
+pub(crate) fn set_fixture_access(path: &Path, mask: u32) -> Result<(), Error> {
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut data = security_descriptor(&file)?;
+    let sd = data.as_mut_ptr().cast();
+    let (mut present, mut defaulted, mut acl) = (0, 0, null_mut());
+    // SAFETY: the validated single allow ACE resides in the mutable OS
+    // descriptor, which stays live until the synchronous write completes.
+    unsafe {
+        succeeded(GetSecurityDescriptorDacl(
+            sd,
+            &mut present,
+            &mut acl,
+            &mut defaulted,
+        ))?;
+        assert!(present != 0 && !acl.is_null() && (*acl).AceCount == 1);
+        let mut ace = null_mut();
+        succeeded(GetAce(acl, 0, &mut ace))?;
+        assert_eq!(
+            (*ace.cast::<ACE_HEADER>()).AceType as u32,
+            ACCESS_ALLOWED_ACE_TYPE
+        );
+        (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask = mask;
+        succeeded(SetSecurityDescriptorControl(
+            sd,
+            SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+            0,
+        ))?;
+        let status = NtSetSecurityObject(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(status) as i32).into());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn replace_existing(path: &Path, temp: &Path) -> io::Result<()> {

@@ -141,7 +141,7 @@ impl Access {
 
 // A direct rename does not merge alternate data streams. Never silently
 // discard one (for example Zone.Identifier).
-fn check_single_stream(file: &File) -> Result<(), Error> {
+pub(crate) fn check_single_stream(file: &File) -> Result<(), Error> {
     let mut buffer = [0u64; 128];
     // SAFETY: FILE_STREAM_INFO requires 8-byte alignment. The first DWORD
     // is NextEntryOffset. Additional streams or a short buffer fail closed.

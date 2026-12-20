@@ -100,6 +100,8 @@ impl CasFileWriter {
                     paths.reject_lock_alias(file)?;
                 }
                 if restricted {
+                    #[cfg(windows)]
+                    platform::check_single_stream(file)?;
                     platform::restrict(file)?;
                 }
             }
@@ -112,6 +114,13 @@ impl CasFileWriter {
                 Err(Error::ConcurrentWrite) => continue,
                 result => result?,
             };
+            // ReplaceFileW can append parent ACEs to an unprotected DACL.
+            // Install the verified sibling directly in that case.
+            #[cfg(windows)]
+            let direct_rename =
+                restricted || access.as_ref().is_some_and(platform::Access::direct_rename);
+            #[cfg(unix)]
+            let direct_rename = restricted;
             #[cfg(all(unix, test))]
             tests::before_read();
             let bytes = original.as_ref().map(read).transpose()?;
@@ -163,6 +172,8 @@ impl CasFileWriter {
                 name: &sibling,
                 id: platform::file_identity(&file)?,
                 armed: true,
+                #[cfg(windows)]
+                cleanup: None,
             };
             platform::verify_private(&file)?;
             #[cfg(windows)]
@@ -210,6 +221,16 @@ impl CasFileWriter {
                     if !parent.matches(name, id)? || !snapshot.still_matches(live)? {
                         continue;
                     }
+                    #[cfg(windows)]
+                    {
+                        // ReplaceFileW needs exclusive access to the sibling.
+                        // Before copying a policy that requires it, prove DELETE
+                        // can be reopened under that policy in this parent.
+                        if !direct_rename && !parent.can_reopen_for_delete(name, id, snapshot)? {
+                            continue;
+                        }
+                        temp.cleanup = Some(file.try_clone()?);
+                    }
                     snapshot.apply(&file)?;
                     sync_restored_metadata(&file)?;
                     // The first handle is at EOF. Reopen at offset zero to
@@ -227,6 +248,10 @@ impl CasFileWriter {
                         return Err(Error::PathChanged);
                     }
                 }
+                #[cfg(windows)]
+                if direct_rename {
+                    platform::check_single_stream(live)?;
+                }
                 if !parent.matches(name, id)? {
                     continue;
                 }
@@ -235,20 +260,21 @@ impl CasFileWriter {
             drop(file);
             #[cfg(all(unix, test))]
             tests::inspect_sibling(&temp, false);
-            // ReplaceFileW can append parent ACEs to an unprotected DACL.
-            // Install the verified sibling directly in that case.
-            #[cfg(windows)]
-            let direct_rename =
-                restricted || access.as_ref().is_some_and(platform::Access::direct_rename);
-            #[cfg(unix)]
-            let direct_rename = restricted;
-            match parent.install(&sibling, name, original.is_some(), direct_rename) {
+            match parent.install(
+                &sibling,
+                name,
+                original.is_some(),
+                direct_rename,
+                #[cfg(windows)]
+                &mut temp.cleanup,
+            ) {
                 Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
                     continue
                 }
                 result => result?,
             }
             temp.armed = false;
+            drop(temp);
             after_replace();
             recheck()?;
             let installed = open(&parent, name, false)?.ok_or(Error::VerificationFailed)?;
@@ -279,7 +305,7 @@ fn sync_restored_metadata(file: &File) -> io::Result<()> {
     if tests::FAIL_METADATA_SYNC.take() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     tests::during_metadata_sync();
     file.sync_all()
 }
@@ -311,10 +337,17 @@ struct Temp<'a> {
     name: &'a OsStr,
     id: platform::FileId,
     armed: bool,
+    #[cfg(windows)]
+    cleanup: Option<File>,
 }
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
         if self.armed {
+            #[cfg(windows)]
+            if let Some(file) = &self.cleanup {
+                let _ = platform::delete_handle(file);
+                return;
+            }
             #[cfg(all(unix, test))]
             tests::inspect_sibling(self, true);
             let _ = self.parent.remove(self.name, self.id);
