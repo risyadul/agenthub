@@ -192,7 +192,7 @@ function Editor({
     check({ key, row })
     return !!current || row.effective.some((e) => e.state === 'active')
   }
-  async function action(fn: () => Promise<void>) {
+  async function action(fn: () => Promise<unknown>) {
     lock(true)
     notify('')
     try {

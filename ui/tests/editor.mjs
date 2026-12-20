@@ -1,4 +1,5 @@
 // Unix integration suite. Run with node ui/tests/editor.mjs <embedded agenthub>.
+import { createServer } from 'node:http'
 import { chromium } from 'playwright'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -83,41 +84,71 @@ async function fixture(run) {
   }
 }
 
-function seed({ write, cli }) {
+function seed({ write, cli }, endpoint = 'https://a.invalid/mcp') {
   const old = randomUUID()
   write(hub, header + "enabled_harnesses=['claude']\n")
   write(
     mcp,
     header +
-      "[servers.demo]\nurl='https://a.invalid/mcp'\nsecret_headers={Authorization='secret://demo/API'}\n",
+      "[servers.demo]\nurl='" +
+      endpoint +
+      "'\nsecret_headers={Authorization='secret://demo/API'}\n",
   )
   write(secrets, JSON.stringify({ 'secret://demo/API': old }))
   assert.equal(cli('sync').status, 0)
   return old
 }
-async function edit(f) {
+async function edit(f, endpoint = 'https://b.invalid/mcp') {
   await f.open('MCP')
   await f.page.locator('.choice select').first().selectOption('demo')
-  await f.page.getByLabel('Endpoint URL').fill('https://b.invalid/mcp')
+  await f.page.getByLabel('Endpoint URL').fill(endpoint)
 }
 scenario('BLOCK-001 applied endpoint A keeps its credential until sync to B', async (f) => {
-  const old = seed(f),
-    next = randomUUID()
-  const helper = () =>
-    JSON.parse(f.read('.claude.json')).mcpServers.demo.headersHelper.match(/[0-9a-f]{64}/)[0]
-  const invoke = (digest) =>
-    f.cli('mcp-headers', 'demo', '--harness', 'claude', '--binding', digest)
-  const a = helper()
-  await edit(f)
-  await f.page.getByLabel('New value').fill(next)
-  await f.button('Save changes').click()
-  await f.page.getByText('Server saved for the next sync.').waitFor()
-  const before = invoke(a)
-  assert.ok(before.status === 0 && before.stdout.includes(old) && !before.stdout.includes(next))
-  assert.equal(f.cli('sync').status, 0)
-  const b = helper()
-  assert.ok(a !== b && invoke(a).status !== 0 && invoke(b).stdout.includes(next))
-  assert.ok(JSON.parse(f.read(secrets))['secret://demo/API'] === old)
+  const endpoints = []
+  try {
+    for (let i = 0; i < 2; i++) {
+      const server = createServer((req, res) => {
+        res.writeHead(req.headers.authorization === expected[i] ? 204 : 403, {
+          Connection: 'close',
+        })
+        res.end()
+      })
+      await new Promise((ready, reject) =>
+        server.once('error', reject).listen(0, '127.0.0.1', ready),
+      )
+      endpoints.push({ server, url: 'http://127.0.0.1:' + server.address().port + '/mcp' })
+    }
+    const old = seed(f, endpoints[0].url),
+      next = randomUUID()
+    const expected = [old, next]
+    const send = async (i, output) => {
+      const res = await fetch(endpoints[i].url, {
+        headers: JSON.parse(output.stdout),
+        redirect: 'error',
+      })
+      assert.equal(res.status, 204)
+    }
+    const helper = () =>
+      JSON.parse(f.read('.claude.json')).mcpServers.demo.headersHelper.match(/[0-9a-f]{64}/)[0]
+    const invoke = (digest) =>
+      f.cli('mcp-headers', 'demo', '--harness', 'claude', '--binding', digest)
+    const a = helper()
+    await send(0, invoke(a))
+    await edit(f, endpoints[1].url)
+    await f.page.getByLabel('New value').fill(next)
+    await f.button('Save changes').click()
+    await f.page.getByText('Server saved for the next sync.').waitFor()
+    const before = invoke(a)
+    await send(0, before)
+    assert.ok(before.status === 0 && before.stdout.includes(old) && !before.stdout.includes(next))
+    assert.equal(f.cli('sync').status, 0)
+    const b = helper()
+    assert.ok(a !== b && invoke(a).status !== 0 && invoke(b).stdout.includes(next))
+    await send(1, invoke(b))
+    assert.ok(JSON.parse(f.read(secrets))['secret://demo/API'] === old)
+  } finally {
+    for (const e of endpoints) e.server.close()
+  }
 })
 for (const status of [409, 413])
   scenario('BLOCK-001 failed edit ' + status + ' leaves only the original key', async (f) => {
