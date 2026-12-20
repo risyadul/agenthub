@@ -28,6 +28,7 @@ fn mode(path: &Path, mode: u32) {
 struct Entry {
     modified: SystemTime,
     permissions: fs::Permissions,
+    len: u64,
     contents: Vec<u8>,
     link: Option<PathBuf>,
 }
@@ -43,7 +44,8 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
         let entry = Entry {
             modified: info.modified().unwrap(),
             permissions: info.permissions(),
-            contents: if info.is_file() {
+            len: info.len(),
+            contents: if info.is_file() && info.len() <= 64 * 1024 {
                 fs::read(&path).unwrap()
             } else {
                 vec![]
@@ -113,6 +115,12 @@ impl Home {
                 Some(if expected.is_empty() { 0 } else { 2 }),
                 "{text}"
             );
+            if expected == ["unsafe_paths"] {
+                assert!(!text.contains("store_malformed"));
+                if !json {
+                    assert_eq!(text.lines().count(), 1);
+                }
+            }
             for needle in expected {
                 assert!(text.contains(needle), "missing {needle} in {text}");
             }
@@ -417,4 +425,226 @@ fn redirected_data_directory_is_never_treated_as_the_requested_store() {
     std::os::unix::fs::symlink(other, data).unwrap();
     home.check(&["unsafe_paths"]);
     home.run(&["unsafe_paths"], &["--data-dir", data.to_str().unwrap()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_r1_block_001_rejects_linked_ancestors_and_trailing_components() {
+    use std::os::unix::fs::symlink;
+    let home = Home::configured();
+    home.data("secrets.json", "invalid");
+    let data = home.paths.data_dir();
+    let link = home.root.path().join("linked");
+    let ancestor = home.root.path().join("ancestor");
+    symlink(data, &link).unwrap();
+    symlink(data.parent().unwrap(), &ancestor).unwrap();
+    for path in [link.join("."), link.join(""), ancestor.join("agenthub")] {
+        let report = home.run(&["unsafe_paths"], &["--data-dir", path.to_str().unwrap()]);
+        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn doctor_r1_block_002_missing_reference_labels_do_not_echo_components() {
+    let home = Home::configured();
+    let prefixed = ["gh", "p_", "SYNTHETIC"].concat();
+    let long = "SYNTHETIC".repeat(4);
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        format!(
+            r#"schema_version=1
+[servers.demo]
+command="example"
+secret_env={{ A="secret://{prefixed}/field", B="secret://{long}/field", C="env://REQUIRED_NAME" }}
+"#
+        ),
+    );
+    let report = home.check(&["secret_missing", "REQUIRED_NAME"]);
+    assert_eq!(count(&report, "secret_missing"), 2);
+}
+
+#[test]
+fn doctor_r1_block_003_sparse_inputs_are_bounded() {
+    let home = Home::configured();
+    let root = home.root.path();
+    let file = root.join(".agents/skills/example/SKILL.md");
+    write(&file, "");
+    let sparse = fs::File::create(&file).unwrap();
+    sparse.set_len(24_001).unwrap();
+    let report = home.check(&["skill_oversized"]);
+    assert_eq!(count(&report, "skill_frontmatter"), 0);
+    sparse.set_len(8 * 1024 * 1024).unwrap();
+    let backup = root.join(".claude.json.backup");
+    fs::File::create(backup)
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    let report = home.check(&["skill_oversized", "backup_incomplete", "Rotate"]);
+    assert_eq!(count(&report, "skill_frontmatter"), 0);
+}
+
+#[test]
+fn doctor_r1_block_003_text_limit_applies_to_configs_and_profiles() {
+    let home = Home::configured();
+    let profile = home.root.path().join("custom/large.config.toml");
+    let text = " ".repeat(4 * 1024 * 1024);
+    write(&profile, &text);
+    home.check(&[]);
+    write(&profile, format!("{text} "));
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        format!("schema_version=1\n{text}"),
+    );
+    home.check(&["config_invalid", "profile_unreadable"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_r1_block_004_search_only_parent_keeps_harness_scans() {
+    let home = Home::configured();
+    write(home.root.path().join(".claude.json.backup"), "{}");
+    write(
+        home.root.path().join(".agents/skills/demo/SKILL.md"),
+        "missing",
+    );
+    let report = home.check(&["legacy_backup", "skill_frontmatter"]);
+    assert_eq!(count(&report, "scan_skipped"), 0);
+}
+
+#[test]
+fn doctor_r1_block_005_collects_deduplicated_live_rollback_bindings() {
+    let home = Home::configured();
+    fs::create_dir_all(home.paths.data_dir().join("backups")).unwrap();
+    home.data(
+        "state.json",
+        &json!({"targets":{},"active":["active"]}).to_string(),
+    );
+    for tx in ["active", "expired"] {
+        let previous = json!({
+            "local":{"command":"example","secret_env":{"A":format!("secret://{tx}/first"),"B":"env://EMPTY"}},
+            "remote":{"url":"https://example.org","secret_headers":{"A":format!("secret://{tx}/first"),"B":format!("secret://{tx}/second"),"C":format!("env://{tx}"),"D":"env://EMPTY"}}
+        });
+        home.data(
+            &format!("backups/{tx}.journal.json"),
+            &json!({
+                "tx_id":tx,"created_at":1,"runtime_before":previous,"files":[]
+            })
+            .to_string(),
+        );
+    }
+    let report = home.check(&["secret_missing", "unresolved_env", "EMPTY", "active"]);
+    assert_eq!(count(&report, "secret_missing"), 2);
+    assert_eq!(count(&report, "unresolved_env"), 2);
+    assert_eq!(count(&report, "backup_key_missing"), 0);
+    assert!(!report.to_string().contains("expired"));
+}
+
+#[test]
+fn doctor_r1_warn_001_validates_specs_and_common_snapshot() {
+    let home = Home::configured();
+    let mut snapshot = serde_json::to_value(AppliedSnapshot::empty(&home.paths)).unwrap();
+    snapshot["servers"] = json!({"demo":{}});
+    home.data("applied-mcp.json", &snapshot.to_string());
+    home.check(&["snapshot_invalid"]);
+    snapshot["servers"] = json!({});
+    snapshot["harnesses"] = json!({"codex":{"demo":{"command":"example"}}});
+    home.data("applied-mcp.json", &snapshot.to_string());
+    home.check(&["snapshot_invalid"]);
+}
+
+#[test]
+fn doctor_r1_warn_002_explicit_stdio_overrides_base_url() {
+    let home = Home::configured();
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        r#"schema_version=1
+[servers.demo]
+transport="http"
+url="https://example.org"
+[servers.demo.harnesses.codex]
+type="stdio"
+command="unavailable-example"
+"#,
+    );
+    home.check(&["binary_missing"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_r1_warn_002_owner_cannot_use_other_execute_bit() {
+    use std::os::unix::fs::MetadataExt;
+    let home = Home::configured();
+    let exe = home.root.path().join("bin/example");
+    write(&exe, "example");
+    if exe.metadata().unwrap().uid() == 0 {
+        return;
+    } // Root can use any execute bit.
+    mode(&exe, 0o601);
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.demo]\ncommand='example'",
+    );
+    home.check(&["binary_missing"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn doctor_r1_warn_002_configured_batch_only_path_excludes_inherited_exe() {
+    let home = Home::configured();
+    write(home.root.path().join("bin/example.exe"), "example");
+    let wrappers = home.root.path().join("wrappers");
+    write(wrappers.join("example.cmd"), "example");
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        format!(
+            "schema_version=1\n[servers.demo]\ncommand='example'\nenv={{PATH='{}'}}",
+            wrappers.display()
+        ),
+    );
+    home.check(&["batch_wrapper"]);
+}
+
+#[test]
+fn doctor_r1_warn_003_required_fields_are_yaml_strings() {
+    let home = Home::configured();
+    let file = home.root.path().join(".agents/skills/demo/SKILL.md");
+    for invalid in [
+        "Null",
+        "NULL",
+        "'unfinished",
+        r#""unfinished"#,
+        "false",
+        "42",
+        "[]",
+    ] {
+        write(
+            &file,
+            format!("---\nname: demo\ndescription: {invalid}\n---"),
+        );
+        home.check(&["skill_frontmatter"]);
+    }
+    for valid in [
+        r#""null""#,
+        "'null'",
+        "'example # detail'",
+        "|-\n  text",
+        ">\n  text",
+    ] {
+        write(&file, format!("---\nname: demo\ndescription: {valid}\n---"));
+        home.check(&[]);
+    }
+}
+
+#[test]
+fn doctor_r1_warn_004_profile_can_also_be_a_backup() {
+    let home = Home::configured();
+    write(
+        home.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.demo]\nurl='https://example.org'",
+    );
+    write(
+        home.root.path().join("custom/team.bak.config.toml"),
+        "[features]\nomit_skill_descriptions=true\n[mcp_servers.demo]\ncommand='example'",
+    );
+    home.check(&["legacy_backup", "linked_profile", "omit_skill_descriptions"]);
 }

@@ -130,7 +130,6 @@ fn run() -> Result<u8, Error> {
     if let Some(("doctor", args)) = cli.subcommand() {
         return Ok(commands::doctor::run(
             paths.as_ref().ok(),
-            cli.get_one::<PathBuf>("data-dir").map(PathBuf::as_path),
             args.get_flag("json"),
         ));
     }

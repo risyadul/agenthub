@@ -385,3 +385,25 @@ fn same_name_config_replacement_changes_identity() {
     assert!(matches!(paths.create_data_dir(), Err(Error::PathChanged)));
     assert!(!home.join(".local").exists());
 }
+
+#[test]
+fn doctor_r1_block_001_known_folder_fallback_rejects_redirect() {
+    let (_temp, home, mut env) = fixture(Platform::Windows);
+    let real = home.join("storage");
+    let paths = HostPaths::with_data_dir(&env, &real).unwrap();
+    crate::fs::CasFileWriter::update_data(&paths, Path::new("secrets.json"), |_| {
+        Ok(b"invalid".to_vec())
+    })
+    .unwrap();
+    let fallback = home.join("fallback");
+    fs::create_dir(&fallback).unwrap();
+    link_dir(&real, fallback.join("agenthub")).unwrap();
+    env.resolver = Box::new(MockFolder(Folder::Local, Some(fallback)));
+    for local in [None, Some("relative".into())] {
+        env.local = local;
+        let requested = HostPaths::resolve(&env).unwrap();
+        let report = crate::doctor::inspect(&requested);
+        let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["unsafe_paths"]);
+    }
+}

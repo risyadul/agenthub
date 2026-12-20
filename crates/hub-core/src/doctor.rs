@@ -4,7 +4,7 @@ use crate::{
     config::{effective_name, validate_id, Config, Kind, SecretUri},
     permissions::platform::{self, Parent},
     redact,
-    state::{AppliedSnapshot, BackupSecretUri, HarnessId, Journal, Ledger},
+    state::{AppliedSnapshot, BackupSecretUri, HarnessId, Journal, Ledger, RuntimeSpec},
     Error, HostPaths,
 };
 use serde::{de, Deserialize, Serialize};
@@ -75,6 +75,9 @@ struct Checks {
 }
 
 pub fn inspect(paths: &HostPaths) -> Report {
+    if paths.check_inspection_root().is_err() {
+        return Report::unsafe_paths();
+    }
     let mut checks = Checks::default();
     let hub = checks.config(paths, Kind::Hub, "hub.toml");
     if let Some(config) = checks.config(paths, Kind::Mcp, "mcp.toml") {
@@ -116,10 +119,27 @@ fn missing(error: &Error) -> bool {
     matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
+const SKILL_BYTES: u64 = 24_000;
+const TEXT_BYTES: u64 = 4 * 1024 * 1024;
+const PRIVATE_BYTES: u64 = 16 * 1024 * 1024;
+
+// Limit the read itself, including growth after open. Detect overflow
+// before decoding, since the extra byte may split a UTF-8 code point.
+fn bounded_text(reader: impl Read, limit: u64) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData).into())
+}
+
+fn overflow(error: &Error) -> bool {
+    matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::FileTooLarge)
+}
+
 fn read_text(path: &Path) -> Result<String, Error> {
-    let mut text = String::new();
-    open(path)?.read_to_string(&mut text)?;
-    Ok(text)
+    bounded_text(open(path)?, TEXT_BYTES)
 }
 
 fn data_file(paths: &HostPaths, name: &str) -> Result<fs::File, Error> {
@@ -130,7 +150,12 @@ fn data_file(paths: &HostPaths, name: &str) -> Result<fs::File, Error> {
 
 fn data_json<T: de::DeserializeOwned>(paths: &HostPaths, name: &str) -> Result<T, Error> {
     let file = data_file(paths, name)?;
-    serde_json::from_reader(io::BufReader::new(file)).map_err(|_| Error::InvalidState)
+    let mut limited = file.take(PRIVATE_BYTES + 1);
+    let parsed = serde_json::from_reader(io::BufReader::new(&mut limited));
+    if limited.limit() == 0 {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
+    }
+    parsed.map_err(|_| Error::InvalidState)
 }
 
 // Mirror hub-secrets' flat map schema without opening a writable store.
@@ -189,6 +214,12 @@ impl Checks {
         }
     }
 
+    fn runtime_references(&mut self, spec: &RuntimeSpec) {
+        for uri in spec.secret_env.values().chain(spec.secret_headers.values()) {
+            self.reference(uri);
+        }
+    }
+
     fn storage(&mut self, paths: &HostPaths) {
         let dir = match Parent::pin(paths.data_dir()) {
             Ok(dir) if private_dir(dir.dir()) => dir,
@@ -224,6 +255,10 @@ impl Checks {
             Err(e) => {
                 let (code, message) = match e {
                     _ if missing(&e) => ("store_missing", "Secret store is missing."),
+                    _ if overflow(&e) => (
+                        "store_incomplete",
+                        "Store exceeds the 16 MiB inspection limit. Cannot validate keys.",
+                    ),
                     Error::InvalidState => (
                         "store_malformed",
                         "Expected unique secret URIs and non-empty string values in a JSON object.",
@@ -267,16 +302,10 @@ impl Checks {
             );
         }
         match data_json::<AppliedSnapshot>(paths, "applied-mcp.json") {
-            Ok(snapshot)
-                if snapshot.schema_version == 1
-                && snapshot.canonical_data_dir == paths.data_dir()
-                && snapshot.canonical_config_dir == paths.config_dir() =>
-            {
+            Ok(snapshot) if snapshot.validate(paths).is_ok() => {
                 let overlays = snapshot.harnesses.values().flat_map(|m| m.values());
                 for spec in snapshot.servers.values().chain(overlays) {
-                    for uri in spec.secret_env.values().chain(spec.secret_headers.values()) {
-                        self.reference(uri);
-                    }
+                    self.runtime_references(spec);
                 }
             }
             Err(e) if missing(&e) && !ledger.snapshot_required => (),
@@ -286,19 +315,22 @@ impl Checks {
                 "Cannot verify active runtime references. Check permissions, schema and recorded roots.",
             ),
         }
+        self.journals(paths, &ledger, keys);
         if let Some(keys) = keys {
-            for uri in self.secrets.difference(keys) {
+            // Never feed a whole URI to the URL redactor. Its authority
+            // may itself be sensitive, even if it passes the ID grammar.
+            for (index, _) in self.secrets.difference(keys).enumerate() {
                 self.report.issue(
                     "secret_missing",
-                    &redact::text(uri),
-                    "Active secret key is missing from secrets.json.",
+                    &format!("secret reference #{}", index + 1),
+                    "A configured or rollback key is missing from secrets.json.",
                 );
             }
         }
-        self.journals(paths, &ledger, keys);
     }
 
     fn journals(&mut self, paths: &HostPaths, ledger: &Ledger, keys: Option<&BTreeSet<String>>) {
+        let mut missing_backups = BTreeSet::new();
         for tx in ledger.active.iter().chain(
             ledger
                 .pending
@@ -317,14 +349,13 @@ impl Checks {
             let name = format!("backups/{tx}.journal.json");
             match data_json::<Journal>(paths, &name) {
                 Ok(journal) if journal.tx_id == *tx && journal.validate().is_ok() => {
+                    for spec in journal.runtime_before.values() {
+                        self.runtime_references(spec);
+                    }
                     for edit in journal.files.iter().flat_map(|f| f.edits.values()) {
                         for uri in &edit.secret_refs {
                             if keys.is_some_and(|set| !set.contains(uri.as_str())) {
-                                self.report.issue(
-                                    "backup_key_missing",
-                                    &redact::text(uri.as_str()),
-                                    "Missing rollback key in secrets.json.",
-                                );
+                                missing_backups.insert(uri.as_str().to_owned());
                             }
                         }
                     }
@@ -335,6 +366,13 @@ impl Checks {
                     "Cannot verify an active rollback journal. Check location, permissions and schema.",
                 ),
             }
+        }
+        for index in 1..=missing_backups.len() {
+            self.report.issue(
+                "backup_key_missing",
+                &format!("rollback reference #{index}"),
+                "Missing rollback key in secrets.json.",
+            );
         }
     }
 }
@@ -418,7 +456,7 @@ impl Checks {
             self.report.issue(
                 "config_invalid",
                 name,
-                "Missing, unreadable or invalid configuration. Check the v1 schema.",
+                "Check that the configuration is readable, within 4 MiB and uses the v1 schema.",
             );
         }
         config
@@ -460,7 +498,20 @@ impl Checks {
                         }
                     }
                 }
-                if get("url").is_none() {
+                // Same precedence as hub-adapters Server::is_http.
+                let transport = |table: &dyn TableLike| {
+                    table
+                        .get("transport")
+                        .or_else(|| table.get("type"))
+                        .and_then(Item::as_str)
+                        .map(|value| value != "stdio")
+                };
+                let http = fields
+                    .and_then(Item::as_table_like)
+                    .and_then(transport)
+                    .or_else(|| transport(base))
+                    .unwrap_or_else(|| get("url").is_some());
+                if !http {
                     let command = get("command").and_then(Item::as_str).unwrap_or_default();
                     let path = get("env")
                         .and_then(Item::as_table_like)
@@ -514,9 +565,8 @@ fn gui_dirs() -> Vec<PathBuf> {
 fn executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        use rustix::fs::{accessat, Access, AtFlags, CWD};
+        path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
     }
     #[cfg(windows)]
     path.is_file()
@@ -568,14 +618,22 @@ fn check_binary(
         })
     };
     let (here, normalized) = (found(&shell), found(&launch));
+    // An explicit PATH replaces the inherited search path. A direct
+    // command never enters the Windows wrapper fallback search.
+    let available = normalized || (path.is_none() && here);
+    let inherited = if path.is_none() {
+        shell.as_slice()
+    } else {
+        &[]
+    };
     if cfg!(windows)
         && (name
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
-            || name.extension().is_none()
-                && !here
-                && !normalized
-                && shell.iter().chain(&launch).any(|p| {
+            || !direct
+                && name.extension().is_none()
+                && !available
+                && launch.iter().chain(inherited).any(|p| {
                     p.with_extension("cmd").is_file() || p.with_extension("bat").is_file()
                 }))
     {
@@ -584,7 +642,7 @@ fn check_binary(
             source,
             "Windows requires a native executable. Replace .cmd or .bat with an executable such as node.exe and separate script arguments.",
         );
-    } else if command.is_empty() || !normalized && (!here || path.is_some()) {
+    } else if command.is_empty() || !available {
         report.issue(
             "binary_missing",
             source,
@@ -624,19 +682,21 @@ fn scan_dir(dir: &Path) -> Result<fs::File, Error> {
     if !dir.is_absolute() {
         return Err(Error::InvalidDestination);
     }
-    let mut handle = fs::File::open("/")?;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | access;
+    let mut handle = rustix::fs::open("/", flags, Mode::empty()).map_err(io::Error::from)?;
     for part in dir.components() {
         let name = match part {
             Component::RootDir => continue,
             Component::Normal(name) => name,
             _ => return Err(Error::InvalidDestination),
         };
-        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
-        handle = openat(&handle, name, flags, Mode::empty())
-            .map_err(io::Error::from)?
-            .into();
+        handle = openat(&handle, name, flags, Mode::empty()).map_err(io::Error::from)?;
     }
-    Ok(handle)
+    Ok(handle.into())
 }
 
 #[cfg(unix)]
@@ -659,8 +719,12 @@ use open as open_backup;
 fn entries(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     #[cfg(unix)]
     let names = {
+        use rustix::fs::{openat, Dir, Mode, OFlags};
         use std::os::unix::ffi::OsStrExt;
-        rustix::fs::Dir::new(scan_dir(dir)?)
+        let pinned = scan_dir(dir)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let readable = openat(&pinned, ".", flags, Mode::empty()).map_err(io::Error::from)?;
+        Dir::new(readable)
             .map_err(io::Error::from)?
             .map(|e| Ok(std::ffi::OsStr::from_bytes(e?.file_name().to_bytes()).to_owned()))
             .collect::<io::Result<Vec<_>>>()?
@@ -754,21 +818,23 @@ impl Checks {
                 } else if path.file_name().is_some_and(|n| n == "SKILL.md") && path.is_file() {
                     ordinal += 1;
                     let source = format!("{label} SKILL.md #{ordinal}");
-                    if path.metadata().is_ok_and(|m| m.len() > 24_000) {
-                        self.report.issue(
-                            "skill_oversized",
-                            &source,
-                            "Exceeds the Antigravity preload cap of 24,000 bytes.",
-                        );
-                    }
-                    match read_text(&path) {
+                    match open(&path).and_then(|file| bounded_text(file, SKILL_BYTES)) {
                         Ok(text) if frontmatter(&text) => (),
                         Ok(_) => self.report.issue(
                             "skill_frontmatter",
                             &source,
                             "Provide non-empty top-level name and description in delimited YAML frontmatter for cross-harness use.",
                         ),
-                        Err(_) => self.report.issue("skill_unreadable",&source,"Cannot safely read UTF-8 SKILL.md."),
+                        Err(e) if overflow(&e) => self.report.issue(
+                            "skill_oversized",
+                            &source,
+                            "Exceeds the Antigravity preload cap of 24,000 bytes.",
+                        ),
+                        Err(_) => self.report.issue(
+                            "skill_unreadable",
+                            &source,
+                            "Cannot safely read UTF-8 SKILL.md.",
+                        ),
                     }
                 }
             }
@@ -789,7 +855,7 @@ fn frontmatter(raw: &str) -> bool {
         if line.trim_end() == "---" {
             return found.len() == 2;
         }
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        if line.trim().is_empty() {
             continue;
         }
         if line.starts_with(char::is_whitespace) {
@@ -805,20 +871,51 @@ fn frontmatter(raw: &str) -> bool {
         if !value.is_empty() && !value.starts_with(char::is_whitespace) {
             continue;
         }
-        let field = field.trim().trim_matches(['\'', '"']);
-        if !matches!(field, "name" | "description") {
-            continue;
-        }
-        let value = value.split(" #").next().unwrap_or_default().trim();
+        let field = match field.trim() {
+            "name" | "'name'" | "\"name\"" => "name",
+            "description" | "'description'" | "\"description\"" => "description",
+            _ => continue,
+        };
+        let value = value.trim();
         if value.starts_with(['|', '>']) {
             block = Some(field);
-        } else if !value.starts_with(['#', '[', '{'])
-            && !matches!(value.trim_matches(['\'', '"']).trim(), "" | "~" | "null")
-        {
+        } else if yaml_string(value) {
             found.insert(field);
         }
     }
     false
+}
+
+// Required fields support plain and quoted scalars plus the block
+// forms handled above. Only plain scalars undergo YAML type resolution.
+fn yaml_string(value: &str) -> bool {
+    use std::sync::LazyLock;
+    static QUOTED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:[ \t]+#.*)?$"#).unwrap()
+    });
+    if value.starts_with(['"', '\'']) {
+        let Some(captures) = QUOTED.captures(value) else {
+            return false;
+        };
+        let quoted = &captures[1];
+        return if quoted.starts_with('"') {
+            serde_json::from_str::<String>(quoted).is_ok_and(|s| !s.trim().is_empty())
+        } else {
+            !quoted[1..quoted.len() - 1].trim().is_empty()
+        };
+    }
+    let plain = value.split(" #").next().unwrap_or_default().trim_end();
+    static TYPED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x-u)^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|
+            0o[0-7]+|0x[0-9a-fA-F]+|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|
+            [+-]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$",
+        )
+        .unwrap()
+    });
+    !plain.is_empty()
+        && !plain.starts_with(['#', '[', '{', '!', '&', '*'])
+        && !TYPED.is_match(plain)
 }
 
 #[derive(Clone, Copy)]
@@ -916,7 +1013,8 @@ impl Checks {
             if let Some(pattern) = surface.backup(&name) {
                 backup_index += 1;
                 self.backup(&path, &format!("{pattern} #{backup_index}"));
-            } else if matches!(surface, Surface::Codex)
+            }
+            if matches!(surface, Surface::Codex)
                 && (name == "config.toml" || name.ends_with(".config.toml"))
             {
                 self.profile(paths, &path, name == "config.toml");
@@ -934,7 +1032,7 @@ impl Checks {
             self.report.issue(
                 "profile_unreadable",
                 "Codex",
-                "Cannot safely inspect config.toml or a named profile.",
+                "Cannot inspect config.toml or a named profile. Check the file and 4 MiB limit.",
             );
             return;
         };
@@ -987,7 +1085,7 @@ impl Checks {
     }
 
     fn backup(&mut self, path: &Path, label: &str) {
-        let Ok(mut file) = open_backup(path) else {
+        let Ok(file) = open_backup(path) else {
             self.report.issue(
                 "backup_skipped",
                 label,
@@ -1015,19 +1113,23 @@ impl Checks {
                 "Restrict backup permissions to the current user.",
             );
         }
-        let mut raw = String::new();
-        if file.read_to_string(&mut raw).is_err() {
-            self.report.issue(
+        match bounded_text(file,TEXT_BYTES) {
+            Err(e) if overflow(&e) => self.report.issue(
+                "backup_incomplete",
+                label,
+                "Backup exceeds 4 MiB. Scan incomplete. Inspect it manually and rotate any exposed keys and tokens.",
+            ),
+            Err(_) => self.report.issue(
                 "backup_unreadable",
                 label,
                 "Cannot inspect this backup as UTF-8.",
-            );
-        } else if secret_pattern(&raw) {
-            self.report.issue(
+            ),
+            Ok(raw) if secret_pattern(&raw) => self.report.issue(
                 "backup_secret",
                 label,
                 "Possible plaintext credentials. Rotate affected keys and tokens and secure or remove old copies.",
-            );
+            ),
+            Ok(_) => (),
         }
     }
 }
@@ -1054,6 +1156,27 @@ fn secret_pattern(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_r1_block_003_open_handle_growth_stops_after_one_extra_byte() {
+        use std::io::Seek;
+        let mut file = tempfile::tempfile().unwrap();
+        file.set_len(SKILL_BYTES).unwrap();
+        let mut reader = file.try_clone().unwrap();
+        assert_eq!(
+            bounded_text(&mut reader, SKILL_BYTES).unwrap().len(),
+            SKILL_BYTES as usize
+        );
+        reader.rewind().unwrap();
+        file.set_len(TEXT_BYTES + 100).unwrap();
+        assert!(overflow(
+            &bounded_text(&mut reader, SKILL_BYTES).unwrap_err()
+        ));
+        assert_eq!(reader.stream_position().unwrap(), SKILL_BYTES + 1);
+        file.rewind().unwrap();
+        assert!(overflow(&bounded_text(&mut file, TEXT_BYTES).unwrap_err()));
+        assert_eq!(file.stream_position().unwrap(), TEXT_BYTES + 1);
+    }
 
     #[test]
     fn backup_detector_covers_keys_args_urls_and_damaged_backups() {

@@ -260,6 +260,47 @@ impl HostPaths {
         Ok(())
     }
 
+    /// Audit the original selection, including OS folder fallbacks, before
+    /// doctor opens the canonical root. Check each component separately so
+    /// a trailing slash or dot cannot hide a link from symlink_metadata.
+    pub(crate) fn check_inspection_root(&self) -> Result<(), Error> {
+        let mut prefix = PathBuf::new();
+        for component in self.data_source.components() {
+            prefix.push(component);
+            match component {
+                Component::ParentDir => return Err(Error::InvalidDataDir),
+                Component::Normal(_) => (),
+                _ => continue,
+            }
+            let meta = match fs::symlink_metadata(&prefix) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(Error::InvalidDataDir);
+                }
+            }
+            #[cfg(unix)]
+            if meta.is_symlink() {
+                // macOS exposes these system directories through aliases.
+                #[cfg(target_os = "macos")]
+                if matches!(prefix.to_str(), Some("/var" | "/tmp" | "/etc"))
+                    && fs::canonicalize(&prefix)?
+                        == Path::new("/private").join(prefix.strip_prefix("/").unwrap())
+                {
+                    continue;
+                }
+                return Err(Error::InvalidDataDir);
+            }
+        }
+        self.recheck()
+    }
+
     pub fn create_data_dir(&self) -> Result<(), Error> {
         let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
         self.recheck()?;
