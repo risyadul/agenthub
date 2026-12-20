@@ -2,29 +2,23 @@ use super::{fs, json, ledger, Fixture, Value};
 use hub_adapters::{ClaudeAdapter, HarnessAdapter};
 use hub_core::state::Store;
 
-fn embedded_assignment(url: bool) {
+fn embedded_assignment(shell: Option<&str>, input: impl Fn(u8) -> String) {
     let f = Fixture::new();
     f.configure("command='managed'");
-    let input = |stage| {
-        if url {
-            format!("https://example.invalid/mcp;token=SYNTHETIC_U{stage}")
-        } else {
-            format!("true;API_TOKEN=SYNTHETIC_S{stage} fixture")
-        }
-    };
     for (stage, args, code) in [
         (1, &["status", "--json"][..], 2),
         (2, &["sync", "--dry-run", "--collision", "demo=takeover"], 2),
         (3, &["sync", "--collision", "demo=takeover"], 1),
     ] {
-        let entry = if url {
-            json!({"type":"http","url":input(stage)})
-        } else {
-            json!({"command":"sh","args":["-c",input(stage)]})
+        let entry = match shell {
+            Some(command) => json!({"command":command,"args":["-c",input(stage)]}),
+            None => json!({"type":"http","url":input(stage)}),
         };
         f.seed(&json!({"mcpServers":{"demo":entry}}));
         let before = fs::read(&f.target).unwrap();
-        f.run(args, code);
+        assert!(f.run(args, code).contains("<REDACTED>"));
+        assert!(!f.paths.data_dir().join("state.json").exists());
+        assert!(!f.paths.data_dir().join("backups").exists());
         assert_eq!(fs::read(&f.target).unwrap(), before);
         f.check_storage();
     }
@@ -38,12 +32,11 @@ fn embedded_assignment(url: bool) {
         (5, &["sync", "--dry-run"], 2),
         (6, &["sync"], 1),
     ] {
-        forward.configure(&if url {
-            format!("url='{}'", input(stage))
-        } else {
-            format!("command='sh'\nargs=['-c','{}']", input(stage))
+        forward.configure(&match shell {
+            Some(command) => format!("command='{command}'\nargs=['-c','{}']", input(stage)),
+            None => format!("url='{}'", input(stage)),
         });
-        forward.run(args, code);
+        assert!(forward.run(args, code).contains("<REDACTED>"));
         assert_eq!(fs::read(&forward.target).unwrap(), before);
         assert_eq!(ledger(&forward), state);
         // The authored config is input. Check every runtime file and journal.
@@ -54,12 +47,16 @@ fn embedded_assignment(url: bool) {
 
 #[test]
 fn r2_embedded_shell_assignments_never_leave_the_source() {
-    embedded_assignment(false);
+    embedded_assignment(Some("sh"), |stage| {
+        format!("true;API_TOKEN=SYNTHETIC_S{stage} fixture")
+    });
 }
 
 #[test]
 fn r2_url_parameters_never_leave_the_source() {
-    embedded_assignment(true);
+    embedded_assignment(None, |stage| {
+        format!("https://example.invalid/mcp;token=SYNTHETIC_U{stage}")
+    });
 }
 
 #[test]
@@ -302,5 +299,160 @@ fn r2_interrupted_inverse_confirmation_only_changes_the_ledger() {
         assert_eq!(fs::read(&path).unwrap(), journal);
         assert_eq!(fs::read(&f.target).unwrap(), before);
         f.check_storage();
+    }
+}
+
+#[test]
+fn r3_shell_defaults_are_refused_in_both_directions() {
+    embedded_assignment(Some("sh"), |stage| {
+        format!(r#": "${{API_TOKEN:=SYNTHETIC_D{stage}}}"; export API_TOKEN; exec fixture"#)
+    });
+}
+
+#[test]
+fn r3_shell_appends_are_refused_in_both_directions() {
+    embedded_assignment(Some("bash"), |stage| {
+        format!("export API_TOKEN+=SYNTHETIC_A{stage}; exec fixture")
+    });
+}
+
+#[test]
+fn r3_sensitive_parameter_expansions_and_assignments_are_masked() {
+    for operator in [":=", ":-", ":+", ":?", "=", "-", "+", "?", "+="] {
+        let script = format!(r#"echo "${{client_secret{operator}SYNTHETIC_X}}""#);
+        let entry = json!({"args":["-c",script]});
+        assert!(!hub_core::state::safe_entry(&entry), "{operator}");
+        assert!(!hub_core::redact::json(&entry)
+            .to_string()
+            .contains("SYNTHETIC"));
+        assert!(!hub_core::redact::text(&script).contains("SYNTHETIC"));
+    }
+}
+
+#[test]
+fn r3_pinned_package_version_changes_are_visible_and_reversible() {
+    let f = Fixture::new();
+    let (a, b) = ("@acme/mcp@1.2.3", "@acme/mcp@1.2.4");
+    let select = |arg: &str| f.configure(&format!("command='npx'\nargs=['{arg}']"));
+    let check = |diff: &str, old: &str, new: &str| {
+        assert!(diff.lines().any(|l| l.starts_with('-') && l.contains(old)));
+        assert!(diff.lines().any(|l| l.starts_with('+') && l.contains(new)));
+    };
+    select(a);
+    f.run(&["sync"], 0);
+    select(b);
+    check(&f.run(&["sync", "--dry-run"], 2), a, b);
+    check(&f.run(&["sync"], 0), a, b);
+    check(&f.run(&["rollback"], 0), b, a);
+    assert_eq!(f.document()["mcpServers"]["demo"]["args"][0], a);
+    let before = fs::read(&f.target).unwrap();
+    for arg in [
+        concat!("@acme/mcp@", "sk", "-SYNTHETIC_N"),
+        concat!("@acme/", "sk", "-SYNTHETIC_P@1.2.3"),
+        "@acme/mcp@1.2.3-SYNTHETIC_suffix",
+        "@acme/mcp@123456789012345678901234.0.1",
+    ] {
+        select(arg);
+        assert!(f.run(&["sync"], 1).contains("<REDACTED>"));
+        assert_eq!(fs::read(&f.target).unwrap(), before);
+    }
+    let flagged = json!({"args":["--token",a]});
+    assert!(!hub_core::state::safe_entry(&flagged));
+    assert!(!hub_core::redact::json(&flagged).to_string().contains(a));
+    select(a);
+    f.check_storage();
+}
+
+#[test]
+fn r3_earlier_package_journal_can_be_read_and_pruned() {
+    // Write the earlier JSON representation directly, bypassing admission.
+    let f = Fixture::new();
+    f.configure("command='fixture'");
+    f.run(&["sync"], 0);
+    let tx = "earlier";
+    let entry = json!({"command":"npx","args":["@acme/mcp@1.2.3"]});
+    let journal = json!({
+        "tx_id":tx,"created_at":1,
+        "files":[{"harness":"claude","path":f.target,
+            "edits":{"demo":{"previous":null,"new":entry}},
+            "before":{"keys":{},"choices":{}},
+            "after":{"keys":{"demo":{"sha256":hub_core::state::canonical_hash(&entry,&[]),"last_tx":tx}},"choices":{}}
+        }]
+    });
+    let path = std::path::Path::new("backups").join("earlier.journal.json");
+    hub_core::fs::CasFileWriter::update_data(&f.paths, &path, |_| {
+        Ok(journal.to_string().into_bytes())
+    })
+    .unwrap();
+    let read = Store::open(&f.paths).unwrap().journal(tx).unwrap();
+    assert_eq!(read.files[0].edits["demo"].new.as_ref(), Some(&entry));
+    f.run(&["sync"], 0);
+    assert!(!f.paths.data_dir().join(path).exists());
+}
+
+#[test]
+fn r3_occupied_alias_explains_which_source_to_resolve() {
+    let f = Fixture::new();
+    f.configure("command='managed'");
+    let original =
+        json!({"mcpServers":{"demo":{"command":"first"},"alternate":{"command":"second"}}});
+    f.seed(&original);
+    for args in [
+        &["sync", "--dry-run", "--collision", "demo=rename:alternate"][..],
+        &["sync", "--collision", "demo=rename:alternate"],
+    ] {
+        let output = f.run(args, 2);
+        assert!(output.contains("FIRST_SYNC_COLLISION alternate"));
+        assert!(output.contains("--collision demo="));
+        assert_eq!(f.document(), original);
+    }
+    f.run(&["sync", "--collision", "demo=exclude"], 0);
+    f.run(&["status"], 0);
+    assert_eq!(f.document(), original);
+}
+
+#[test]
+fn r3_persisted_alias_collisions_link_safe_source_and_live_names() {
+    for (source, alias) in [
+        ("demo".to_owned(), "alternate".to_owned()),
+        ("a".repeat(24), "b".repeat(24)),
+    ] {
+        let f = Fixture::new();
+        f.run(&["init"], 0);
+        fs::write(
+            f.paths.config_dir().join("mcp.toml"),
+            format!("schema_version=1\n[servers.{source}]\ncommand='managed'"),
+        )
+        .unwrap();
+        f.run(
+            &["sync", "--collision", &format!("{source}=rename:{alias}")],
+            0,
+        );
+        let live = alias.to_ascii_uppercase();
+        f.seed(&json!({"mcpServers":{(live.clone()):{"command":"external"}}}));
+        let output = f.run(&["status", "--json"], 2);
+        let status: Value = serde_json::from_str(&output).unwrap();
+        let collision = &status["collisions"][0];
+        let src = collision["source"].as_str().unwrap();
+        let label = collision["live"].as_str().unwrap();
+        assert_eq!(status["FIRST_SYNC_COLLISION"][0], label);
+        assert_eq!(
+            status["preview"]["mcpServers"][label]["command"],
+            "external"
+        );
+        assert_ne!(src, label);
+        for text in [f.run(&["status"], 2), f.run(&["sync"], 2)] {
+            assert!(text.contains(&format!("FIRST_SYNC_COLLISION {label} (source {src})")));
+            if source == "demo" {
+                assert_eq!((src, label), ("demo", "ALTERNATE"));
+            } else {
+                assert!(src.starts_with("<REDACTED>#") && label.starts_with("<REDACTED>#"));
+                for id in [&source, &alias, &live] {
+                    assert!(!output.contains(id) && !text.contains(id));
+                }
+            }
+        }
+        f.run(&["sync", "--collision", &format!("{source}=exclude")], 0);
+        f.run(&["status"], 0);
     }
 }
