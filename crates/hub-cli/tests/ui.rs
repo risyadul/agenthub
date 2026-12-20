@@ -171,7 +171,7 @@ fn first_run_preview_is_read_only_and_confirmation_uses_the_adoption_transaction
         .contains("@@ -2,1 +2,1 @@"));
     assert_eq!(fs::read_dir(&data).unwrap().count(), before);
     assert!(!config.exists() && !data.join("process.lock").exists());
-    let options = serde_json::json!({"confirmed":true,"choices":{"demo":"agents"},"cleanup":preview["dangling"]});
+    let options = serde_json::json!({"confirmed":true,"preview_id":preview["preview_id"],"servers":["shared","remote"],"skills":["demo"],"choices":{"demo":"agents"},"cleanup":preview["dangling"]});
     request(host, "POST", "adopt", token, &options.to_string());
     assert!(fs::read_to_string(config.join("skills/demo/SKILL.md"))
         .unwrap()

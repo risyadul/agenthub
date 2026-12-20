@@ -17,6 +17,7 @@ use subtle::ConstantTimeEq;
 pub(crate) struct Auth {
     pub pending: Vec<Ticket>,
     pub sessions: Vec<String>,
+    pub previews: std::collections::BTreeMap<usize, (String, hub_core::adopt::Review)>,
     pub life: Lifecycle,
 }
 
@@ -25,6 +26,7 @@ impl Auth {
         Self {
             pending: vec![],
             sessions: vec![],
+            previews: Default::default(),
             life: Lifecycle::new(Instant::now(), idle),
         }
     }
@@ -54,7 +56,10 @@ fn single<'a>(headers: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, Stat
     Ok(first)
 }
 
-fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
+#[derive(Clone, Copy)]
+pub(crate) struct SessionIndex(pub usize);
+
+fn authorize(app: &App, req: &mut Request) -> Result<(), StatusCode> {
     let headers = req.headers();
     let host = single(headers, "host")
         .ok()
@@ -101,17 +106,20 @@ fn authorize(app: &App, req: &Request) -> Result<(), StatusCode> {
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let matches = |token: &str| bool::from(token.as_bytes().ct_eq(bearer.as_bytes()));
     let mut auth = app.auth.lock().unwrap();
-    if !auth.sessions.iter().any(|s| matches(s)) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    let session = auth
+        .sessions
+        .iter()
+        .position(|s| matches(s))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
     if !path.starts_with("/api/v1/auth/") {
         auth.life.interact(Instant::now());
     }
+    req.extensions_mut().insert(SessionIndex(session));
     Ok(())
 }
 
-pub(crate) async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
-    let mut response = match authorize(&app, &req) {
+pub(crate) async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
+    let mut response = match authorize(&app, &mut req) {
         Ok(()) => next.run(req).await,
         Err(code) => code.into_response(),
     };

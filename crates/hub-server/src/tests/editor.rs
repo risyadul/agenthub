@@ -51,7 +51,11 @@ async fn editor_authorization_and_busy_lock_matrix() {
         ),
         ("DELETE", "secrets", json!({"id":"docs","key":"API"})),
         ("PATCH", "skills", json!({"name":"docs","manual_only":true})),
-        ("POST", "adopt", json!({"confirmed":true})),
+        (
+            "POST",
+            "adopt",
+            json!({"confirmed":true,"preview_id":"unknown","servers":["demo"],"skills":[]}),
+        ),
     ] {
         for (header, status) in [
             ("host", 421),
@@ -462,4 +466,30 @@ async fn r1_block_002_server_rejects_repeated_writes_but_permits_reference_reuse
         assert!(!app.paths.data_dir().join("secrets.json").exists());
         check(&app, req("POST", "mcp", editor), 200).await;
     }
+}
+
+#[tokio::test]
+async fn r1_block_005_one_shot_session_scoped_preview() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.auth.lock().unwrap().sessions.push("other".into());
+    let preview = || req("GET", "adopt", Value::Null);
+    let first: Value = serde_json::from_str(&check(&app, preview(), 200).await).unwrap();
+    let next: Value = serde_json::from_str(&check(&app, preview(), 200).await).unwrap();
+    assert!(first["preview_id"] != next["preview_id"] && next.get("review").is_none());
+    let apply = |plan: &Value| {
+        req(
+            "POST",
+            "adopt",
+            json!({"preview_id":plan["preview_id"],"confirmed":true,"servers":["demo"],"skills":[]}),
+        )
+    };
+    check(&app, apply(&first), 409).await;
+    let mut other = apply(&next);
+    other
+        .headers_mut()
+        .insert("authorization", "Bearer other".parse().unwrap());
+    check(&app, other, 409).await;
+    check(&app, apply(&next), 200).await;
+    check(&app, apply(&next), 409).await;
 }

@@ -1,6 +1,6 @@
 //! The original directories stay in place. Register verified copies using
 //! the normal managed-copy tier, with a single new canonical source.
-use super::names;
+use super::{names, Review};
 use crate::{
     config::Config,
     fs::CasFileWriter,
@@ -40,6 +40,8 @@ pub struct Group {
 #[derive(Default)]
 pub struct Skills {
     pub groups: Vec<Group>,
+    pub review: Review,
+    broken: BTreeMap<(&'static str, String), (crate::skills::pinned::Entry, PathBuf)>,
     copies: Vec<(PathBuf, PathBuf, String)>,
     claims: State,
     pub dangling: BTreeSet<(&'static str, String)>,
@@ -78,7 +80,7 @@ impl Skills {
         hub: &mut Config,
         enabled: &BTreeSet<HarnessId>,
     ) -> Result<Self, Error> {
-        Self::choose(paths, hub, enabled, &Default::default())
+        Self::choose(paths, hub, enabled, &Default::default(), None)
     }
 
     pub fn choose(
@@ -86,6 +88,7 @@ impl Skills {
         hub: &mut Config,
         enabled: &BTreeSet<HarnessId>,
         choices: &BTreeMap<String, String>,
+        selected: Option<&BTreeSet<String>>,
     ) -> Result<Self, Error> {
         let mut remaining = choices.clone();
         let mut plan = Self::default();
@@ -151,6 +154,11 @@ impl Skills {
                             continue;
                         }
                         if !dest.try_exists()? {
+                            plan.review.observe(
+                                &serde_json::to_vec(&entry).map_err(|_| Error::InvalidSkill)?,
+                            );
+                            plan.review.observe(dest.as_os_str().as_encoded_bytes());
+                            plan.broken.insert((label, name.to_owned()), (entry, dest));
                             plan.dangling.insert((label, name.to_owned()));
                             plan.notices.push(format!("{label} {name} dangling link queued for cleanup. Review before removal."));
                             continue;
@@ -245,9 +253,20 @@ impl Skills {
                         .push(format!("{} / {} {diff}", first.label, other.label));
                 }
             }
+            for c in &candidates {
+                plan.review.observe(c.label.as_bytes());
+                plan.review.observe(c.source.as_os_str().as_encoded_bytes());
+                plan.review.observe(hashes[c.label].as_bytes());
+            }
             let drift = !group.diffs.is_empty();
             let external = group.external;
             plan.groups.push(group);
+            if selected.is_some_and(|names| !names.contains(&name)) {
+                continue;
+            }
+            if drift && selected.is_some() && !remaining.contains_key(&name) {
+                return Err(Error::SkillConflict);
+            }
             let first = if drift {
                 let Some(choice) = remaining.remove(&name) else {
                     continue;
@@ -334,6 +353,13 @@ impl Skills {
         if !additions.is_empty() {
             register_mounts(hub, &existing_mounts, additions)?;
         }
+        if selected.is_some_and(|names| {
+            !names
+                .iter()
+                .all(|n| plan.groups.iter().any(|g| g.name == *n))
+        }) {
+            return Err(Error::SkillConflict);
+        }
         if !remaining.is_empty() {
             return Err(Error::InvalidSkill);
         }
@@ -364,6 +390,9 @@ impl Skills {
                 return Err(Error::SkillConflict);
             }
             let dest = root.join(parent.read_link(leaf)?);
+            if self.broken.get(&(id, name.clone())) != Some(&(entry, dest.clone())) {
+                return Err(Error::SkillConflict);
+            }
             skills::direct(&dest)?;
             if dest.try_exists()? {
                 return Err(Error::SkillConflict);

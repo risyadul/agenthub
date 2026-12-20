@@ -33,8 +33,18 @@ fn execute(
     // possible write, including creation of the transaction lock.
     let mut hub = Document::load(paths.config_dir(), Kind::Hub)?;
     let mut mcp = Document::load(paths.config_dir(), Kind::Mcp)?;
+    let selecting = interactive && !dry;
+    let mut review = adopt::Review::default();
+    review.document(&hub);
+    review.document(&mcp);
     let enabled = adopt::enabled(&mut hub.config, &mcp.config)?;
-    let mut skills = Skills::choose(paths, &mut hub.config, &enabled, &options.choices)?;
+    let mut skills = Skills::choose(
+        paths,
+        &mut hub.config,
+        &enabled,
+        &options.choices,
+        selecting.then_some(&options.skills),
+    )?;
     let mut requested = std::collections::BTreeSet::new();
     for (root, name) in &options.cleanup {
         if !requested.insert((root, name))
@@ -74,6 +84,7 @@ fn execute(
     };
     let mut import = Import::default();
     let mut sessions = vec![];
+    let mut native_inputs = vec![];
     for &adapter in ADAPTERS {
         let id = adapter.id();
         if !enabled.contains(&id) {
@@ -81,6 +92,14 @@ fn execute(
         }
         let path = adapter.target_path(paths)?;
         let raw = adopt::read(&path)?;
+        if selecting {
+            let mut stamp = adopt::Review::default();
+            stamp.observe(raw.as_deref().unwrap_or_default());
+            native_inputs.push((path.clone(), raw.is_some(), stamp));
+        }
+        review.observe(path.as_os_str().as_encoded_bytes());
+        review.observe(&[raw.is_some() as u8]);
+        review.observe(raw.as_deref().unwrap_or_default());
         let read = adapter.read_target(raw.as_deref())?;
         let ownership = if let Some(store) = &mut store {
             store.verified_ownership(&path, id, &read.entries, id.mutable_fields())?
@@ -126,7 +145,18 @@ fn execute(
             read.rewrite_notice,
         ));
     }
+    review.observe(&serde_json::to_vec(&import.discoveries).map_err(|_| Error::InvalidServer)?);
+    review.observe(&serde_json::to_vec(&skills.dangling).map_err(|_| Error::InvalidSkill)?);
+    review.observe(&serde_json::to_vec(&skills.groups).map_err(|_| Error::InvalidSkill)?);
+    review.observe_skills(&skills.review);
+    if selecting {
+        if review != options.review {
+            return Err(Error::ConcurrentWrite);
+        }
+        import.select(&options.servers)?;
+    }
     let preview = adopt::Preview {
+        review,
         servers: std::mem::take(&mut import.discoveries),
         skills: std::mem::take(&mut skills.groups),
         dangling: skills.dangling.clone(),
@@ -217,6 +247,38 @@ fn execute(
     let Some(mut store) = store else {
         return Ok(preview);
     };
+    if selecting {
+        // Version probes may have yielded to an external editor. Check the
+        // concrete sources again under the lock before touching any link.
+        hub.verify()?;
+        mcp.verify()?;
+        for (path, existed, stamp) in native_inputs {
+            let raw = adopt::read(&path)?;
+            let mut now = adopt::Review::default();
+            now.observe(raw.as_deref().unwrap_or_default());
+            if raw.is_some() != existed || stamp != now {
+                return Err(Error::ConcurrentWrite);
+            }
+        }
+        let mut current = Document::load(paths.config_dir(), Kind::Hub)?;
+        let rescan =
+            Skills::plan(paths, &mut current.config, &enabled).map_err(|_| Error::SkillConflict)?;
+        if rescan.review != skills.review || rescan.dangling != skills.dangling {
+            return Err(Error::SkillConflict);
+        }
+        if !options.servers.is_empty() || !options.skills.is_empty() {
+            paths.check_config_dir()?;
+        }
+        // Cleanup may fail midway. No adopted credentials or definitions
+        // have been published yet. Refresh lists only the remaining links.
+        skills
+            .cleanup(paths, &options.cleanup)
+            .map_err(|_| Error::SkillConflict)?;
+        if options.servers.is_empty() && options.skills.is_empty() {
+            skills.apply(paths, &mut store)?;
+            return Ok(preview);
+        }
+    }
     paths.check_config_dir()?;
     store.flush_changes()?;
     store.resume_prune()?;
@@ -227,7 +289,6 @@ fn execute(
     paths.create_config_dir()?;
     hub.save()?;
     mcp.save()?;
-    skills.cleanup(paths, &options.cleanup)?;
     skills.apply(paths, &mut store)?;
     for (session, prepared, live, backups, reload) in actions {
         if !backups.is_empty() {

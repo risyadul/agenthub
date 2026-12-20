@@ -269,6 +269,32 @@ scenario('WARN-003 link repaired during version probe leaves adoption retryable'
   assert.equal((await f.api('adopt', input)).status, 200)
   assert.ok(f.read(mcp).includes('demo') && !f.read('.claude.json').includes(local.env.INPUT))
 })
+scenario('BLOCK-005 UI skips unselected servers, credentials and skill copies', async (f) => {
+  f.write(
+    '.claude.json',
+    JSON.stringify({ mcpServers: { keep: { command: 'example' }, skip: local } }),
+  )
+  for (const name of ['keep', 'skip']) f.write('.claude/skills/' + name + '/SKILL.md', 'example')
+  await f.open('Import')
+  for (const kind of ['server', 'skill'])
+    await f.page.getByRole('checkbox', { name: 'Import ' + kind + ' skip' }).click()
+  await f.page.getByRole('checkbox', { name: /Apply only/ }).click()
+  await f.button('Confirm import').click()
+  await f.page.getByText('Import complete').waitFor()
+  assert.ok(!f.read(secrets) && !f.read(mcp).includes('skip') && f.read(mcp).includes('keep'))
+  assert.ok(f.read(config + 'skills/keep/SKILL.md') && !f.read(config + 'skills/skip/SKILL.md'))
+  assert.ok(f.read('.claude.json').includes(local.env.INPUT))
+})
+scenario('BLOCK-005 chosen copy changed during version probe', async (f) => {
+  const preview = await discovery(f)
+  f.write(
+    'bin/claude',
+    '#!/bin/sh\necho changed > "$HOME/.agents/skills/demo/SKILL.md"\necho 3.0.0\n',
+    0o700,
+  )
+  const result = await f.api('adopt', await preview())
+  assert.ok(result.status === 409 && !f.read(secrets) && !f.read(mcp) && !f.read(hub))
+})
 let failed = 0
 for (const { title, run } of cases) {
   try {

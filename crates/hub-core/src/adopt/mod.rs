@@ -99,8 +99,33 @@ fn names(ids: impl IntoIterator<Item = HarnessId>) -> Item {
     value(ids.into_iter().map(HarnessId::name).collect::<Array>())
 }
 
+/// Private evidence for one review. Only a random, session-local lookup ID
+/// is sent to the browser. Frame each input so concatenation is unambiguous.
+#[derive(Default, PartialEq, Eq, Clone)]
+pub struct Review([u8; 32]);
+impl Review {
+    pub fn observe(&mut self, input: &[u8]) {
+        use sha2::{Digest, Sha256};
+        self.0 = Sha256::new()
+            .chain_update(self.0)
+            .chain_update(input)
+            .finalize()
+            .into();
+    }
+
+    pub fn observe_skills(&mut self, skill: &Review) {
+        self.observe(&skill.0)
+    }
+    pub fn document(&mut self, doc: &Document) {
+        self.observe(&[doc.original.is_some() as u8]);
+        self.observe(doc.original.as_deref().unwrap_or_default());
+    }
+}
+
 #[derive(serde::Serialize, Default)]
 pub struct Preview {
+    #[serde(skip)]
+    pub review: Review,
     pub servers: BTreeMap<String, Vec<Discovery>>,
     pub skills: Vec<skills::Group>,
     pub dangling: BTreeSet<(&'static str, String)>,
@@ -203,6 +228,20 @@ impl Import {
             self.notices
                 .push(format!("{} {} {notice}", id.name(), redact::text(name)));
         }
+    }
+
+    /// Select whole exact-name groups without broadening their harnesses.
+    pub fn select(&mut self, selected: &BTreeSet<String>) -> Result<(), Error> {
+        if !selected.iter().all(|name| self.groups.contains_key(name)) {
+            return Err(Error::InvalidCollision);
+        }
+        self.groups.retain(|name, _| selected.contains(name));
+        self.credentials.retain(|uri, _| {
+            uri.strip_prefix("secret://")
+                .and_then(|s| s.split_once('/'))
+                .is_some_and(|(id, _)| selected.contains(id))
+        });
+        Ok(())
     }
 
     pub fn names_for(&self, id: HarnessId) -> impl Iterator<Item = &String> {
