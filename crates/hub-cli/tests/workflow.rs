@@ -901,3 +901,6 @@ mod antigravity;
 
 #[path = "workflow/registry.rs"]
 mod registry;
+
+#[path = "workflow/journal_limits.rs"]
+mod journal_limits;

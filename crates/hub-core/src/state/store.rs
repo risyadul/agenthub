@@ -10,8 +10,9 @@ use serde::{
 };
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs,
-    io::{BufReader, Read},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -37,7 +38,8 @@ pub struct Store<'a> {
     lock: ProcessLock,
     original: Option<Vec<u8>>,
     pub ledger: Ledger,
-    upgraded: bool,
+    dirty: bool,
+    discard_on_save: Option<String>,
 }
 
 fn journal_path(tx: &str) -> Result<PathBuf, Error> {
@@ -84,11 +86,74 @@ struct HistoryMetadata {
 // The extra byte detects growth after stat, including trailing whitespace.
 const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 
-fn read_journal<T: DeserializeOwned>(file: &fs::File) -> Result<T, Error> {
+struct JournalBuffer(Vec<u8>);
+
+impl Write for JournalBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_JOURNAL_BYTES as usize - self.0.len();
+        if chunk.len() > remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        // Avoid doubling a nearly full buffer for a small closing delimiter.
+        if self.0.capacity() > MAX_JOURNAL_BYTES as usize / 2
+            && self.0.len() + chunk.len() > self.0.capacity()
+        {
+            self.0.reserve_exact(remaining);
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_journal(journal: &Journal) -> Result<Vec<u8>, Error> {
+    journal.validate()?;
+    let mut output = JournalBuffer(Vec::new());
+    serde_json::to_writer_pretty(&mut output, journal).map_err(|err| {
+        match err.io_error_kind() {
+            Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
+            _ => Error::InvalidState,
+        }
+    })?;
+    Ok(output.0)
+}
+
+/// Own the exact journal and bytes checked in preflight. Neither can be
+/// changed or assigned another transaction ID before the CAS write.
+pub struct PreparedJournal {
+    journal: Journal,
+    bytes: Vec<u8>,
+}
+
+impl Journal {
+    pub fn prepare(self) -> Result<PreparedJournal, Error> {
+        let bytes = encode_journal(&self)?;
+        Ok(PreparedJournal {
+            journal: self,
+            bytes,
+        })
+    }
+}
+
+fn retention_id(name: &OsStr) -> Option<&str> {
+    let tx = name.to_str()?.strip_suffix(".journal.json")?;
+    crate::config::validate_id(tx).ok()?;
+    Some(tx)
+}
+
+fn check_journal_size(file: &fs::File) -> Result<(), Error> {
     platform::verify_private(file)?;
     if file.metadata()?.len() > MAX_JOURNAL_BYTES {
         return Err(Error::JournalTooLarge);
     }
+    Ok(())
+}
+
+fn read_journal<T: DeserializeOwned>(file: &fs::File) -> Result<T, Error> {
+    check_journal_size(file)?;
     let mut input = BufReader::new(file.take(MAX_JOURNAL_BYTES + 1));
     let value = serde_json::from_reader(&mut input).map_err(|_| Error::InvalidState)?;
     if input.get_ref().limit() == 0 {
@@ -162,7 +227,8 @@ impl<'a> Store<'a> {
                 .collect();
         }
         Ok(Self {
-            upgraded: false,
+            dirty: false,
+            discard_on_save: None,
             paths,
             lock,
             original,
@@ -224,7 +290,7 @@ impl<'a> Store<'a> {
             return Err(Error::UnverifiedOwnership);
         }
         owner.harness = Some(harness);
-        self.upgraded = true;
+        self.dirty = true;
         Ok(owner.clone())
     }
 
@@ -253,10 +319,10 @@ impl<'a> Store<'a> {
         Ok(Some(target.harness))
     }
 
-    /// A successful no-op sync may still need to persist the upgrade.
-    /// Read-only commands and failed plans never write this migration.
-    pub fn save_upgrade(&mut self) -> Result<(), Error> {
-        if self.upgraded {
+    /// Persist in-memory recovery and ownership upgrades only after all
+    /// targets have passed preflight, including on an otherwise clean sync.
+    pub fn flush_changes(&mut self) -> Result<(), Error> {
+        if self.dirty {
             self.save()?;
         }
         Ok(())
@@ -275,7 +341,10 @@ impl<'a> Store<'a> {
             Ok(bytes.clone())
         })?;
         self.original = Some(bytes);
-        self.upgraded = false;
+        self.dirty = false;
+        if let Some(tx) = self.discard_on_save.take() {
+            self.discard_attempt(&tx)?;
+        }
         Ok(())
     }
 
@@ -419,11 +488,14 @@ impl<'a> Store<'a> {
                 self.ledger.active.push(pending.tx_id.clone());
             }
         }
+        self.dirty = true;
+        // An aborted forward attempt can only be unlinked after the ledger
+        // clearing its intent has reached disk.
+        if !applied && !pending.rollback {
+            self.discard_on_save = Some(pending.tx_id);
+        }
         if persist {
             self.save()?;
-            if !applied && !pending.rollback {
-                self.discard_attempt(&pending.tx_id)?;
-            }
         }
         Ok(())
     }
@@ -451,17 +523,22 @@ impl<'a> Store<'a> {
     }
 
     pub fn record(&self, journal: &Journal) -> Result<(), Error> {
-        journal.validate()?;
-        let bytes = serde_json::to_vec_pretty(journal).map_err(|_| Error::InvalidState)?;
-        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-            return Err(Error::JournalTooLarge);
-        }
+        self.write_journal(&journal.tx_id, &encode_journal(journal)?)
+    }
+
+    pub fn record_prepared(&self, prepared: PreparedJournal) -> Result<Journal, Error> {
+        self.write_journal(&prepared.journal.tx_id, &prepared.bytes)?;
+        Ok(prepared.journal)
+    }
+
+    fn write_journal(&self, tx: &str, bytes: &[u8]) -> Result<(), Error> {
+        let path = journal_path(tx)?;
         self.paths.create_backups()?;
-        CasFileWriter::update_data(self.paths, &journal_path(&journal.tx_id)?, |old| {
+        CasFileWriter::update_data(self.paths, &path, |old| {
             if old.is_some() {
                 return Err(Error::ConcurrentWrite);
             }
-            Ok(bytes.clone())
+            Ok(bytes.to_vec())
         })
     }
 
@@ -516,6 +593,32 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    fn retention_directory(&self) -> Result<Option<(PathBuf, platform::Parent)>, Error> {
+        let dir = self.paths.destination(Path::new("backups"))?;
+        if dir != self.paths.data_dir().join("backups") {
+            return Err(Error::InvalidDestination);
+        }
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        let parent = platform::Parent::pin(&dir)?;
+        Ok(Some((dir, parent)))
+    }
+
+    /// Scan the same private files as prune, including inactive attempts.
+    /// Pruning reopens and validates them again before considering deletion.
+    pub fn check_retention_sizes(&self) -> Result<(), Error> {
+        let Some((dir, parent)) = self.retention_directory()? else {
+            return Ok(());
+        };
+        for name in parent.names()? {
+            if retention_id(&name).is_some() {
+                check_journal_size(&parent.target(&name, false)?)?;
+            }
+        }
+        parent.verify(&dir)
+    }
+
     /// The hook removes secret://backup/<tx>/... and must be idempotent.
     /// A failed hook leaves the journal available for a retry.
     pub fn prune(
@@ -526,22 +629,14 @@ impl<'a> Store<'a> {
         if self.ledger.pending.is_some() {
             return Err(Error::InvalidState);
         }
-        let dir = self.paths.destination(Path::new("backups"))?;
-        if dir != self.paths.data_dir().join("backups") {
-            return Err(Error::InvalidDestination);
-        }
-        if !dir.try_exists()? {
+        let Some((dir, parent)) = self.retention_directory()? else {
             return Ok(0);
-        }
-        let parent = platform::Parent::pin(&dir)?;
+        };
         let mut journals = Vec::new();
         for name in parent.names()? {
-            let Some(tx) = name.to_str().and_then(|s| s.strip_suffix(".journal.json")) else {
+            let Some(tx) = retention_id(&name) else {
                 continue;
             };
-            if crate::config::validate_id(tx).is_err() {
-                continue;
-            }
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
             let created = header::<Vec<IgnoredAny>>(&file, tx)?.created_at;

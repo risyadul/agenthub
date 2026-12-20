@@ -30,6 +30,11 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
 // changed enabled_harnesses before restarting the interrupted command.
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
     let mut store = Store::open(paths)?;
+    recover_store(paths, &mut store, write)?;
+    Ok(store)
+}
+
+fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Result<(), Error> {
     if let Some(id) = store.pending_harness()? {
         let adapter = adapter_for(id)?;
         let path = adapter.target_path(paths)?;
@@ -41,7 +46,7 @@ fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
             write,
         )?;
     }
-    Ok(store)
+    Ok(())
 }
 
 fn read_target(path: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
