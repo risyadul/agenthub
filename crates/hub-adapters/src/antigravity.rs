@@ -177,7 +177,11 @@ pub(crate) fn exclusions(
         .map_err(|_| Error::UnsupportedTargetShape)?;
     let mut remaining = old.tracked_antigravity_excludes.clone();
     let requested = next.tracked_antigravity_excludes.clone();
-    let mut kept = vec![];
+    let mut ranges = vec![];
+    let mut kept = 0;
+    let mut added = vec![];
+    let original = exclude.map_or("[]", |v| v.get());
+    let mut array = original.to_owned();
     for token in values {
         let name: String =
             serde_json::from_str(token.get()).map_err(|_| Error::UnsupportedTargetShape)?;
@@ -186,9 +190,12 @@ pub(crate) fn exclusions(
                 return Err(Error::SkillConflict);
             }
             next.tracked_antigravity_excludes.remove(&name);
-            kept.push(token.get().to_owned());
+            kept += 1;
         } else if requested.contains(&name) {
-            kept.push(token.get().to_owned());
+            kept += 1;
+        } else {
+            let start = token.get().as_ptr() as usize - original.as_ptr() as usize;
+            ranges.push(start..start + token.get().len());
         }
     }
     if !remaining.is_empty() {
@@ -199,18 +206,41 @@ pub(crate) fn exclusions(
         .difference(&old.tracked_antigravity_excludes)
     {
         hub_core::skills::validate_name(name)?;
-        kept.push(format!("\"{name}\""));
+        added.push(format!("\"{name}\""));
     }
     let active = !next.tracked_antigravity_excludes.is_empty();
-    next.created_gemini_file = active && (raw.is_none() || old.created_gemini_file);
-    next.created_exclude = active && (exclude.is_none() || old.created_exclude);
+    next.created_gemini_file =
+        active && (next.created_gemini_file || raw.is_none() || old.created_gemini_file);
+    next.created_exclude =
+        active && (next.created_exclude || exclude.is_none() || old.created_exclude);
     if !active {
         next.gemini_config = None
     }
     if next.tracked_antigravity_excludes == old.tracked_antigravity_excludes {
         return Ok(raw.map(Vec::from));
     }
-    let array = format!("[{}]", kept.join(","));
+    // Work backwards so offsets into the borrowed raw array remain valid.
+    for span in ranges.into_iter().rev() {
+        let prefix = array[..span.start].trim_end();
+        if prefix.ends_with(',') {
+            array.replace_range(prefix.len() - 1..span.end, "");
+        } else {
+            let tail = array[span.end..].trim_start();
+            let end = if tail.starts_with(',') {
+                array.len() - tail.len() + 1
+            } else {
+                span.end
+            };
+            array.replace_range(span.start..end, "");
+        }
+    }
+    for value in added {
+        if kept != 0 {
+            array.insert(array.len() - 1, ',');
+        }
+        array.insert_str(array.len() - 1, &value);
+        kept += 1;
+    }
     let mut text = std::str::from_utf8(bytes)
         .map_err(|_| Error::UnsupportedTargetShape)?
         .to_owned();
@@ -218,7 +248,7 @@ pub(crate) fn exclusions(
         let start = v.get().as_ptr() as usize - bytes.as_ptr() as usize;
         let end = start + v.get().len();
         if old.created_exclude
-            && kept.is_empty()
+            && kept == 0
             && text[..start].ends_with("\"exclude\":")
             && text[end..].trim_start().starts_with('}')
         {

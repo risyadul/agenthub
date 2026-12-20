@@ -449,8 +449,9 @@ pub(crate) fn disables(
         result.replace_range(span, "")
     }
     let active = !next.tracked_codex_disables.is_empty();
-    next.created_codex_file = active && (raw.is_none() || old.created_codex_file);
-    next.codex_separator = active && old.codex_separator;
+    next.created_codex_file =
+        active && (next.created_codex_file || raw.is_none() || old.created_codex_file);
+    next.codex_separator = active && (old.codex_separator || next.codex_separator);
     if !active {
         next.codex_config = None;
         if old.codex_separator {

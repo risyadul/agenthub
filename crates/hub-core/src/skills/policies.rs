@@ -238,7 +238,7 @@ pub fn render(
         next.created_agents = codex && (!agents_exists || previous.created_agents);
         if codex && !has_mapping {
             yaml.insert_str(0, &format!("policy:{nl}"));
-        } else if codex && yaml.ends_with("policy:") {
+        } else if codex && block(&yaml, true)?.0 == yaml.len() && !yaml.ends_with('\n') {
             yaml.push_str(nl);
             next.added_newline = true;
         }

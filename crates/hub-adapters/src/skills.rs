@@ -136,6 +136,32 @@ fn manifests<'a>(old: &'a State, next: &'a State) -> Vec<(HarnessId, &'a Path, R
     result
 }
 
+fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), Error> {
+    for (id, names, dir) in [
+        (Codex, &next.tracked_codex_disables, ".agents/skills"),
+        (
+            Antigravity,
+            &next.tracked_antigravity_excludes,
+            ".gemini/config/skills",
+        ),
+        (Codex, &next.tracked_antigravity_excludes, ".agents/skills"),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let root = harness_path(paths, dir)?;
+        for name in names {
+            let path = root.join(name);
+            if let Some(link) = old.links.get(&id).and_then(|links| links.get(name)) {
+                link.verify(&path)?;
+            } else {
+                skills::linker::absent(&path)?
+            }
+        }
+    }
+    Ok(())
+}
+
 fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) -> Result<(), Error> {
     validate(paths, old)?;
     validate(paths, &plan.after)?;
@@ -145,6 +171,7 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
             plan.diff.push(format!("~ {} skill exclusions", id.name()));
         }
     }
+    check_exclusions(paths, old, &plan.after)?;
     plan.check(old, rollback)
 }
 
@@ -251,6 +278,7 @@ pub fn apply(
     guard_mounts(paths)?;
     validate(paths, old)?;
     validate(paths, &plan.after)?;
+    check_exclusions(paths, old, &plan.after)?;
     for (id, path, render) in manifests(old, &plan.after) {
         let patch = |raw: Option<&[u8]>| -> Result<Option<Vec<u8>>, Error> {
             if config_path(paths, id)? != path {

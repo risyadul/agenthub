@@ -114,6 +114,12 @@ impl<'a> Session<'a> {
                 .map(|id| id.as_str().ok_or(Error::InvalidServer))
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        if enabled
+            .iter()
+            .any(|name| !ADAPTERS.iter().any(|a| a.id().name() == *name))
+        {
+            return Err(Error::InvalidServer);
+        }
         let mut plans = vec![];
         let mut used = BTreeSet::new();
         let mut routes = BTreeMap::<String, Vec<String>>::new();
