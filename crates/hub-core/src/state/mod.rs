@@ -55,6 +55,10 @@ pub struct Ownership {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Ledger {
+    #[serde(default, skip_serializing_if = "crate::skills::State::empty")]
+    pub skills: crate::skills::State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_skills: Option<crate::skills::Pending>,
     pub targets: BTreeMap<PathBuf, Ownership>,
     pub active: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +227,8 @@ fn touched_names<E>(
 
 #[derive(Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<crate::skills::Change>,
     pub tx_id: String,
     pub created_at: u64,
     pub files: Vec<FilePatch>,
@@ -236,6 +242,7 @@ impl Journal {
         let nonce = getrandom::u64().map_err(|_| Error::InvalidState)?;
         let tx_id = format!("{:020}-{nonce:016x}", now.as_nanos());
         let mut result = Self {
+            skills: None,
             tx_id,
             created_at: now.as_secs(),
             files,
@@ -251,6 +258,9 @@ impl Journal {
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
+        if self.skills.is_some() && !self.files.is_empty() {
+            return Err(Error::InvalidState);
+        }
         for file in &self.files {
             validate_target(&file.path, file.harness, &file.before, &file.after)?;
             for (server, edit) in &file.edits {

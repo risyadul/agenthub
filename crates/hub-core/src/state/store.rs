@@ -63,6 +63,8 @@ struct JournalHeader<F> {
     tx_id: String,
     created_at: u64,
     files: F,
+    #[serde(default)]
+    skills: Option<crate::skills::Change>,
 }
 
 #[derive(Deserialize)]
@@ -357,7 +359,7 @@ impl<'a> Store<'a> {
         patch: &FilePatch,
         mutable: &[&str],
     ) -> Result<(), Error> {
-        if self.ledger.pending.is_some() {
+        if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
         let mut after = patch.after.clone();
@@ -522,6 +524,60 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    pub fn begin_skills(&mut self, journal: &Journal, rollback: bool) -> Result<(), Error> {
+        if self.ledger.pending.is_some()
+            || self.ledger.pending_skills.is_some()
+            || self.ledger.active.contains(&journal.tx_id) != rollback
+        {
+            return Err(Error::InvalidState);
+        }
+        let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
+        if self.ledger.skills
+            != *(if rollback {
+                &change.after
+            } else {
+                &change.before
+            })
+        {
+            return Err(Error::StaleTransaction);
+        }
+        self.ledger.pending_skills = Some(crate::skills::Pending {
+            tx_id: journal.tx_id.clone(),
+            rollback,
+        });
+        self.save()
+    }
+
+    pub fn finish_skills(&mut self, tx: &str, applied: bool) -> Result<(), Error> {
+        let pending = self
+            .ledger
+            .pending_skills
+            .take()
+            .filter(|p| p.tx_id == tx)
+            .ok_or(Error::UnknownTransaction)?;
+        let change = self.journal(tx)?.skills.ok_or(Error::InvalidState)?;
+        if pending.rollback != self.ledger.active.contains(&tx.to_owned())
+            || self.ledger.skills
+                != *(if pending.rollback {
+                    &change.after
+                } else {
+                    &change.before
+                })
+        {
+            return Err(Error::InvalidState);
+        }
+        if applied {
+            if pending.rollback {
+                self.ledger.active.retain(|id| id != tx);
+                self.ledger.skills = change.before;
+            } else {
+                self.ledger.active.push(tx.to_owned());
+                self.ledger.skills = change.after;
+            }
+        }
+        self.save()
+    }
+
     pub fn record(&self, journal: &Journal) -> Result<(), Error> {
         self.write_journal(&journal.tx_id, &encode_journal(journal)?)
     }
@@ -626,7 +682,7 @@ impl<'a> Store<'a> {
         retention: Retention,
         mut remove_secrets: impl FnMut(&str) -> Result<(), Error>,
     ) -> Result<usize, Error> {
-        if self.ledger.pending.is_some() {
+        if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
         let Some((dir, parent)) = self.retention_directory()? else {
@@ -639,14 +695,20 @@ impl<'a> Store<'a> {
             };
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
-            let created = header::<Vec<IgnoredAny>>(&file, tx)?.created_at;
+            let info = header::<Vec<IgnoredAny>>(&file, tx)?;
             let modified = file
                 .metadata()?
                 .modified()?
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            journals.push((created.min(modified), tx.to_owned(), name, id));
+            journals.push((
+                info.created_at.min(modified),
+                tx.to_owned(),
+                name,
+                id,
+                info.skills,
+            ));
         }
         // A crash between journal creation and begin, or between ledger
         // cleanup and unlink, must never evict a usable inverse.
@@ -662,7 +724,7 @@ impl<'a> Store<'a> {
             .map_err(|_| Error::InvalidState)?
             .as_secs();
         let mut count = 0;
-        for (index, (stamp, tx, name, id)) in journals.into_iter().enumerate() {
+        for (index, (stamp, tx, name, id, skills)) in journals.into_iter().enumerate() {
             if index < retention.count && now.saturating_sub(stamp) <= retention.age.as_secs() {
                 continue;
             }
@@ -675,6 +737,18 @@ impl<'a> Store<'a> {
                 self.save()?;
             }
             remove_secrets(&tx)?;
+            if let Some(change) = skills {
+                for (id, links) in change.before.links {
+                    for (name, link) in links {
+                        if let crate::skills::linker::Tier::ManagedCopy { hash } = link.tier {
+                            let path = crate::skills::backup(self.paths, &tx, id, &name)?;
+                            if path.try_exists()? {
+                                crate::skills::linker::remove_copy(&path, &hash)?
+                            }
+                        }
+                    }
+                }
+            }
             parent.verify(&dir)?;
             if !parent.remove(&name, id)? {
                 return Err(Error::PathChanged);

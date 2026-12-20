@@ -1,5 +1,6 @@
 //! Pure reconciliation over adapter-normalized entries. Plans may hold
 //! untrusted on-disk data. Only expose the redacted preview to callers.
+pub mod skills;
 use crate::{
     config::validate_id,
     redact,
