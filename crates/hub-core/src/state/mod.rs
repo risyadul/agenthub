@@ -65,10 +65,31 @@ pub struct Pending {
 }
 
 /// Backup URIs have a different namespace from user-authored SecretUri.
-/// Reserved until the backup provider can validate and resolve these.
+/// Bind each reference to a single transaction, harness and server.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BackupSecretUri(String);
+
+impl BackupSecretUri {
+    pub fn new(tx: &str, harness: HarnessId, server: &str, key: &str) -> Result<Self, Error> {
+        for part in [tx, server, key] {
+            crate::config::validate_id(part)?;
+        }
+        Ok(Self(format!(
+            "secret://backup/{tx}/{}/{server}/{key}",
+            harness.name()
+        )))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn matches(&self, tx: &str, harness: HarnessId, server: &str) -> bool {
+        let Some((_, key)) = self.0.rsplit_once('/') else {
+            return false;
+        };
+        Self::new(tx, harness, server, key).is_ok_and(|expected| expected.0 == self.0)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Edit {
@@ -119,10 +140,13 @@ impl Journal {
 
     pub(super) fn validate(&self) -> Result<(), Error> {
         for file in &self.files {
-            for edit in file.edits.values() {
+            for (server, edit) in &file.edits {
                 // Block accidental serialization on either side, including
                 // externally modified managed entries and deletions.
-                if !edit.secret_refs.is_empty()
+                if edit
+                    .secret_refs
+                    .iter()
+                    .any(|uri| !uri.matches(&self.tx_id, file.harness, server))
                     || edit
                         .previous
                         .iter()

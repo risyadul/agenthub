@@ -208,6 +208,11 @@ impl Target<'_> {
         let mut after = self.ownership.clone();
         let mut edits = BTreeMap::new();
         for (key, edit) in &patch.edits {
+            // A later backup provider must resolve references or generate
+            // safe placeholders before the inverse can be applied.
+            if !edit.secret_refs.is_empty() {
+                return Err(Error::UnsafeJournal);
+            }
             let live = self.entries.get(key);
             if after.keys.get(key) != patch.after.keys.get(key)
                 || (edit.new.is_none() && live.is_some())

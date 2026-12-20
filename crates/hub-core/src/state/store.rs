@@ -281,6 +281,42 @@ mod tests {
     }
 
     #[test]
+    fn journal_references_cannot_cross_transactions_or_servers() {
+        use crate::state::{BackupSecretUri, Edit, HarnessId, Ownership};
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let store = Store::open(&paths).unwrap();
+        let mut journal = Journal::new(vec![]).unwrap();
+        let uri = BackupSecretUri::new(&journal.tx_id, HarnessId::Claude, "demo", "KEY").unwrap();
+        let edit = Edit {
+            previous: None,
+            new: None,
+            secret_refs: vec![uri],
+        };
+        journal.files.push(FilePatch {
+            harness: HarnessId::Claude,
+            path: temp.path().join(".claude.json"),
+            edits: [("demo".into(), edit)].into(),
+            before: Ownership::default(),
+            after: Ownership::default(),
+        });
+        store.record(&journal).unwrap();
+        let mut read = store.journal(&journal.tx_id).unwrap();
+        let reference = &read.files[0].edits["demo"].secret_refs[0];
+        assert_eq!(
+            reference.as_str(),
+            format!("secret://backup/{}/claude/demo/KEY", journal.tx_id)
+        );
+        read.tx_id = "other".into();
+        assert!(matches!(store.record(&read), Err(Error::UnsafeJournal)));
+        let mut patch = journal.files.pop().unwrap();
+        let edit = patch.edits.remove("demo").unwrap();
+        patch.edits.insert("other".into(), edit);
+        journal.files.push(patch);
+        assert!(matches!(store.record(&journal), Err(Error::UnsafeJournal)));
+    }
+
+    #[test]
     fn expires_by_count_and_age() {
         let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
