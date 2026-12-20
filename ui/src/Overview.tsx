@@ -50,16 +50,30 @@ export function Dashboard({
   data,
   dark,
   toggle,
-  refresh,
+  loadInventory,
 }: {
   data: Overview
   dark: boolean
   toggle: () => void
-  refresh: () => Promise<void>
+  loadInventory: (afterEject?: boolean) => Promise<boolean>
 }) {
   const [view, setView] = useState('Overview')
   const [version, reload] = useState(0)
   const [eject, openEject] = useState(false)
+  const [stale, setStale] = useState(false)
+  const refreshOnClose = useRef(false)
+  async function refresh() {
+    if (await loadInventory()) setStale(false)
+  }
+  async function refreshAfterEject() {
+    const success = await loadInventory(true)
+    setStale(!success)
+    // A retry must only read the overview. Defer reloading the view
+    // behind the modal until dismissal if the first refresh failed.
+    if (!success) refreshOnClose.current = true
+    else if (!refreshOnClose.current) reload((v) => v + 1)
+    return success
+  }
   function navigate(name: string) {
     if (name === 'Eject') {
       openEject(true)
@@ -185,6 +199,9 @@ export function Dashboard({
             </Button>
           </div>
         </div>
+        {stale && !eject && (
+          <p role="alert">Inventory may be out of date. Use Refresh to reload it.</p>
+        )}
         {view === 'MCP' ? (
           <McpView key={version} refresh={refresh} />
         ) : view === 'Skills' ? (
@@ -308,11 +325,14 @@ export function Dashboard({
       </main>
       {eject && (
         <EjectDialog
-          close={() => openEject(false)}
-          refresh={async () => {
-            await refresh()
-            reload((v) => v + 1)
+          close={() => {
+            openEject(false)
+            if (refreshOnClose.current) {
+              refreshOnClose.current = false
+              reload((v) => v + 1)
+            }
           }}
+          refresh={refreshAfterEject}
         />
       )}
       <dialog ref={dialog} className="popup" aria-labelledby="title">

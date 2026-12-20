@@ -29,7 +29,7 @@ function App() {
     unregister.current = undefined
   }
 
-  async function load(code?: string | null) {
+  async function load(code?: string | null, afterEject = false) {
     setBusy(true)
     setMessage('')
     try {
@@ -41,8 +41,17 @@ function App() {
           setData(undefined)
         })
         setData(await overview())
+        return true
+      } else if (afterEject) {
+        disconnect()
+        setData(undefined)
+        setMessage('Disconnected. Run agenthub ui to reconnect.')
       }
+      return false
     } catch (error) {
+      // A recoverable inventory error must not unmount the committed
+      // result. Expired sessions still take the reconnect path below.
+      if (afterEject && hasSession()) return false
       if (!hasSession()) disconnect()
       setData(undefined)
       setMessage(
@@ -52,6 +61,7 @@ function App() {
             ? 'Could not read the configuration. Run agenthub doctor, then try again.'
             : 'The code is invalid or expired. Request a fresh code.',
       )
+      return false
     } finally {
       setBusy(false)
     }
@@ -66,7 +76,7 @@ function App() {
         data={data}
         dark={dark}
         toggle={() => setDark(!dark)}
-        refresh={() => load()}
+        loadInventory={(afterEject) => load(undefined, afterEject)}
       />
     )
   return (

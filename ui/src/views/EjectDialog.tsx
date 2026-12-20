@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { FileOutput, Unplug, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { api, StoreBusy } from '../api/client'
+import { api, hasSession, StoreBusy } from '../api/client'
 import type { Review } from '../api/generated'
-import { failure, HarnessName, type Props } from './shared'
+import { failure, HarnessName } from './shared'
 import { Diff, Result, usePreview } from './review'
 
 const policies = [
@@ -20,7 +20,13 @@ const policies = [
     'Copy stored values to restricted harness files. Antigravity inherits matching environment variables.',
   ],
 ]
-export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
+export function EjectDialog({
+  close,
+  refresh,
+}: {
+  close: () => void
+  refresh: () => Promise<boolean>
+}) {
   const modal = useRef<HTMLDialogElement>(null)
   const [server, scope] = useState('')
   const [policy, choose] = useState('env-placeholders')
@@ -28,6 +34,7 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
   const [ok, confirm] = useState(false)
   const [done, finish] = useState<Review>()
   const [message, notify] = useState('')
+  const [stale, setStale] = useState(false)
   const [busy, lock] = useState(false)
   const options = { server: server || undefined, secrets_policy: policy, copy_skills: copy }
   const { data, current, status, reload } = usePreview('eject', { ...options, dry_run: true })
@@ -39,22 +46,30 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
     confirm(false)
     notify('')
   }
-  async function eject() {
+  async function showResult(result: Review) {
     lock(true)
     try {
-      const result = await api<Review>('eject', 'POST', {
+      setStale(!(await refresh()))
+    } finally {
+      finish(result)
+      modal.current?.scrollTo(0, 0)
+      lock(false)
+    }
+  }
+  async function eject() {
+    lock(true)
+    let result: Review
+    try {
+      result = await api<Review>('eject', 'POST', {
         ...options,
         dry_run: false,
         revision: current?.revision,
         confirmed: true,
         confirm_plaintext: plain && ok,
       })
-      // Finish the inventory read before another operation can start.
-      await refresh()
-      finish(result)
-      modal.current?.scrollTo(0, 0)
     } catch (e) {
-      if (e instanceof StoreBusy) {
+      if (!hasSession()) await refresh()
+      else if (e instanceof StoreBusy) {
         scope('')
         choose('env-placeholders')
         toggle(false)
@@ -62,9 +77,10 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
       }
       notify(failure(e))
       confirm(false)
-    } finally {
       lock(false)
+      return
     }
+    await showResult(result)
   }
   return (
     <dialog
@@ -91,7 +107,21 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
         </Button>
       </div>
       {done ? (
-        <Result data={done} title="Eject complete" />
+        <div className="stack">
+          <Result data={done} title="Eject complete" />
+          {stale && (
+            <>
+              <p role="alert">Eject succeeded, but the inventory could not be refreshed.</p>
+              <Button
+                className="secondary justify-self-start"
+                disabled={busy}
+                onClick={() => void showResult(done)}
+              >
+                Retry inventory refresh
+              </Button>
+            </>
+          )}
+        </div>
       ) : !data ? (
         status
       ) : !data.servers.length && !data.managed_skills && !data.unverified_aliases ? (
