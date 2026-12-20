@@ -67,7 +67,7 @@ fn roots(paths: &HostPaths) -> Result<Vec<Root>, Error> {
         home.to_owned()
     }
     .join("skills");
-    skills::direct(&codex)?;
+    let codex = skills::canonical_direct(&codex)?;
     if !roots.iter().any(|(_, _, r)| r == &codex) {
         roots.push(("codex", None, paths.harness_destination(&codex)?));
     }
@@ -143,16 +143,11 @@ impl Skills {
                         let dest = dir.read_link(&leaf)?;
                         dir.check(&leaf, entry)?;
                         let relative = !dest.is_absolute();
-                        let dest = root.join(dest);
-                        if dest
-                            .components()
-                            .any(|p| matches!(p, std::path::Component::ParentDir))
-                            || skills::direct(&dest).is_err()
-                        {
+                        let Ok(dest) = skills::canonical_direct(&root.join(dest)) else {
                             plan.notices
                                 .push(format!("{label} {name} unsafe link skipped"));
                             continue;
-                        }
+                        };
                         if !dest.try_exists()? {
                             plan.review.observe(
                                 &serde_json::to_vec(&entry).map_err(|_| Error::InvalidSkill)?,
