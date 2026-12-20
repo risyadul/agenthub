@@ -60,7 +60,17 @@ static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
 
-fn sensitive_word(token: &str) -> bool {
+fn sensitive_word(input: &str, word: regex::Match<'_>) -> bool {
+    let token = word.as_str();
+    // WORD consumes the separator as possible base64 padding. Only treat
+    // it as a separator when a value actually starts after the option.
+    if token
+        .strip_suffix('=')
+        .is_some_and(|name| LONG_OPTION.is_match(name))
+        && input[word.end()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        return false;
+    }
     opaque(token)
         || PREFIXES
             .iter()
@@ -69,7 +79,7 @@ fn sensitive_word(token: &str) -> bool {
 
 fn sensitive_segment(segment: &str) -> bool {
     WORD.find_iter(segment)
-        .any(|word| sensitive_word(word.as_str()))
+        .any(|word| sensitive_word(segment, word))
 }
 
 fn sensitive_path(path: &str) -> bool {
@@ -204,7 +214,7 @@ fn url(input: &str) -> String {
 fn words(input: &str) -> String {
     WORD.replace_all(input, |m: &Captures<'_>| {
         let token = &m[0];
-        if sensitive_word(token) {
+        if sensitive_word(input, m.get(0).unwrap()) {
             MASK.to_owned()
         } else {
             token.to_owned()

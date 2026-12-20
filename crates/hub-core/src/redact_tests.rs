@@ -325,3 +325,14 @@ fn adopt_r1_block_001_single_dash_values() {
         assert!(!safe_inline(flag, true));
     }
 }
+
+#[test]
+fn r1_block_004_long_option_separator_needs_a_value() {
+    for arg in ["--abc2_defghijkl_mnopqs=", "--abc2_defghijkl_mnopqs=="] {
+        assert!(!super::safe_inline(arg, true));
+        assert!(text(arg) != arg);
+    }
+    let assigned = "--abc2_defghijkl_mnopqs=4096";
+    assert!(super::safe_inline(assigned, true));
+    assert_eq!(text(assigned), assigned);
+}
