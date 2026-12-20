@@ -94,7 +94,7 @@ fn typescript_bindings() {
 
 use hub_core::{eject::Policy, state::HarnessId};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Decision {
     pub harness: HarnessId,
@@ -105,6 +105,7 @@ pub struct Decision {
 pub enum Operation {
     Sync {
         dry: bool,
+        revision: Option<String>,
         decisions: Vec<Decision>,
     },
     Rollback {
@@ -113,6 +114,7 @@ pub enum Operation {
     },
     Eject {
         dry: bool,
+        revision: Option<String>,
         server: Option<String>,
         policy: Policy,
         copy: bool,
@@ -122,6 +124,8 @@ pub enum Operation {
 #[derive(Default, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Review {
+    pub revision: String,
+    pub handles: std::collections::BTreeMap<String, String>,
     pub harnesses: Vec<Changes>,
     pub skills: Vec<String>,
     pub notices: Vec<String>,

@@ -100,9 +100,19 @@ fn history(paths: &HostPaths, store: &mut Store<'_>, report: &mut Review) -> Res
     Ok(())
 }
 
-fn inventory(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
+fn label(report: &mut Review, name: &str) -> String {
+    if redact::text(name) == name {
+        return name.into();
+    }
+    let handle = revision::handle(&name.to_ascii_lowercase());
+    let label = format!("{} #{}", redact::MASK, &handle[1..11]);
+    report.handles.insert(label.clone(), handle);
+    label
+}
+
+fn inventory(store: &Store<'_>, report: &mut Review) -> Result<BTreeMap<String, String>, Error> {
     let snapshot = store.applied_snapshot()?;
-    let mut names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     for owner in store.ledger.targets.values() {
         if owner.keys.is_empty() {
             continue;
@@ -115,12 +125,16 @@ fn inventory(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
             }
             let name = hub_core::eject::logical_name(owner, key);
             validate_id(name)?;
-            names.insert(redact::text(name));
+            let display = label(report, name);
+            names.insert(
+                report.handles.get(&display).cloned().unwrap_or(display),
+                name.to_owned(),
+            );
         }
     }
-    report.servers = names.into_iter().collect();
+    report.servers = names.values().map(|name| label(report, name)).collect();
     report.managed_skills = !store.ledger.skills.empty();
-    Ok(())
+    Ok(names)
 }
 
 pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Review, Error> {
@@ -164,18 +178,21 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
         }
         Operation::Eject {
             dry,
+            revision,
             server,
             policy,
             copy,
         } => {
             if let Some(store) = store {
-                inventory(&store, &mut report)?;
-                if let Some(name) = &server {
-                    validate_id(name)?;
-                    if !report.servers.contains(name) {
-                        return Err(Error::NotSynced);
-                    }
-                }
+                let mut version = revision::Version::new(paths, Some(&store), false)?;
+                version.add(server.as_deref().unwrap_or("").as_bytes());
+                version.add(&[copy as u8, policy as u8]);
+                version.eject(paths, &store, copy, policy)?;
+                report.revision = version.finish(revision, dry)?;
+                let names = inventory(&store, &mut report)?;
+                let server = server
+                    .map(|id| names.get(&id).cloned().ok_or(Error::NotSynced))
+                    .transpose()?;
                 let result = eject::execute(
                     paths,
                     store,
@@ -202,10 +219,18 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                 return Err(Error::NotSynced);
             }
         }
-        Operation::Sync { dry, decisions } => {
+        Operation::Sync {
+            dry,
+            decisions,
+            revision,
+        } => {
+            let mut version = revision::Version::new(paths, store.as_ref(), true)?;
+            version.add(&serde_json::to_vec(&decisions).map_err(|_| Error::InvalidCollision)?);
             let mut choices = Choices::new();
             for d in decisions {
-                validate_id(&d.server)?;
+                if !d.server.starts_with('@') {
+                    validate_id(&d.server)?;
+                }
                 if choices
                     .entry(d.harness)
                     .or_default()
@@ -226,9 +251,21 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
             let plans = Session::scoped_plans(paths, store.as_mut(), &BTreeMap::new(), &choices)?;
             for (session, plan) in &plans {
                 let mut row = summary(session, &plan.patch, !dry);
+                version.add(session.raw.as_deref().unwrap_or_default());
+                version.add(&serde_json::to_vec(&plan.patch).map_err(|_| Error::InvalidState)?);
+                version
+                    .add(&serde_json::to_vec(&session.snapshot).map_err(|_| Error::InvalidState)?);
                 let names = DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
                 for collision in &plan.collisions {
-                    let source = names.collision(collision).source.to_owned();
+                    let display = names.collision(collision).source;
+                    let source = if display.starts_with(redact::MASK) {
+                        let handle = revision::handle(&collision.source_key());
+                        let label = format!("{} #{}", redact::MASK, &handle[1..11]);
+                        report.handles.insert(label.clone(), handle);
+                        label
+                    } else {
+                        display.to_owned()
+                    };
                     if !row.collisions.contains(&source) {
                         row.collisions.push(source)
                     }
@@ -247,22 +284,27 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                 }
                 report.harnesses.push(row);
             }
-            if dry {
-                let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
-                let empty = Default::default();
-                let skills = match hub_adapters::skills::plan(
-                    paths,
-                    store.as_ref().map_or(&empty, |s| &s.ledger.skills),
-                    &enabled,
-                ) {
-                    Ok(plan) => plan,
-                    Err(Error::SkillConflict | Error::InvalidSkill) => {
-                        report.blocked = true;
-                        report.notices.push("Sync blocked by a standalone or changed skill. Keep the directory intact and use rollback to restore a managed copy.".into());
-                        return Ok(report);
+            let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
+            let empty = Default::default();
+            let skills = match hub_adapters::skills::plan(
+                paths,
+                store.as_ref().map_or(&empty, |s| &s.ledger.skills),
+                &enabled,
+            ) {
+                Ok(plan) => plan,
+                Err(Error::SkillConflict | Error::InvalidSkill) => {
+                    if !dry {
+                        return Err(Error::ConcurrentWrite);
                     }
-                    Err(err) => return Err(err),
-                };
+                    report.blocked = true;
+                    report.notices.push("Sync blocked by a standalone or changed skill. Keep the directory intact and use rollback to restore a managed copy.".into());
+                    return Ok(report);
+                }
+                Err(err) => return Err(err),
+            };
+            version.skills(&skills.after)?;
+            report.revision = version.finish(revision, dry)?;
+            if dry {
                 report.skills = skills.diff.iter().map(|s| redact::text(s)).collect();
                 report
                     .notices
@@ -271,6 +313,7 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                 paths,
                 store.ok_or(Error::InvalidState)?,
                 plans,
+                skills,
                 false,
                 &mut report,
             )? != 0
@@ -309,6 +352,7 @@ mod tests {
     fn sync(dry: bool, choice: Option<&str>) -> Operation {
         Operation::Sync {
             dry,
+            revision: None,
             decisions: choice
                 .into_iter()
                 .map(|resolution| Decision {
@@ -321,6 +365,7 @@ mod tests {
     }
     fn eject(dry: bool) -> Operation {
         Operation::Eject {
+            revision: None,
             server: None,
             policy: Policy::Environment,
             copy: false,
@@ -386,7 +431,11 @@ mod tests {
             if choice == "takeover" {
                 assert!(diff.contains(redact::MASK));
             }
-            let result = dashboard(&paths, sync(false, Some(choice))).unwrap();
+            let mut op = sync(false, Some(choice));
+            if let Operation::Sync { revision, .. } = &mut op {
+                *revision = Some(preview.revision.clone());
+            }
+            let result = dashboard(&paths, op).unwrap();
             assert_eq!(result.transactions.len(), 1);
             assert_eq!(result.harnesses[0].restart.is_some(), choice != "exclude");
             let review = dashboard(&paths, sync(true, None)).unwrap();

@@ -13,6 +13,7 @@ struct Eject {
     copy_skills: bool,
     #[serde(default)]
     confirmed: bool,
+    revision: Option<String>,
     #[serde(default)]
     confirm_plaintext: bool,
 }
@@ -34,6 +35,7 @@ pub(super) async fn run(State(app): State<App>, body: Bytes) -> Reply {
         app,
         crate::dto::Operation::Eject {
             dry: input.dry_run,
+            revision: input.revision,
             server: input.server,
             copy: input.copy_skills,
             policy,

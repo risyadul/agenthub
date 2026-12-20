@@ -4,6 +4,7 @@ pub mod eject;
 pub mod init;
 mod mcp_headers;
 mod review;
+mod revision;
 pub mod rollback;
 mod run_mcp;
 pub mod runtime;
@@ -258,13 +259,17 @@ impl<'a> Session<'a> {
                 let baseline = adapter
                     .target(session.path.clone(), &session.entries, &session.ownership)
                     .sync(desired.clone(), &BTreeMap::new())?;
-                if local
-                    .keys()
-                    .any(|key| !baseline.collisions.iter().any(|c| c.source_key() == *key))
-                {
-                    return Err(Error::InvalidCollision);
+                for (selector, decision) in local {
+                    let id = baseline
+                        .collisions
+                        .iter()
+                        .map(|c| c.source_key())
+                        .find(|name| name == selector || revision::handle(name) == *selector)
+                        .ok_or(Error::InvalidCollision)?;
+                    if selected.insert(id, decision.clone()).is_some() {
+                        return Err(Error::InvalidCollision);
+                    }
                 }
-                selected.clone_from(local);
             }
             let mut native = Entries::new();
             let exe = std::env::current_exe()?;

@@ -77,7 +77,22 @@ async fn editor_authorization_and_busy_lock_matrix() {
             .insert("origin", "https://other.invalid".parse().unwrap());
         check(&app, malformed, 403).await;
         if method != "GET" {
-            check(&app, req(method, path, json!("x".repeat(4097))), 413).await;
+            check(
+                &app,
+                req(
+                    method,
+                    path,
+                    json!(
+                        "x".repeat(if matches!(path, "sync/preview" | "sync/apply") {
+                            128 * 1024 + 1
+                        } else {
+                            4097
+                        })
+                    ),
+                ),
+                413,
+            )
+            .await;
             assert!(check(
                 &app,
                 req(method, path, json!({"fixture-private-value":true})),

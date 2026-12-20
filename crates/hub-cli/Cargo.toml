@@ -11,6 +11,8 @@ name = "agenthub"
 path = "src/main.rs"
 
 [dependencies]
+sha2.workspace = true
+getrandom.workspace = true
 hub-secrets = { path = "../hub-secrets" }
 clap = "4"
 hub-core = { path = "../hub-core" }

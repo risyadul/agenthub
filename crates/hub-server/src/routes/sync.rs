@@ -8,6 +8,7 @@ use serde::Deserialize;
 struct Sync {
     #[serde(default)]
     confirmed: bool,
+    revision: Option<String>,
     #[serde(default)]
     resolutions: Vec<Decision>,
 }
@@ -28,6 +29,7 @@ async fn sync(app: App, body: Bytes, dry: bool) -> Reply {
         app,
         Operation::Sync {
             dry,
+            revision: input.revision,
             decisions: input.resolutions,
         },
     )

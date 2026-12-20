@@ -44,18 +44,19 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
     let plans = Session::plans(paths, &mut store, &choices)?;
-    execute(paths, store, plans, dry, &mut Default::default())
+    let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
+    let skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
+    execute(paths, store, plans, skills, dry, &mut Default::default())
 }
 
 pub(super) fn execute(
     paths: &HostPaths,
     mut store: Store<'_>,
     plans: Vec<(Session<'_>, hub_core::planner::Plan)>,
+    mut skills: hub_core::planner::skills::Plan,
     dry: bool,
     report: &mut hub_server::dto::Review,
 ) -> Result<u8, Error> {
-    let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
-    let mut skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
     for notice in &skills.notices {
         eprintln!("{notice}")
     }
