@@ -268,3 +268,5 @@ async fn reuse_retries_against_new_generation_and_launches_private_file() {
     app.auth.lock().unwrap().pending.clear();
     assert!(!requesting());
 }
+
+mod editor;

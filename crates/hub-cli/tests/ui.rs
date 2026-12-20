@@ -21,7 +21,7 @@ fn request(host: &str, method: &str, path: &str, bearer: &str, body: &str) -> Va
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(socket, "{method} /api/v1/{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    write!(socket, "{method} /api/v1/{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nX-AgentHub-CSRF: 1\r\nContent-Type: application/json\r\nAuthorization: Bearer {bearer}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -34,34 +34,7 @@ fn request(host: &str, method: &str, path: &str, bearer: &str, body: &str) -> Va
 fn reuse_and_unmanaged_secrets_never_reach_either_read_endpoint() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_agenthub"));
-    for key in [
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-    ] {
-        cli.env(key, root.join(key));
-    }
-    cli.env("USERPROFILE", root)
-        .env("HOME", root)
-        .env("CODEX_HOME", root.join(".codex"));
-    cli.args([
-        "--data-dir",
-        root.join("data").to_str().unwrap(),
-        "ui",
-        "--no-open",
-    ])
-    .stdout(Stdio::piped());
-    let config = root.join(if cfg!(windows) {
-        "APPDATA/agenthub/config"
-    } else if cfg!(target_os = "macos") {
-        ".config/agenthub"
-    } else {
-        "XDG_CONFIG_HOME/agenthub"
-    });
+    let (mut cli, config) = launch(root);
     fs::create_dir_all(&config).unwrap();
     fs::write(
         config.join("hub.toml"),
@@ -106,4 +79,121 @@ fn reuse_and_unmanaged_secrets_never_reach_either_read_endpoint() {
         assert!(request(host, "GET", "doctor", token, "")["clean"].is_boolean());
     }
     assert_eq!(fs::read_to_string(root.join(".claude.json")).unwrap(), raw);
+}
+
+fn launch(root: &std::path::Path) -> (Command, std::path::PathBuf) {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_agenthub"));
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ] {
+        cli.env(key, root.join(key));
+    }
+    cli.env("USERPROFILE", root)
+        .env("HOME", root)
+        .env("CODEX_HOME", root.join(".codex"));
+    cli.args([
+        "--data-dir",
+        root.join("data").to_str().unwrap(),
+        "ui",
+        "--no-open",
+    ])
+    .stdout(Stdio::piped());
+    let config = root.join(if cfg!(windows) {
+        "APPDATA/agenthub/config"
+    } else if cfg!(target_os = "macos") {
+        ".config/agenthub"
+    } else {
+        "XDG_CONFIG_HOME/agenthub"
+    });
+
+    (cli, config)
+}
+
+#[test]
+fn first_run_preview_is_read_only_and_confirmation_uses_the_adoption_transaction() {
+    let home = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(home.path()).unwrap();
+    let (mut cli, config) = launch(&root);
+    let mut server = Server(cli.spawn().unwrap());
+    let mut lines = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let url = lines.next().unwrap().unwrap();
+    let host = url.strip_prefix("http://").unwrap().trim_end_matches('/');
+    let first = lines.next().unwrap().unwrap();
+    let nonce = first.split_whitespace().last().unwrap();
+    let session = request(
+        host,
+        "POST",
+        "auth/exchange",
+        "",
+        &serde_json::json!({"nonce":nonce}).to_string(),
+    );
+    let token = session["session_token"].as_str().unwrap();
+    let get = |route| request(host, "GET", route, token, "");
+    assert_eq!(get("overview")["initialized"], false);
+    assert_eq!(get("adopt")["servers"], serde_json::json!({}));
+    let data = root.join("data");
+    let before = fs::read_dir(&data).unwrap().count();
+    fs::write(root.join(".claude.json"),r#"{"mcpServers":{"shared":{"command":"example","env":{"API":"fixture-private-value"}},"inline":{"type":"http","url":"https://example.invalid/?key=fixture-private-value"},"remote":{"type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"fixture-private-value"}}}}"#).unwrap();
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(
+        root.join(".codex/config.toml"),
+        "[mcp_servers.shared]\ncommand='example'\n[mcp_servers.node_repl]\ncommand='managed'\n",
+    )
+    .unwrap();
+    for dir in [".agents", ".claude"] {
+        let path = root.join(dir).join("skills/demo");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("SKILL.md"),
+            format!("title\n{dir}\nfixture-private-value"),
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("missing"), root.join(".claude/skills/stale")).unwrap();
+    let preview = get("adopt");
+    assert_eq!(preview["servers"]["shared"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["servers"]["shared"][0]["bindings"][0], "API");
+    assert_eq!(
+        preview["servers"]["remote"][0]["bindings"][0],
+        "Authorization"
+    );
+    assert_eq!(preview["servers"]["inline"][0]["status"], "quarantined");
+    assert_eq!(preview["servers"]["node_repl"][0]["status"], "locked");
+    assert!(preview["skills"][0]["diffs"][0]
+        .as_str()
+        .unwrap()
+        .contains("@@ -2,1 +2,1 @@"));
+    assert_eq!(fs::read_dir(&data).unwrap().count(), before);
+    assert!(!config.exists() && !data.join("process.lock").exists());
+    let options = serde_json::json!({"confirmed":true,"choices":{"demo":"agents"},"cleanup":preview["dangling"]});
+    request(host, "POST", "adopt", token, &options.to_string());
+    assert!(fs::read_to_string(config.join("skills/demo/SKILL.md"))
+        .unwrap()
+        .contains(".agents"));
+    assert!(!root.join(".claude/skills/stale").is_symlink());
+    let secrets = data.join("secrets.json");
+    hub_core::permissions::assert_private_file(&secrets).unwrap();
+    assert!(fs::read_to_string(secrets)
+        .unwrap()
+        .contains("fixture-private-value"));
+    for file in fs::read_dir(data.join("backups")).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            assert!(!fs::read_to_string(path)
+                .unwrap()
+                .contains("fixture-private-value"))
+        }
+    }
+    assert!(!fs::read_to_string(config.join("mcp.toml"))
+        .unwrap()
+        .contains("fixture-private-value"));
+    for route in ["overview", "doctor", "adopt", "mcp", "skills"] {
+        get(route);
+    }
 }
