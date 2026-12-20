@@ -296,3 +296,6 @@ fn persisted_harness_binding_survives_removing_the_original_link() {
     assert_eq!(fs::read(shared).unwrap(), before);
     assert_eq!(fs::read(state).unwrap(), ledger);
 }
+
+#[path = "upgrade.rs"]
+mod upgrade;
