@@ -206,7 +206,7 @@ pub(crate) fn exclusions(
         .difference(&old.tracked_antigravity_excludes)
     {
         hub_core::skills::validate_name(name)?;
-        added.push(format!("\"{name}\""));
+        added.push(name);
     }
     let active = !next.tracked_antigravity_excludes.is_empty();
     next.created_gemini_file =
@@ -217,6 +217,7 @@ pub(crate) fn exclusions(
         next.gemini_config = None
     }
     if next.tracked_antigravity_excludes == old.tracked_antigravity_excludes {
+        next.gemini_slots.clone_from(&old.gemini_slots);
         return Ok(raw.map(Vec::from));
     }
     // Work backwards so offsets into the borrowed raw array remain valid.
@@ -234,12 +235,38 @@ pub(crate) fn exclusions(
             array.replace_range(span.start..end, "");
         }
     }
-    for value in added {
-        if kept != 0 {
-            array.insert(array.len() - 1, ',');
+    // An ordinal of zero owns the following comma. Later tokens own
+    // the preceding comma. Keep the unmanaged whitespace on its original side.
+    added.sort_by_key(|name| next.gemini_slots.get(*name).copied().unwrap_or(usize::MAX));
+    for name in added {
+        let slot = next
+            .gemini_slots
+            .get(name)
+            .copied()
+            .unwrap_or(kept)
+            .min(kept);
+        let value = format!("\"{name}\"");
+        if slot < kept {
+            let tokens: Vec<&RawValue> =
+                serde_json::from_str(&array).map_err(|_| Error::UnsupportedTargetShape)?;
+            let at = tokens[slot].get().as_ptr() as usize - array.as_ptr() as usize;
+            array.insert_str(at, &format!("{value},"));
+        } else {
+            if kept != 0 {
+                array.insert(array.len() - 1, ',');
+            }
+            array.insert_str(array.len() - 1, &value);
         }
-        array.insert_str(array.len() - 1, &value);
         kept += 1;
+    }
+    if active && next.gemini_slots.is_empty() {
+        let names: Vec<String> =
+            serde_json::from_str(&array).map_err(|_| Error::UnsupportedTargetShape)?;
+        for (index, name) in names.into_iter().enumerate() {
+            if next.tracked_antigravity_excludes.contains(&name) {
+                next.gemini_slots.insert(name, index);
+            }
+        }
     }
     let mut text = std::str::from_utf8(bytes)
         .map_err(|_| Error::UnsupportedTargetShape)?

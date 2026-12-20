@@ -462,18 +462,56 @@ pub(crate) fn disables(
             }
         }
     }
-    for name in next
+    // Replay removed blocks in their original order. Resolve positions via
+    // fresh CST spans so unrelated comments and strings never become syntax.
+    let mut insertions = next
         .tracked_codex_disables
         .difference(&old.tracked_codex_disables)
-    {
+        .collect::<Vec<_>>();
+    insertions.sort_by_key(|name| next.codex_slots.get(*name).copied().unwrap_or(usize::MAX));
+    for name in insertions {
         hub_core::skills::validate_name(name)?;
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push_str(nl);
-            next.codex_separator = true
+        let doc = document(Some(result.as_bytes()))?;
+        let rules = doc
+            .get("skills")
+            .and_then(|v| v.get("config"))
+            .and_then(Item::as_array_of_tables);
+        let at = next
+            .codex_slots
+            .get(name)
+            .and_then(|slot| rules?.get(*slot)?.span())
+            .map(|s| s.start);
+        if let Some(start) = at {
+            result.insert_str(start, &block(name));
+        } else {
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push_str(nl);
+                next.codex_separator = true
+            }
+            result.push_str(&block(name));
         }
-        result.push_str(&block(name));
     }
-    document(Some(result.as_bytes()))?;
+    let final_doc = document(Some(result.as_bytes()))?;
+    if next.codex_slots.is_empty() && active {
+        if next.tracked_codex_disables == old.tracked_codex_disables {
+            next.codex_slots.clone_from(&old.codex_slots);
+        } else {
+            let rules = final_doc
+                .get("skills")
+                .and_then(|v| v.get("config"))
+                .and_then(Item::as_array_of_tables)
+                .ok_or(Error::InvalidState)?;
+            for (index, rule) in rules.iter().enumerate() {
+                if let Some(name) = rule
+                    .get("name")
+                    .and_then(Item::as_str)
+                    .filter(|k| next.tracked_codex_disables.contains(*k))
+                {
+                    next.codex_slots.insert(name.into(), index);
+                }
+            }
+        }
+    }
     if result == text {
         return Ok(raw.map(Vec::from));
     }

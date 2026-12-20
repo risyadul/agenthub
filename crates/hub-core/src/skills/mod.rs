@@ -87,6 +87,12 @@ pub struct State {
     pub created_gemini_file: bool,
     pub created_codex_file: bool,
     pub codex_separator: bool,
+    // Only owned entries and their ordinal within the original sequence.
+    // No sibling keys, comments or arbitrary config bytes enter the journal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_slots: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gemini_slots: BTreeMap<String, usize>,
 }
 impl State {
     pub fn empty(&self) -> bool {

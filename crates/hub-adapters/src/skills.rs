@@ -171,6 +171,11 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
 pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
     let hub = config(paths)?;
     let sources = inventory(paths, &hub, enabled)?;
+    // A dangling source with an active overlay has no safe policy inverse.
+    // Reject before any harness (including MCP) can be committed.
+    if old.policies.keys().any(|name| !sources.contains_key(name)) {
+        return Err(Error::InvalidSkill);
+    }
     let mut plan = Plan::default();
     for (name, skill) in &sources {
         let mut fields = BTreeSet::new();
