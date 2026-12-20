@@ -412,7 +412,14 @@ impl<'a> Store<'a> {
     /// Use the same transaction for the runtime and the recovered ownership.
     pub fn applied_snapshot(&self) -> Result<Option<AppliedSnapshot>, Error> {
         match &self.preview_snapshot {
-            Some(snapshot) => Ok(Some(snapshot.clone())),
+            Some(snapshot) => {
+                // The intent supersedes the old bytes, but publication
+                // still requires a private destination on writable recovery.
+                self.paths.check_secret_paths()?;
+                self.lock
+                    .check_private_destination(self.paths, super::applied_snapshot::NAME)?;
+                Ok(Some(snapshot.clone()))
+            }
             None => AppliedSnapshot::load(self.paths, &self.lock),
         }
     }

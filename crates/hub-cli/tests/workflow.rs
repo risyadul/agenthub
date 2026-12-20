@@ -40,19 +40,27 @@ impl Fixture {
         self.invoke(&self.home.path().join("custom"), args, code, input)
     }
 
-    fn invoke(&self, codex: &std::path::Path, args: &[&str], code: i32, input: &[u8]) -> String {
-        use std::{io::Write, process::Stdio};
+    fn command(&self, args: &[&str]) -> Command {
         let root = self.home.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agenthub"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agenthub"));
+        command
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
-            .env("CODEX_HOME", codex)
+            .env("CODEX_HOME", root.join("custom"))
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("AppData/Roaming"))
             .env("LOCALAPPDATA", root.join("AppData/Local"))
             .env("PATH", root.join("bin"))
-            .args(args)
+            .args(args);
+        command
+    }
+
+    fn invoke(&self, codex: &std::path::Path, args: &[&str], code: i32, input: &[u8]) -> String {
+        use std::{io::Write, process::Stdio};
+        let mut child = self
+            .command(args)
+            .env("CODEX_HOME", codex)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1379,12 +1387,17 @@ fn r2_read_only_recovery_matches_writable_recovery_without_publishing() {
     );
 }
 
-#[test]
-fn r2_dry_run_prefers_landed_intent_over_an_older_disk_snapshot() {
+fn interrupted_with_older_snapshot() -> Fixture {
     let f = Fixture::new();
     f.run(&["init"], 0);
     f.run(&["sync"], 0);
     interrupt_secret_sync(&f);
+    f
+}
+
+#[test]
+fn r2_dry_run_prefers_landed_intent_over_an_older_disk_snapshot() {
+    let f = interrupted_with_older_snapshot();
     let before = fixture_files(f.home.path());
     f.run(&["sync", "--dry-run"], 0);
     assert_eq!(fixture_files(f.home.path()), before);
@@ -1414,4 +1427,65 @@ fn r2_preview_validates_only_a_landed_pending_runtime() {
     f.run(&["status", "--json"], 2);
     f.run(&["sync", "--dry-run"], 2);
     assert_eq!(fixture_files(f.home.path()), before);
+}
+
+#[test]
+fn warn_005_recovered_previews_require_a_private_snapshot_destination() {
+    let f = interrupted_with_older_snapshot();
+    let path = f.paths.data_dir().join("applied-mcp.json");
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(windows)]
+    {
+        // Copy the same bytes to a file inheriting its default DACL.
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+    assert!(assert_private_file(&path).is_err());
+    let before = fixture_files(f.home.path());
+    let commands = [&["status", "--json"][..], &["sync", "--dry-run"], &["sync"]];
+    let results = commands.map(|args| {
+        let output = f.command(args).output().unwrap();
+        let code = output.status.code().unwrap();
+        println!("insecure destination: {args:?} exited {code}");
+        assert_eq!(fixture_files(f.home.path()), before);
+        assert!(assert_private_file(&path).is_err());
+        (code, output)
+    });
+    assert_eq!(results.each_ref().map(|r| r.0), [1, 1, 1]);
+    for (_, output) in results {
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("permissions"));
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    {
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        hub_core::fs::CasFileWriter::update_data(
+            &f.paths,
+            std::path::Path::new("applied-mcp.json"),
+            |_| Ok(bytes.clone()),
+        )
+        .unwrap();
+    }
+    assert_private_file(&path).unwrap();
+    let restored = fixture_files(f.home.path());
+    for args in commands {
+        f.run(args, 0);
+        println!("private destination: {args:?} exited 0");
+        if args.len() > 1 {
+            assert_eq!(fixture_files(f.home.path()), restored);
+        }
+    }
+    assert!(ledger(&f)["pending"].is_null());
+    let snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["servers"]["demo"]["secret_env"]["KEY"],
+        "secret://demo/KEY"
+    );
 }

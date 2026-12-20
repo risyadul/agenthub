@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const NAME: &str = "applied-mcp.json";
+pub(super) const NAME: &str = "applied-mcp.json";
 pub const PLACEHOLDER: &str = "<SET_IN_MCP_CONFIG>";
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]

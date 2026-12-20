@@ -585,3 +585,117 @@ fn r3_skill_journal_cap_precedes_mcp_and_ledger_commit() {
         assert!(fs::read(&manifest).unwrap() == raw.as_bytes());
     }
 }
+
+#[test]
+fn codex_secret_takeover_and_skill_exclusion_share_one_sync() {
+    use hub_adapters::{CodexAdapter, HarnessAdapter};
+    use hub_core::state::applied_snapshot::PLACEHOLDER;
+    let (f, src) = setup();
+    configure(&f, "'claude','codex'", CLAUDE_ONLY);
+    let active = format!("SYNTHETIC_{}", std::process::id());
+    let uri = f.with_stdin(&["secret", "set", "sample/SAMPLE"], 0, active.as_bytes());
+    let uri = uri.trim();
+    fs::write(f.paths.config_dir().join("mcp.toml"),format!(
+        "schema_version=1\n[servers.sample]\nharnesses=['codex']\ncommand='managed'\nsecret_env={{ SAMPLE='{uri}' }}"
+    )).unwrap();
+    let target = f.home.path().join("custom/config.toml");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let old = format!("SYNTHETIC_prior_{}", std::process::id());
+    let original = format!("[mcp_servers.sample]\ncommand='original'\nenv={{ SAMPLE='{old}' }}\n");
+    fs::write(&target, &original).unwrap();
+    let snapshot = f.paths.data_dir().join("applied-mcp.json");
+    let link = f.home.path().join(ROOTS[0]).join("demo");
+    let status: Value = serde_json::from_str(&f.run(&["status", "--json"], 2)).unwrap();
+    assert_eq!(status["skills"]["clean"], false);
+    f.run(&["sync", "--dry-run", "--collision", "sample=takeover"], 2);
+    assert!(!snapshot.exists() && !link.exists());
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    assert_eq!(f.run(&["secret", "list"], 0).trim(), uri);
+
+    f.run(&["sync", "--collision", "sample=takeover"], 0);
+    f.run(&["status", "--json"], 0);
+    f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fs::canonicalize(&link).unwrap(), src);
+    let synced = fs::read_to_string(&target).unwrap();
+    assert!(synced.contains("[[skills.config]]") && synced.contains(PLACEHOLDER));
+    assert!(!synced.contains("SYNTHETIC"));
+    let applied = fs::read(&snapshot).unwrap();
+    let runtime: Value = serde_json::from_slice(&applied).unwrap();
+    assert_eq!(
+        runtime["harnesses"]["codex"]["sample"]["secret_env"]["SAMPLE"],
+        uri
+    );
+    let state = ledger(&f);
+    let ids = state["active"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let references = f.run(&["secret", "list"], 0);
+    assert!(references.contains(&format!(
+        "secret://backup/{}/codex/sample/SAMPLE",
+        ids[0].as_str().unwrap()
+    )));
+    f.check_storage();
+
+    // The newer skill inverse must leave the managed MCP runtime alone.
+    f.run(&["rollback"], 0);
+    assert!(!link.exists());
+    assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), MARKDOWN.as_bytes());
+    assert_eq!(fs::read(&snapshot).unwrap(), applied);
+    assert!(!fs::read_to_string(&target)
+        .unwrap()
+        .contains("[[skills.config]]"));
+    f.run(&["rollback"], 0);
+    let restored = fs::read(&target).unwrap();
+    let entries = CodexAdapter.read_entries(Some(&restored)).unwrap();
+    assert_eq!(entries["sample"]["command"], "original");
+    assert_eq!(entries["sample"]["env"]["SAMPLE"], PLACEHOLDER);
+    assert!(ledger(&f)["active"].as_array().unwrap().is_empty());
+    assert_eq!(f.run(&["secret", "list"], 0), references);
+    f.check_storage();
+
+    let dir = f.paths.data_dir().join("backups");
+    for id in ids {
+        let path = dir.join(format!("{}.journal.json", id.as_str().unwrap()));
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    f.run(&["rollback", "--prune"], 0);
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
+    assert_eq!(f.run(&["secret", "list"], 0).trim(), uri);
+}
+
+#[test]
+fn skill_only_sync_publishes_recovered_mcp_runtime_after_preflight() {
+    let (f, src) = setup();
+    let tx = interrupt_secret_sync(&f);
+    // Only Codex is selected now. The landed Claude runtime must not depend
+    // on there being a new Claude action to publish it.
+    configure(&f, "'codex'", BOTH);
+    fs::write(f.paths.config_dir().join("mcp.toml"), "schema_version=1\n").unwrap();
+    let applied = f.paths.data_dir().join("applied-mcp.json");
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 2);
+    f.run(&["sync", "--dry-run"], 2);
+    assert_eq!(fixture_files(f.home.path()), before);
+    assert!(!applied.exists());
+
+    f.run(&["sync"], 0);
+    let state = ledger(&f);
+    assert!(state["pending"].is_null());
+    assert_eq!(state["active"][0], tx);
+    assert_eq!(state["active"].as_array().unwrap().len(), 2);
+    let runtime: Value = serde_json::from_slice(&fs::read(&applied).unwrap()).unwrap();
+    assert_eq!(
+        runtime["harnesses"]["claude"]["demo"]["secret_env"]["KEY"],
+        "secret://demo/KEY"
+    );
+    assert!(src.join("agents/openai.yaml").exists());
+    f.run(&["status"], 0);
+    f.run(&["rollback"], 0);
+    assert!(!src.join("agents").exists());
+    assert_eq!(ledger(&f)["active"], json!([tx]));
+    f.check_storage();
+}

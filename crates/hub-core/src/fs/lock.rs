@@ -45,7 +45,31 @@ impl ProcessLock {
 
     /// Read through the verified handle, never by reopening a checked path.
     pub fn read_private(&self, paths: &HostPaths, name: &str) -> Result<Option<Vec<u8>>, Error> {
-        use std::{io::Read, path::Path};
+        use std::io::Read;
+        self.with_private_file(paths, name, |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    /// Check a prospective private destination without reading its contents.
+    /// A missing leaf can be created with restricted permissions on commit.
+    pub(crate) fn check_private_destination(
+        &self,
+        paths: &HostPaths,
+        name: &str,
+    ) -> Result<(), Error> {
+        self.with_private_file(paths, name, |_| Ok(())).map(drop)
+    }
+
+    fn with_private_file<T>(
+        &self,
+        paths: &HostPaths,
+        name: &str,
+        inspect: impl FnOnce(&mut File) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        use std::path::Path;
         let path = paths.runtime_destination(Path::new(name))?;
         self.verify(paths)?;
         let directory = path.parent().ok_or(Error::InvalidDestination)?;
@@ -57,8 +81,9 @@ impl ProcessLock {
             Err(e) => return Err(e),
         };
         platform::verify_private(&file)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        #[cfg(windows)]
+        platform::check_single_stream(&file)?;
+        let result = inspect(&mut file)?;
         platform::verify_private(&file)?;
         parent.verify(directory)?;
         if paths.runtime_destination(Path::new(name))? != path
@@ -66,7 +91,7 @@ impl ProcessLock {
         {
             return Err(Error::PathChanged);
         }
-        Ok(Some(bytes))
+        Ok(Some(result))
     }
 
     fn register(file: File) -> Result<Self, Error> {
