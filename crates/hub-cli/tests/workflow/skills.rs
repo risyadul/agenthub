@@ -265,8 +265,7 @@ fn populated_harness_files_and_external_policy_exclusions_coexist() {
     assert_eq!(snapshot(&kit), baseline);
 }
 
-#[test]
-fn managed_copy_updates_journals_and_restores_the_previous_version() {
+fn updated_managed_copy() -> (Fixture, PathBuf, PathBuf) {
     use hub_core::{
         skills::{
             linker::{Link, Tier},
@@ -305,6 +304,12 @@ fn managed_copy_updates_journals_and_restores_the_previous_version() {
         "updated"
     );
     f.run(&["status"], 0);
+    (f, source, live)
+}
+
+#[test]
+fn managed_copy_updates_journals_and_restores_the_previous_version() {
+    let (f, source, live) = updated_managed_copy();
     fs::write(live.join("SKILL.md"), "user edit").unwrap();
     f.run(&["sync"], 1);
     f.run(&["rollback"], 1);
@@ -698,4 +703,162 @@ fn skill_only_sync_publishes_recovered_mcp_runtime_after_preflight() {
     assert!(!src.join("agents").exists());
     assert_eq!(ledger(&f)["active"], json!([tx]));
     f.check_storage();
+}
+
+// Leave a backed-up takeover at the last durable boundary before the harness CAS.
+fn interrupt_backed_up_takeover(f: &Fixture) -> String {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::{
+        planner::Resolution,
+        state::{
+            applied_snapshot::PLACEHOLDER, AppliedSnapshot, BackupSecretUri, Entries, Journal,
+            RuntimeSpec, Store,
+        },
+    };
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let sample = format!("SYNTHETIC_{}", std::process::id());
+    let original = json!({"command":"prior","env":{"SAMPLE":sample}});
+    let desired = json!({"command":"replacement"});
+    f.seed(&json!({"mcpServers":{"demo":original}}));
+    let mut store = Store::open(&f.paths).unwrap();
+    let mut runtime = AppliedSnapshot::load(&f.paths, store.lock())
+        .unwrap()
+        .unwrap();
+    runtime.replace_runtime(
+        ClaudeAdapter.id(),
+        [("demo".into(), RuntimeSpec::from_entry(&desired).unwrap())].into(),
+    );
+    let plan = ClaudeAdapter
+        .plan(
+            f.target.clone(),
+            &Entries::from([("demo".into(), original)]),
+            &Default::default(),
+            Entries::from([("demo".into(), desired)]),
+            &[("demo".into(), Resolution::Takeover)].into(),
+        )
+        .unwrap();
+    let mut journal = Journal::new(vec![plan.patch]).unwrap();
+    let live = journal.files[0].clone();
+    let reference =
+        BackupSecretUri::new(&journal.tx_id, ClaudeAdapter.id(), "demo", "SAMPLE").unwrap();
+    let edit = journal.files[0].edits.get_mut("demo").unwrap();
+    edit.previous.as_mut().unwrap()["env"]["SAMPLE"] = PLACEHOLDER.into();
+    edit.secret_refs.push(reference.clone());
+    let prepared = journal.prepare().unwrap();
+    store.prepare_backups(prepared.tx_id()).unwrap();
+    FileSecretStore::under_lock(&f.paths, store.lock())
+        .set(reference.as_str(), SecretValue::new(sample).unwrap())
+        .unwrap();
+    let journal = store.record_prepared(prepared).unwrap();
+    store
+        .begin_with_snapshot(&journal.tx_id, false, &live, &[], Some(runtime))
+        .unwrap();
+    journal.tx_id
+}
+
+fn rollback_after_takeover_interruption(explicit_abort: bool) {
+    use hub_core::{skills::backup, state::HarnessId};
+    use hub_secrets::{FileSecretStore, SecretStore};
+    let (f, source, live) = updated_managed_copy();
+    let skill_tx = ledger(&f)["active"][0].as_str().unwrap().to_owned();
+    let saved = backup(&f.paths, &skill_tx, HarnessId::Claude, "demo")
+        .unwrap()
+        .join("SKILL.md");
+    let journal = |tx: &str| {
+        f.paths
+            .data_dir()
+            .join("backups")
+            .join(format!("{tx}.journal.json"))
+    };
+    let skill_journal = journal(&skill_tx);
+    let takeover = interrupt_backed_up_takeover(&f);
+    let harness = fs::read(&f.target).unwrap();
+    let references = || FileSecretStore::open(&f.paths).unwrap().list().unwrap();
+    assert_eq!(references().len(), 1);
+    assert!(ledger(&f)["pending"]["has_backups"].as_bool().unwrap());
+    fs::File::options()
+        .write(true)
+        .open(&skill_journal)
+        .unwrap()
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+        .unwrap();
+    let inverse = fs::read(&skill_journal).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), MARKDOWN.as_bytes());
+
+    if explicit_abort {
+        f.run(&["rollback", "--tx", &takeover, "--recover", "aborted"], 0);
+        assert_eq!(
+            (skill_journal.exists(), saved.exists()),
+            (true, true),
+            "explicit abort removed skill history"
+        );
+        assert_eq!(fs::read(&skill_journal).unwrap(), inverse);
+        assert_eq!(fs::read(&saved).unwrap(), MARKDOWN.as_bytes());
+        assert_eq!(ledger(&f)["active"], json!([skill_tx]));
+        assert_eq!(fs::read(&f.target).unwrap(), harness);
+        assert!(references().is_empty() && !journal(&takeover).exists());
+    }
+    let result = f
+        .command(&["rollback", "--tx", &skill_tx])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (result.status.code(), skill_journal.exists(), saved.exists()),
+        (Some(0), true, true),
+        "rollback must preserve the requested skill history"
+    );
+    assert_eq!(
+        fs::read(live.join("SKILL.md")).unwrap(),
+        MARKDOWN.as_bytes()
+    );
+    assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), b"updated");
+    assert_eq!(fs::read(&f.target).unwrap(), harness);
+    assert_eq!(fs::read(&skill_journal).unwrap(), inverse);
+    assert!(references().is_empty() && !journal(&takeover).exists());
+    let state = ledger(&f);
+    assert!(state["pending"].is_null() && state["retiring"].is_null());
+    assert_eq!(state["active"], json!([]));
+    f.check_storage();
+}
+
+#[test]
+fn r6_block_003_direct_rollback_preserves_aged_skill_inverse() {
+    rollback_after_takeover_interruption(false);
+}
+
+#[test]
+fn r6_block_003_explicit_abort_preserves_aged_skill_inverse() {
+    rollback_after_takeover_interruption(true);
+}
+
+#[test]
+fn aborted_takeover_cleanup_failure_keeps_marker_for_explicit_prune() {
+    let (f, _, _) = updated_managed_copy();
+    let active = ledger(&f)["active"].clone();
+    let value = std::process::id().to_string();
+    let uri = f.with_stdin(&["secret", "set", "demo/SAMPLE"], 0, value.as_bytes());
+    let tx = interrupt_backed_up_takeover(&f);
+    let harness = fs::read(&f.target).unwrap();
+    let journal = f
+        .paths
+        .data_dir()
+        .join("backups")
+        .join(format!("{tx}.journal.json"));
+    let file = f.paths.data_dir().join("secrets.json");
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, b"{").unwrap();
+    f.run(&["rollback", "--tx", &tx, "--recover", "aborted"], 1);
+    let state = ledger(&f);
+    assert!(state["pending"].is_null());
+    assert_eq!(state["retiring"], json!([tx]));
+    assert_eq!(state["active"], active);
+    assert!(journal.exists());
+
+    fs::write(file, original).unwrap();
+    f.run(&["rollback", "--prune"], 0);
+    assert!(!journal.exists());
+    assert!(ledger(&f)["retiring"].is_null());
+    assert_eq!(ledger(&f)["active"], active);
+    assert_eq!(f.run(&["secret", "list"], 0), uri);
+    assert_eq!(fs::read(&f.target).unwrap(), harness);
 }

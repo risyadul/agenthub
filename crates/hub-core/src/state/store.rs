@@ -441,7 +441,7 @@ impl<'a> Store<'a> {
         self.preview_snapshot = None;
         self.dirty = false;
         if let Some(tx) = self.discard_on_save.take() {
-            self.discard_attempt(&tx)?;
+            self.discard_attempt(&tx, || Ok(()))?;
         }
         #[cfg(feature = "cas-test-hooks")]
         if self
@@ -682,21 +682,51 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    fn discard_attempt(&self, tx: &str) -> Result<(), Error> {
+    /// Finish just the recovered MCP attempt. A failed cleanup leaves its
+    /// durable marker for the next sync or explicit prune, without selecting
+    /// any other transactions by age or count.
+    pub fn retire_aborted(
+        &mut self,
+        tx: &str,
+        remove_secrets: impl FnOnce(&ProcessLock, &str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !self.ledger.retiring.contains(tx) {
+            return Ok(());
+        }
+        if self.dirty || self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
+            return Err(Error::InvalidState);
+        }
+        self.discard_attempt(tx, || remove_secrets(&self.lock, tx))?;
+        self.ledger.retiring.remove(tx);
+        self.save()
+    }
+
+    fn discard_attempt(
+        &self,
+        tx: &str,
+        before_unlink: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if self.ledger.active.iter().any(|id| id == tx) {
             return Err(Error::InvalidState);
         }
         let path = self.paths.runtime_destination(&journal_path(tx)?)?;
         if !path.try_exists()? {
-            return Ok(());
+            // A missing journal does not prove prefix cleanup succeeded.
+            return before_unlink();
         }
         let dir = path.parent().ok_or(Error::InvalidDestination)?;
         let name = path.file_name().ok_or(Error::InvalidDestination)?;
         let parent = platform::Parent::pin(dir)?;
         let file = parent.target(name, false)?;
-        platform::verify_private(&file)?;
         let id = platform::file_identity(&file)?;
-        header::<[JournalTarget; 1]>(&file, tx)?;
+        if header::<[JournalTarget; 1]>(&file, tx)?.skills.is_some() {
+            return Err(Error::InvalidState);
+        }
+        parent.verify(dir)?;
+        if !parent.matches(name, id)? {
+            return Err(Error::PathChanged);
+        }
+        before_unlink()?;
         parent.verify(dir)?;
         if !parent.remove(name, id)? {
             return Err(Error::PathChanged);

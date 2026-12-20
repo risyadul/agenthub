@@ -25,8 +25,8 @@ pub fn run(
         store.confirm(&path, &tx, applied, |absent| {
             adapter.check_absence(paths, &path, absent)
         })?;
-        if store.ledger.retiring.contains(&tx) {
-            super::prune(paths, &mut store)?;
+        if !applied {
+            super::retire_aborted(paths, &mut store, &tx)?;
         }
         println!("Confirmed transaction {tx}. Harness unchanged.");
         return Ok(0);
