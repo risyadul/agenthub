@@ -1,0 +1,175 @@
+.folio {
+  --body: 'DM Sans Variable', sans-serif;
+  --display: 'Instrument Serif', serif;
+  --bg: #faf8f1;
+  --surface: var(--bg);
+  --soft: #f1e5d9;
+  --line: #d9d4c8;
+  --accent: #aa3b17;
+  --on: white;
+  --ink: #28251f;
+  --dim: #655f56;
+  --radius: 3px;
+  --btn: 30px;
+  --paper: #f5e9d8;
+  font-size: 15px;
+  &.dark {
+    --bg: #1c1b18;
+    --soft: #463126;
+    --line: #4e473d;
+    --accent: #ff9b70;
+    --on: #301708;
+    --ink: #faf5e7;
+    --dim: #cbc0b1;
+    --paper: #312920;
+  }
+  header {
+    border-bottom: 1px solid var(--line);
+  }
+  .bar,
+  main {
+    max-width: 1296px;
+    margin: auto;
+    padding-inline: 52px;
+  }
+  .bar {
+    height: 81px;
+    justify-content: space-between;
+  }
+  .brand {
+    font: 400 32px var(--display);
+  }
+  nav {
+    gap: 25px;
+  }
+  nav button {
+    padding: 9px 3px;
+    font-size: 15px;
+    font-weight: 500;
+  }
+  nav button[aria-current] {
+    color: var(--accent);
+    box-shadow: 0 2px var(--accent);
+  }
+  nav button:hover {
+    background: transparent;
+    color: var(--accent);
+  }
+  .theme {
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    margin-left: 10px;
+  }
+  main {
+    padding-block: 44px;
+  }
+  .page-title {
+    position: relative;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--ink);
+    margin-bottom: 34px;
+  }
+  .hills {
+    width: 325px;
+    position: absolute;
+    right: 22%;
+    bottom: 0;
+    color: var(--dim);
+  }
+  h1,
+  h2 {
+    font-weight: 400;
+  }
+  h1 {
+    font-size: 76px;
+  }
+  h2 {
+    font-size: 34px;
+  }
+  small {
+    background: transparent;
+    font-size: 14px;
+    align-self: center;
+    padding: 4px 0;
+  }
+  .columns {
+    gap: 64px;
+    grid-template-columns: minmax(0, 1fr) 350px;
+  }
+  .panel {
+    background: none;
+    border: none;
+  }
+  .harness {
+    padding: 23px 0;
+    grid-template-columns: 2.25fr 0.93fr 0.8fr 1fr auto;
+  }
+  .harnesses .panel {
+    margin-top: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+  .harness:hover {
+    background: transparent;
+  }
+  .harness:hover strong {
+    color: var(--accent);
+  }
+  .inventory {
+    gap: 44px;
+    margin-top: 42px;
+  }
+  .item {
+    padding: 18px 0;
+  }
+  .item i {
+    background: transparent;
+    width: 20px;
+    height: auto;
+    color: var(--dim);
+  }
+  .inventory .panel {
+    margin-top: 7px;
+  }
+  .docket,
+  .summary {
+    background: var(--paper);
+    padding: 31px;
+    border: 0;
+    position: relative;
+  }
+  .docket:after,
+  .summary:after {
+    content: '';
+    position: absolute;
+    inset: 100% 0 auto;
+    height: 9px;
+    background:
+      linear-gradient(135deg, var(--paper) 50%, transparent 51%) 0 0 / 16px 100%,
+      linear-gradient(225deg, var(--paper) 50%, transparent 51%) 0 0 / 16px 100%;
+  }
+  .docket h2 {
+    border-bottom: 1px dashed var(--dim);
+    padding-bottom: 19px;
+    margin-bottom: 0;
+    justify-content: space-between;
+  }
+  .change i {
+    color: var(--accent);
+    background: transparent;
+    width: 20px;
+    height: 19px;
+  }
+  .change strong {
+    font-size: 16px;
+  }
+  .change {
+    padding: 23px 0;
+  }
+  .change p {
+    font-size: 14px;
+  }
+  .primary {
+    height: 46px;
+    padding: 0 22px;
+  }
+}

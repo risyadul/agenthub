@@ -1,0 +1,247 @@
+form {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 24px 32px;
+  align-items: start;
+}
+.fields,
+.side {
+  display: grid;
+  gap: 22px;
+  min-width: 0;
+}
+.config,
+.summary {
+  padding: 25px 28px;
+  display: grid;
+  gap: 19px;
+  min-width: 0;
+}
+.summary {
+  background: var(--soft);
+  border-radius: var(--radius);
+  gap: 13px;
+}
+.summary p:last-child {
+  font-size: 13px;
+}
+.config label:not(.target, .check),
+legend {
+  font-weight: 600;
+  display: block;
+}
+.config input,
+.transport > div {
+  margin-top: 7px;
+}
+.config input {
+  font: 14px var(--mono);
+  height: 41px;
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--btn);
+  padding-inline: 13px;
+  border: 1px solid var(--input-line);
+}
+input::placeholder {
+  color: var(--dim);
+}
+.transport > div {
+  gap: 10px;
+}
+.transport [data-slot='button'] {
+  color: var(--dim);
+  background: var(--surface);
+  border: 1px solid var(--input-line);
+  flex: 1;
+}
+.transport [aria-pressed='true'],
+.transport [data-slot='button']:hover {
+  background: var(--soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.transport [aria-pressed='true'] {
+  box-shadow: inset 0 0 0 0.5px var(--accent);
+}
+.credential {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  gap: 16px;
+}
+.check,
+.target,
+.note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.check {
+  font-size: 13px;
+  font-weight: 550;
+}
+[data-slot='checkbox'] {
+  width: 18px;
+  height: 18px;
+  border-color: var(--input-line);
+  color: var(--on);
+}
+[data-slot='checkbox'][data-checked] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.note {
+  font-size: 13px;
+  align-items: start;
+}
+.access {
+  gap: 0;
+}
+.access h2 {
+  margin-bottom: 10px;
+  justify-content: space-between;
+}
+.target {
+  padding: 17px 0;
+  font-weight: 600;
+}
+.target [data-slot='checkbox'] {
+  margin-left: auto;
+}
+.target .mark {
+  width: 23px;
+}
+.target span:not([data-slot]) {
+  color: var(--dim);
+  font-size: 12px;
+  margin-left: auto;
+}
+.target:has([data-disabled]) {
+  color: var(--dim);
+  cursor: default;
+}
+.warning,
+[role='alert'] {
+  background: color-mix(in srgb, #ffa32f 12%, var(--surface));
+  padding: 13px 15px;
+  font-size: 13px;
+  border-radius: var(--btn);
+}
+[role='alert'] {
+  color: var(--alert);
+}
+.actions {
+  grid-column: 1/-1;
+}
+.folio {
+  form {
+    grid-template-columns: 1.8fr 1fr;
+    column-gap: 68px;
+  }
+  .fields {
+    counter-reset: chapter;
+    gap: 24px;
+  }
+  .config {
+    padding: 0 0 24px 62px;
+    position: relative;
+    border-bottom: 1px solid var(--line);
+    gap: 16px;
+  }
+  .config:before {
+    counter-increment: chapter;
+    content: counter(chapter, decimal-leading-zero);
+    position: absolute;
+    top: 3px;
+    color: var(--accent);
+    font: 27px var(--display);
+  }
+  .config h2 svg,
+  .summary h2 svg {
+    display: none;
+  }
+  .config input,
+  .transport [data-slot='button'],
+  .warning {
+    border-radius: 4px;
+  }
+  .config:first-child {
+    grid-template-columns: 1fr 1.4fr;
+  }
+  .config:first-child h2,
+  .config:first-child label:last-child {
+    grid-column: 1/-1;
+  }
+  .target {
+    padding: 5px 0;
+    border: none;
+  }
+  .access {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .access h2,
+  .warning,
+  [role='alert'] {
+    grid-column: 1/-1;
+  }
+  .target [data-slot='checkbox'] {
+    margin: 0;
+    order: -1;
+  }
+  .target span:not([data-slot]) {
+    display: none;
+  }
+  .actions {
+    grid-column: 1;
+  }
+}
+.matrix {
+  form {
+    grid-template-columns: 1.25fr 1fr;
+    gap: 18px;
+  }
+  .fields {
+    gap: 14px;
+  }
+  .config {
+    gap: 12px;
+    padding: 18px 22px;
+  }
+  .config:first-child {
+    grid-template-columns: 1fr 1.45fr;
+  }
+  .config:first-child h2,
+  .config:first-child label:last-child,
+  .config [role='alert'] {
+    grid-column: 1/-1;
+  }
+  .config h2 {
+    font-size: 17px;
+  }
+  .access {
+    gap: 0;
+  }
+  .target {
+    padding: 10px 0;
+  }
+  .summary {
+    background: var(--surface);
+    border: 1px solid var(--line);
+  }
+  pre {
+    background: var(--soft);
+    line-height: 1.85;
+    padding: 20px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  pre b {
+    color: var(--accent);
+  }
+  .actions {
+    grid-column: 1;
+  }
+}
+[data-slot='checkbox']::after {
+  inset: 0;
+}

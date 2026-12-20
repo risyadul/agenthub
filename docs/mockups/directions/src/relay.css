@@ -1,0 +1,137 @@
+.relay {
+  --body: 'Plus Jakarta Sans Variable', sans-serif;
+  --display: var(--body);
+  --bg: #fbfbfe;
+  --surface: white;
+  --soft: #eeedfc;
+  --rail: #f3f4fa;
+  --line: #e0e1ed;
+  --accent: #5142cf;
+  --on: #fff;
+  --ink: #191a32;
+  --dim: #595c74;
+  --radius: 15px;
+  --btn: 10px;
+  --width: 242px;
+  &.dark {
+    --bg: #101119;
+    --surface: #191b27;
+    --soft: #2b294b;
+    --rail: #151621;
+    --line: #303244;
+    --accent: #b4abff;
+    --on: #171238;
+    --ink: #f2f1fc;
+    --dim: #b3b5cb;
+  }
+  header {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: var(--width);
+    background: var(--rail);
+    border-right: 1px solid var(--line);
+  }
+  .bar,
+  nav,
+  .tools {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .bar {
+    padding: 32px 17px 24px;
+    height: 100%;
+  }
+  .brand {
+    padding: 0 13px;
+  }
+  nav {
+    margin-top: 36px;
+    gap: 5px;
+  }
+  nav button,
+  .theme {
+    padding: 13px;
+    gap: 13px;
+    border-radius: 10px;
+  }
+  nav button[aria-current] {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 4px #17123a13;
+    font-weight: 700;
+  }
+  nav small {
+    margin-left: auto;
+    background: transparent;
+    padding: 2px 5px;
+  }
+  nav button:last-child small {
+    color: var(--accent);
+    background: var(--soft);
+  }
+  .tools {
+    margin-top: auto;
+    flex-direction: column-reverse;
+  }
+  .theme {
+    display: flex;
+  }
+  .local {
+    border-top: 1px solid var(--line);
+    padding: 23px 13px 4px;
+    margin-top: 8px;
+  }
+  main {
+    max-width: 1300px;
+    margin-left: var(--width);
+    padding: 44px clamp(28px, 5vw, 86px);
+  }
+  .banner {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    background: #e9e8ff;
+    border-radius: 18px;
+    padding: 26px 32px;
+    margin-bottom: 33px;
+  }
+  &.dark .banner {
+    background: #27264e;
+  }
+  .banner h2 {
+    font-size: 25px;
+  }
+  .banner p {
+    max-width: max(52%, 270px);
+    margin: 7px 0 18px;
+  }
+  .traces {
+    position: absolute;
+    width: min(50%, 540px);
+    height: 100%;
+    right: 0;
+    top: 0;
+    z-index: -1;
+  }
+  .status {
+    border-radius: 20px;
+    padding: 5px 11px;
+    background: color-mix(in srgb, var(--ok) 9%, var(--surface));
+  }
+  .waiting {
+    background: color-mix(in srgb, #f7a12f 14%, var(--surface));
+  }
+  .panel {
+    box-shadow: 0 2px 5px #13145604;
+  }
+  .harness:first-child {
+    border-radius: var(--radius) var(--radius) 0 0;
+  }
+  .harness:last-child {
+    border-radius: 0 0 var(--radius) var(--radius);
+  }
+  .inventory section:last-child i {
+    background: color-mix(in srgb, var(--ok) 10%, var(--surface));
+    color: var(--ok);
+  }
+}
