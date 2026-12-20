@@ -9,14 +9,24 @@ use hub_adapters::{
 use hub_core::{
     config::{Config, Kind},
     planner::{Plan, Resolution},
-    state::{Entries, FilePatch, Ownership, Store},
+    state::{
+        applied_snapshot::placeholder_entry, AppliedSnapshot, Choice, Edit, Entries, FilePatch,
+        Ownership, Retention, RuntimeSpec, Store,
+    },
     Error, HostPaths,
 };
+use hub_secrets::{FileSecretStore, SecretStore};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::PathBuf,
 };
+
+fn prune(paths: &HostPaths, store: &mut Store<'_>) -> Result<usize, Error> {
+    store.prune(Retention::default(), |lock, tx| {
+        FileSecretStore::under_lock(paths, lock).delete_backup_prefix(tx)
+    })
+}
 
 fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
     ADAPTERS
@@ -94,6 +104,9 @@ struct Session<'a> {
     entries: Entries,
     profiles: hub_adapters::ProfileKeys,
     ownership: Ownership,
+    selected: BTreeMap<String, Resolution>,
+    snapshot: Option<AppliedSnapshot>,
+    runtime_before: BTreeMap<String, RuntimeSpec>,
 }
 
 impl<'a> Session<'a> {
@@ -136,12 +149,19 @@ impl<'a> Session<'a> {
             .filter(|a| enabled.contains(&a.id().name()))
             .collect::<Vec<_>>();
         let multiple = adapters.len() > 1;
+        let stored = AppliedSnapshot::load(paths, store.lock())?;
+        let migrating = stored.is_none();
+        let mut snapshot = stored.unwrap_or_else(|| AppliedSnapshot::empty(paths));
         for &adapter in adapters {
             let mut session = Self::open(paths, store, adapter)?;
             if !targets.insert(session.path.clone()) {
                 return Err(Error::InvalidDestination);
             }
             let desired = adapter.desired_with_notices(&config, &mut session.notices)?;
+            let mut native = desired.clone();
+            for entry in native.values_mut() {
+                placeholder_entry(entry, adapter.id())?;
+            }
             // Resolve persisted aliases and exclusions before assigning an
             // unqualified CLI choice. An already resolved target cannot
             // claim a later collision in another harness.
@@ -149,7 +169,7 @@ impl<'a> Session<'a> {
             if multiple && !choices.is_empty() {
                 let unresolved = adapter
                     .target(session.path.clone(), &session.entries, &session.ownership)
-                    .sync(desired.clone(), &BTreeMap::new())?;
+                    .sync(native.clone(), &BTreeMap::new())?;
                 let names = hub_core::planner::DisplayNames::new(
                     &session.entries,
                     &unresolved.patch,
@@ -175,13 +195,21 @@ impl<'a> Session<'a> {
                 selected.clone_from(choices);
                 used.extend(choices.keys().cloned());
             }
-            let plan = adapter.plan(
+            let mut plan = adapter.plan(
                 session.path.clone(),
                 &session.entries,
                 &session.ownership,
-                desired,
+                native,
                 &selected,
             )?;
+            session.selected = selected;
+            if plan.collisions.is_empty() {
+                if migrating {
+                    let legacy = AppliedSnapshot::from_owned(paths, &session.entries, &plan.patch)?;
+                    snapshot.replace_runtime(adapter.id(), legacy.servers);
+                }
+                session.plan_runtime(desired, &mut plan, &mut snapshot)?;
+            }
             for warning in adapter.warnings(paths, &session.profiles, &plan.patch.after)? {
                 eprintln!("warning: {warning}");
             }
@@ -225,7 +253,77 @@ impl<'a> Session<'a> {
             entries: read.entries,
             rewrite: read.rewrite_notice.is_some(),
             ownership,
+            selected: BTreeMap::new(),
+            snapshot: None,
+            runtime_before: BTreeMap::new(),
         })
+    }
+
+    fn plan_runtime(
+        &mut self,
+        desired: Entries,
+        plan: &mut Plan,
+        snapshot: &mut AppliedSnapshot,
+    ) -> Result<(), Error> {
+        let before = snapshot.runtime(self.adapter.id());
+        let mut after = BTreeMap::new();
+        for (source, entry) in desired {
+            let name = match plan.patch.after.choices.get(&source.to_ascii_lowercase()) {
+                Some(Choice::Exclude) => continue,
+                Some(Choice::Rename(alias)) => alias,
+                None => &source,
+            };
+            let Some(key) = plan
+                .patch
+                .after
+                .keys
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(name))
+            else {
+                continue;
+            };
+            // Keep unsafe desired entries available for a redacted dry-run.
+            if !hub_core::state::safe_entry(
+                plan.patch
+                    .edits
+                    .get(key)
+                    .and_then(|e| e.new.as_ref())
+                    .or_else(|| self.entries.get(key))
+                    .ok_or(Error::InvalidServer)?,
+            ) {
+                continue;
+            }
+            let spec = RuntimeSpec::from_entry(&entry)?;
+            // Changing just a URI leaves the native placeholder identical,
+            // but still needs a transaction and its own rollback boundary.
+            if before.get(key) != Some(&spec) && !plan.patch.edits.contains_key(key) {
+                let live = self.entries.get(key).cloned();
+                plan.patch.edits.insert(
+                    key.clone(),
+                    Edit {
+                        previous: live.clone(),
+                        new: live,
+                        secret_refs: vec![],
+                    },
+                );
+            }
+            after.insert(key.clone(), spec);
+        }
+        self.runtime_before = before
+            .into_iter()
+            .filter(|(key, _)| {
+                plan.patch.edits.contains_key(key) || !plan.patch.after.keys.contains_key(key)
+            })
+            .collect();
+        if after.values().any(RuntimeSpec::has_secrets) {
+            self.notices.push(format!(
+                "{} uses placeholders until runtime helpers are installed.",
+                self.adapter.id().name()
+            ));
+        }
+        snapshot.replace_runtime(self.adapter.id(), after);
+        self.snapshot = Some(snapshot.clone());
+        Ok(())
     }
 
     // Refuse an unrenderable change before creating a backup or committing
@@ -274,7 +372,7 @@ impl<'a> Session<'a> {
         reload: ReloadRequirement,
     ) -> Result<(), Error> {
         let mutable = self.adapter.capabilities().app_mutable_subfields;
-        store.begin(tx, rollback, patch, mutable)?;
+        store.begin_with_snapshot(tx, rollback, patch, mutable, self.snapshot.clone())?;
         if let Err(error) =
             self.adapter
                 .apply_with_rewrite(self.paths, store.lock(), patch, self.rewrite)

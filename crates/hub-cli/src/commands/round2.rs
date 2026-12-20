@@ -185,7 +185,7 @@ fn r2_block_007_prune() {
                 count: 0,
                 ..Default::default()
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     };
     skills::FAIL_AT.set(Some("deleted"));

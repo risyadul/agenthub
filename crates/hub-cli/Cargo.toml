@@ -11,6 +11,7 @@ name = "agenthub"
 path = "src/main.rs"
 
 [dependencies]
+hub-secrets = { path = "../hub-secrets" }
 clap = "4"
 hub-core = { path = "../hub-core" }
 hub-adapters = { path = "../hub-adapters" }

@@ -88,11 +88,15 @@ impl Plan {
         !self.patch.edits.is_empty() || self.patch.before != self.patch.after
     }
     pub fn unsafe_for_backup(&self) -> bool {
-        self.patch.edits.values().any(|edit| {
+        self.patch.edits.iter().any(|(key, edit)| {
             edit.previous
-                .iter()
-                .chain(&edit.new)
-                .any(|v| !safe_entry(v))
+                .as_ref()
+                .is_some_and(|v| !self.patch.trusted_previous(key, v))
+                || edit
+                    .previous
+                    .iter()
+                    .chain(&edit.new)
+                    .any(|v| !safe_entry(v))
         })
     }
 }
@@ -269,11 +273,8 @@ impl Target<'_> {
         let mut after = self.ownership.clone();
         let mut edits = BTreeMap::new();
         for (key, edit) in &patch.edits {
-            // A later backup provider must resolve references or generate
-            // safe placeholders before the inverse can be applied.
-            if !edit.secret_refs.is_empty() {
-                return Err(Error::UnsafeJournal);
-            }
+            // Recorded takeover inverses already contain placeholders.
+            // Never resolve backup references for an ordinary rollback.
             let live = self.entries.get(key);
             let hash = |value: &Value| canonical_hash(value, self.mutable);
             if after.keys.get(key) != patch.after.keys.get(key)

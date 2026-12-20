@@ -1,5 +1,7 @@
 //! Ownership is local to a resolved harness file. Never persist a whole
 //! harness document, even temporarily, as a backup.
+pub mod applied_snapshot;
+pub use applied_snapshot::{AppliedSnapshot, RuntimeSpec};
 mod store;
 use crate::{redact, Error};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,14 @@ pub enum HarnessId {
 }
 
 impl HarnessId {
+    pub fn mutable_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &[],
+            Self::Codex => &["enabled"],
+            Self::Antigravity => &["disabled"],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -69,6 +79,8 @@ pub struct Ledger {
 
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<AppliedSnapshot>,
     pub tx_id: String,
     pub rollback: bool,
     pub path: PathBuf,
@@ -156,7 +168,7 @@ pub struct CodexLayout {
     pub restoring: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FilePatch {
     pub harness: HarnessId,
     pub path: PathBuf,
@@ -231,9 +243,22 @@ fn touched_names<E>(
 pub struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<crate::skills::Change>,
+    /// Inverse runtime specs for touched keys only. Unrelated transactions
+    /// can be rolled back out of order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_before: BTreeMap<String, RuntimeSpec>,
     pub tx_id: String,
     pub created_at: u64,
     pub files: Vec<FilePatch>,
+}
+
+impl FilePatch {
+    pub fn trusted_previous(&self, key: &str, previous: &Value) -> bool {
+        !has_plain_maps(previous)
+            || self.before.keys.get(key).is_some_and(|owner| {
+                canonical_hash(previous, self.harness.mutable_fields()) == owner.sha256
+            })
+    }
 }
 
 impl Journal {
@@ -245,6 +270,7 @@ impl Journal {
         let tx_id = format!("{:020}-{nonce:016x}", now.as_nanos());
         let mut result = Self {
             skills: None,
+            runtime_before: BTreeMap::new(),
             tx_id,
             created_at: now.as_secs(),
             files,
@@ -259,9 +285,13 @@ impl Journal {
         Ok(result)
     }
 
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        if self.skills.is_some() && !self.files.is_empty() {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.skills.is_some() && (!self.files.is_empty() || !self.runtime_before.is_empty()) {
             return Err(Error::InvalidState);
+        }
+        for (key, spec) in &self.runtime_before {
+            crate::config::validate_id(key)?;
+            spec.validate()?;
         }
         for file in &self.files {
             validate_target(&file.path, file.harness, &file.before, &file.after)?;
@@ -272,6 +302,10 @@ impl Journal {
                     .secret_refs
                     .iter()
                     .any(|uri| !uri.matches(&self.tx_id, file.harness, server))
+                    || edit
+                        .previous
+                        .as_ref()
+                        .is_some_and(|v| !file.trusted_previous(server, v))
                     || edit
                         .previous
                         .iter()
@@ -320,8 +354,52 @@ pub(crate) fn redacted_entry(entry: &Value) -> Value {
     copy
 }
 
-/// PR 3 only journals known, non-secret structures. New adapter fields
-/// must be considered explicitly before being copied into runtime data.
+/// Only explicitly public configuration maps are eligible for persistence.
+/// Live harness maps additionally require matching ledger ownership.
+fn public_value(key: &str, value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    if crate::config::validate_id(key).is_err() {
+        return false;
+    }
+    if text == applied_snapshot::PLACEHOLDER {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    ![
+        "key",
+        "auth",
+        "token",
+        "cookie",
+        "secret",
+        "pass",
+        "credential",
+        "session",
+        "bearer",
+        "signature",
+        "private",
+        "access",
+        "pwd",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+        && !text.contains(['\0', '\r', '\n'])
+        && !text.starts_with("secret://")
+        && !text.starts_with("env://")
+        && redact::text(text) == text
+}
+
+pub fn has_plain_maps(entry: &Value) -> bool {
+    ["env", "headers", "http_headers"].iter().any(|field| {
+        entry
+            .get(field)
+            .and_then(Value::as_object)
+            .is_some_and(|map| map.values().any(|v| v != applied_snapshot::PLACEHOLDER))
+    })
+}
+
+/// New adapter fields must be considered explicitly before persistence.
 pub fn safe_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
@@ -339,7 +417,9 @@ pub fn safe_entry(entry: &Value) -> bool {
         "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec" => v.is_number(),
         "auth" => v.as_str() == Some("oauth"),
         "enabled" | "disabled" => v.is_boolean(),
-        "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),
+        "env" | "headers" | "http_headers" => v
+            .as_object()
+            .is_some_and(|m| m.iter().all(|(k, v)| public_value(k, v))),
         _ => false,
     })
 }

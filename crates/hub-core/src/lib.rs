@@ -23,7 +23,7 @@ pub enum Error {
     UnsupportedTargetShape,
     #[error("invalid or unsupported server configuration")]
     InvalidServer,
-    #[error("cannot sync or take over secret-bearing entries until backup secret storage is available. Use rename or exclude for a collision")]
+    #[error("cannot safely journal this entry. Use secret references or resolve the collision with rename or exclude")]
     UnsafeJournal,
     #[error("invalid ownership ledger or rollback journal")]
     InvalidState,

@@ -229,6 +229,7 @@ fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Erro
 
 impl<'a> Store<'a> {
     pub fn open(paths: &'a HostPaths) -> Result<Self, Error> {
+        paths.check_secret_paths()?;
         let lock = ProcessLock::lock(paths)?;
         let original = read(paths, Path::new("state.json"))?;
         let mut ledger: Ledger = original
@@ -401,6 +402,20 @@ impl<'a> Store<'a> {
         patch: &FilePatch,
         mutable: &[&str],
     ) -> Result<(), Error> {
+        self.begin_with_snapshot(tx, rollback, patch, mutable, None)
+    }
+
+    pub fn begin_with_snapshot(
+        &mut self,
+        tx: &str,
+        rollback: bool,
+        patch: &FilePatch,
+        mutable: &[&str],
+        snapshot: Option<super::AppliedSnapshot>,
+    ) -> Result<(), Error> {
+        if let Some(spec) = &snapshot {
+            spec.validate(self.paths)?;
+        }
         if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
@@ -412,6 +427,7 @@ impl<'a> Store<'a> {
             after.harness = Some(patch.harness);
         }
         self.ledger.pending = Some(Pending {
+            snapshot,
             tx_id: tx.to_owned(),
             rollback,
             path: patch.path.clone(),
@@ -525,6 +541,11 @@ impl<'a> Store<'a> {
     pub fn finish(&mut self, applied: bool, persist: bool) -> Result<(), Error> {
         let pending = self.ledger.pending.take().ok_or(Error::InvalidState)?;
         if applied {
+            if persist {
+                if let Some(snapshot) = pending.snapshot {
+                    snapshot.save(self.paths, &self.lock)?;
+                }
+            }
             self.ledger.targets.insert(pending.path, pending.after);
             if pending.rollback {
                 self.ledger.active.retain(|id| *id != pending.tx_id);
@@ -831,7 +852,7 @@ impl<'a> Store<'a> {
     pub fn prune(
         &mut self,
         retention: Retention,
-        mut remove_secrets: impl FnMut(&str) -> Result<(), Error>,
+        mut remove_secrets: impl FnMut(&ProcessLock, &str) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
@@ -891,7 +912,7 @@ impl<'a> Store<'a> {
                 self.ledger.active.retain(|s| s != &tx);
                 self.save()?;
             }
-            remove_secrets(&tx)?;
+            remove_secrets(&self.lock, &tx)?;
             if let Some(change) = skills {
                 for (prefix, state) in [("", change.before), ("undo-", change.after)] {
                     for (id, links) in state.links {
@@ -1032,7 +1053,7 @@ mod tests {
             store.record(&journal).unwrap();
         }
         let mut removed = vec![];
-        let mut hook = |id: &str| {
+        let mut hook = |_: &ProcessLock, id: &str| {
             removed.push(id.to_owned());
             Ok(())
         };

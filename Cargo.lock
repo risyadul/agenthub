@@ -217,6 +217,7 @@ dependencies = [
  "clap",
  "hub-adapters",
  "hub-core",
+ "hub-secrets",
  "hub-server",
  "serde_json",
  "tempfile",
