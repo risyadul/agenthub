@@ -360,3 +360,42 @@ fn r2_block_004_assignment_values_are_checked_independently() {
         assert_eq!(json(&json!({"args":[arg]})), json!({"args":[arg]}));
     }
 }
+
+fn check_assigned_credentials(option: &str) {
+    for value in [
+        "-pfixture",
+        "-ufixture",
+        "-Hfixture",
+        "PWD=fixture",
+        "--arg=-pfixture",
+    ] {
+        let arg = format!("{option}={value}");
+        assert_hidden_everywhere(&arg, "fixture");
+        assert!(!safe_inline(&arg, true));
+    }
+    for value in ["/tmp", "-1"] {
+        let arg = format!("{option}={value}");
+        assert!(safe_inline(&arg, true));
+        assert_eq!(text(&arg), arg);
+    }
+}
+
+#[test]
+fn r3_block_004_one_word_assignment() {
+    check_assigned_credentials("--arg");
+}
+
+#[test]
+fn r3_block_004_two_component_assignment() {
+    check_assigned_credentials("--extra-arg");
+    check_assigned_credentials("--Extra_Arg2");
+}
+
+#[test]
+fn r3_block_004_checks_both_sides_for_opaque_tokens() {
+    let opaque = "abcd_EFGH_12345678901234";
+    for arg in [format!("--{opaque}=/tmp"), format!("--arg={opaque}")] {
+        assert!(!safe_inline(&arg, true));
+        assert_hidden_everywhere(&arg, opaque);
+    }
+}

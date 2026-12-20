@@ -104,12 +104,13 @@ async fn editor_authorization_and_busy_lock_matrix() {
             .await
             .is_empty());
         }
-        tokio::time::timeout(
+        let body = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             check(&app, req(method, path, body), 409),
         )
         .await
         .expect("busy request must not queue");
+        assert!(body.is_empty());
         if method == "POST" && path == "adopt" {
             // Admission consumed this valid preview before hitting the lock.
             assert!(app.auth.lock().unwrap().previews.is_empty());
@@ -656,5 +657,67 @@ async fn r2_block_004_assignment_boundaries_across_preview_post_and_inventory() 
         let row = current_row(&app).await;
         assert_eq!(row["editable"], allowed);
         assert_eq!(row.to_string().contains(arg), allowed);
+    }
+}
+
+const ASSIGNED_CREDENTIALS: [&str; 6] = [
+    "--arg=-pfixture",
+    "--extra-arg=-pfixture",
+    "--arg=-ufixture",
+    "--extra-arg=-Hfixture",
+    "--arg=PWD=fixture",
+    "--extra-arg=--arg=-pfixture",
+];
+
+async fn reject_assigned_credentials(route: &str) {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.paths.create_config_dir().unwrap();
+    let hub = app.paths.config_dir().join("hub.toml");
+    let mcp = app.paths.config_dir().join("mcp.toml");
+    let original = "schema_version=1\n# unchanged\n";
+    fs::write(&hub, original).unwrap();
+    fs::write(&mcp, original).unwrap();
+    for arg in ASSIGNED_CREDENTIALS {
+        let body = check(&app, req("POST", route, command(arg)), 422).await;
+        assert!(body.is_empty());
+        for file in [&hub, &mcp] {
+            assert!(fs::read(file).unwrap() == original.as_bytes());
+        }
+        assert!(!app.paths.data_dir().join("secrets.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn r3_block_004_preview_rejects_assigned_credentials() {
+    reject_assigned_credentials("mcp?preview").await;
+}
+
+#[tokio::test]
+async fn r3_block_004_post_rejects_assigned_credentials() {
+    reject_assigned_credentials("mcp").await;
+}
+
+#[tokio::test]
+async fn r3_block_004_inventory_withholds_assigned_credentials_and_revision() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.paths.create_config_dir().unwrap();
+    let mcp = app.paths.config_dir().join("mcp.toml");
+    for arg in ASSIGNED_CREDENTIALS {
+        let source = format!("schema_version=1\n[servers.docs]\ncommand='npx'\nargs=['{arg}']\n");
+        fs::write(&mcp, &source).unwrap();
+        let body = check(&app, req("GET", "mcp", Value::Null), 200).await;
+        assert!(!body.contains("fixture"));
+        let view: Value = serde_json::from_str(&body).unwrap();
+        let row = &view["servers"][0];
+        assert_eq!(row["editable"], false);
+        assert!(row["connection"].is_null() && row["revision"].is_null());
+        assert!(row["effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| { target["state"] == "redacted" && target["connection"].is_null() }));
+        assert!(fs::read(&mcp).unwrap() == source.as_bytes());
     }
 }

@@ -52,3 +52,20 @@ test('R2 BLOCK-004 permits path and negative values and rejects opaque values an
   ])
     assert.ok(sensitiveArgument(arg))
 })
+
+test('R3 BLOCK-004 checks one-word and two-component option operands', () => {
+  for (const name of ['--arg', '--extra-arg', '--Extra_Arg2']) {
+    for (const value of ['-pfixture', '-ufixture', '-Hfixture', 'abcd_EFGH_12345678901234'])
+      assert.ok(sensitiveArgument(name + '=' + value))
+    for (const value of ['/tmp', '-1']) assert.ok(!sensitiveArgument(name + '=' + value))
+  }
+})
+
+test('R3 BLOCK-004 checks opaque outer names and nested credentials', () => {
+  for (const arg of [
+    '--abcd_EFGH_12345678901234=/tmp',
+    '--arg=PWD=fixture',
+    '--extra-arg=--arg=-pfixture',
+  ])
+    assert.ok(sensitiveArgument(arg))
+})
