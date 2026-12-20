@@ -3,10 +3,10 @@ use hub_core::{planner, Error, HostPaths};
 use serde_json::json;
 
 pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
-    let store = super::open_store(paths, false)?;
+    let mut store = super::open_store(paths, false)?;
     let mut reports = vec![];
     let mut all_clean = true;
-    for (session, plan) in Session::plans(paths, &store, &Default::default())? {
+    for (session, plan) in Session::plans(paths, &mut store, &Default::default())? {
         let name = match session.adapter.id() {
             hub_adapters::HarnessId::Claude => "Claude Code",
             hub_adapters::HarnessId::Antigravity => "Antigravity",

@@ -31,15 +31,25 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
     let mut store = Store::open(paths)?;
     if let Some(id) = store.pending_harness()? {
-        let session = Session::open(paths, &store, adapter_for(id)?)?;
+        let adapter = adapter_for(id)?;
+        let path = adapter.target_path(paths)?;
+        let entries = adapter.read_entries(read_target(&path)?.as_deref())?;
         store.recover(
-            &session.path,
-            &session.entries,
-            session.adapter.capabilities().app_mutable_subfields,
+            &path,
+            &entries,
+            adapter.capabilities().app_mutable_subfields,
             write,
         )?;
     }
     Ok(store)
+}
+
+fn read_target(path: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 struct Session<'a> {
@@ -57,7 +67,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn plans(
         paths: &'a HostPaths,
-        store: &Store<'_>,
+        store: &mut Store<'_>,
         choices: &BTreeMap<String, Resolution>,
     ) -> Result<Vec<(Self, Plan)>, Error> {
         let hub = Config::parse(
@@ -155,20 +165,18 @@ impl<'a> Session<'a> {
 
     fn open(
         paths: &'a HostPaths,
-        store: &Store<'_>,
+        store: &mut Store<'_>,
         adapter: &'static dyn HarnessAdapter,
     ) -> Result<Self, Error> {
         let path = adapter.target_path(paths)?;
-        let raw = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let raw = read_target(&path)?;
         let read = adapter.read_target(raw.as_deref())?;
-        let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
-        if ownership.harness.is_some_and(|id| id != adapter.id()) {
-            return Err(Error::InvalidDestination);
-        }
+        let ownership = store.verified_ownership(
+            &path,
+            adapter.id(),
+            &read.entries,
+            adapter.capabilities().app_mutable_subfields,
+        )?;
         Ok(Self {
             paths,
             adapter,
@@ -277,7 +285,7 @@ mod tests {
         )
         .unwrap();
         let mut store = open_store(&paths, true).unwrap();
-        let (session, plan) = Session::plans(&paths, &store, &BTreeMap::new())
+        let (session, plan) = Session::plans(&paths, &mut store, &BTreeMap::new())
             .unwrap()
             .pop()
             .unwrap();

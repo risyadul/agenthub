@@ -318,3 +318,31 @@ fn block_006_inference_cannot_restore_a_missing_key() {
     assert_eq!(snapshot(&f), before);
     assert_eq!(fs::read_to_string(f.target).unwrap(), "{}");
 }
+
+#[test]
+fn verified_legacy_codex_upgrade_preserves_live_toggle() {
+    let f = fixture();
+    enable(&f, "'codex'");
+    configure(&f, "[servers.github]\ncommand='github'");
+    f.run(&["sync"], 0);
+    let (state, _) = legacy_state(&f);
+    let mut data = read_json(&state);
+    expire_first(&f, &mut data);
+    write_private(&state, &data);
+    let target = f.home.path().join("custom/config.toml");
+    let live = "[mcp_servers.github]\ncommand='github'\nenabled=false\n";
+    fs::write(&target, live).unwrap();
+    f.run(&["sync"], 0);
+    assert_eq!(fs::read_to_string(&target).unwrap(), live);
+    let stored = read_json(&state);
+    assert_eq!(
+        stored["targets"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["harness"],
+        "codex"
+    );
+    assert_eq!(stored["active"], json!([]));
+}

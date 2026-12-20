@@ -50,7 +50,7 @@ pub fn run(
             return Err(Error::StaleTransaction);
         }
     }
-    let session = Session::open(paths, &store, super::adapter_for(file.harness)?)?;
+    let session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
     for notice in &session.notices {
         eprintln!("{notice}");
     }

@@ -22,6 +22,8 @@ pub enum Error {
     UnsafeJournal,
     #[error("invalid ownership ledger or rollback journal")]
     InvalidState,
+    #[error("cannot verify legacy ownership. Reconcile the harness file with its saved entries before syncing")]
+    UnverifiedOwnership,
     #[error("no matching active rollback transaction")]
     UnknownTransaction,
     #[error("transaction conflicts with later changes. Roll back newer changes first")]

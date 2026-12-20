@@ -103,46 +103,7 @@ fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Erro
     if path == crate::paths::resolved(paths.codex_home()?, None)?.join("config.toml") {
         return Ok(HarnessId::Codex);
     }
-    Err(Error::InvalidState)
-}
-
-fn bind_legacy(paths: &HostPaths, ledger: &mut Ledger) -> Result<bool, Error> {
-    let mut unbound = ledger
-        .targets
-        .iter_mut()
-        .filter(|(_, o)| o.harness.is_none() && nonempty(o))
-        .peekable();
-    if unbound.peek().is_none() {
-        return Ok(false);
-    }
-    let mut retained = BTreeMap::new();
-    for tx in &ledger.active {
-        retained.insert(tx.as_str(), journal_target(paths, tx)?);
-    }
-    for (path, owner) in unbound {
-        // Choices have no last_tx. All retained transactions for this
-        // destination must agree, as must each key's own provenance.
-        let mut writers = retained
-            .values()
-            .filter(|file| &file.path == path)
-            .map(|file| file.harness);
-        let harness = match writers.next() {
-            Some(id) => id,
-            None => direct_legacy_owner(paths, path)?,
-        };
-        if writers.any(|other| other != harness) {
-            return Err(Error::InvalidState);
-        }
-        for key in owner.keys.values() {
-            match retained.get(key.last_tx.as_str()) {
-                Some(file) if &file.path == path => (),
-                None if direct_legacy_owner(paths, path)? == harness => (), // Pruned base journal.
-                _ => return Err(Error::InvalidState),
-            }
-        }
-        owner.harness = Some(harness);
-    }
-    Ok(true)
+    Err(Error::UnverifiedOwnership)
 }
 
 impl<'a> Store<'a> {
@@ -174,14 +135,71 @@ impl<'a> Store<'a> {
                 .cloned()
                 .collect();
         }
-        let upgraded = bind_legacy(paths, &mut ledger)?;
         Ok(Self {
-            upgraded,
+            upgraded: false,
             paths,
             lock,
             original,
             ledger,
         })
+    }
+
+    /// Resolve only the selected target. Unrelated path-only records must
+    /// survive saves, retention and recovery without acquiring a harness.
+    pub fn verified_ownership(
+        &mut self,
+        path: &Path,
+        harness: HarnessId,
+        entries: &Entries,
+        mutable: &[&str],
+    ) -> Result<Ownership, Error> {
+        let Some(owner) = self.ledger.targets.get_mut(path) else {
+            return Ok(Ownership::default());
+        };
+        if let Some(bound) = owner.harness {
+            if bound != harness {
+                return Err(Error::InvalidDestination);
+            }
+            return Ok(owner.clone());
+        }
+        if !nonempty(owner) {
+            return Ok(owner.clone());
+        }
+
+        let mut retained = BTreeMap::new();
+        let mut witnessed = false;
+        for tx in &self.ledger.active {
+            let target = journal_target(self.paths, tx)?;
+            if target.path == path {
+                if target.harness != harness {
+                    return Err(Error::UnverifiedOwnership);
+                }
+                witnessed = true;
+            }
+            retained.insert(tx.as_str(), target);
+        }
+        // Without keys, only a retained writer can attest to saved choices.
+        if !witnessed && owner.keys.is_empty() {
+            return Err(Error::UnverifiedOwnership);
+        }
+        let mut inferred = false;
+        for key in owner.keys.values() {
+            match retained.get(key.last_tx.as_str()) {
+                Some(file) if file.path == path => (),
+                Some(_) => return Err(Error::UnverifiedOwnership),
+                None => inferred = true,
+            }
+        }
+        // A current path is only a candidate. It may have been reused after
+        // the old link was retired. Verify all keys before granting ownership.
+        if (inferred && direct_legacy_owner(self.paths, path)? != harness)
+            || !owner.drift(entries, mutable).is_empty()
+        {
+            return Err(Error::UnverifiedOwnership);
+        }
+        owner.harness = Some(harness);
+        self.upgraded = true;
+        Ok(owner.clone())
     }
 
     /// Validate the pending transaction against both sides of the ledger
@@ -322,7 +340,22 @@ impl<'a> Store<'a> {
         // identical takeover, or unknown first claim needs confirmation.
         match (before, after) {
             (true, false) => self.finish(false, persist),
-            (false, true) if !first_claim => self.finish(true, persist),
+            (false, true) if !first_claim => {
+                // The transaction images already verify touched keys. Check
+                // inherited keys too before binding an older ledger.
+                if ownership.is_some_and(|o| o.harness.is_none() && nonempty(o))
+                    && pending.after.keys.iter().any(|(key, owner)| {
+                        !pending.expected.contains_key(key)
+                            && !pending.require_absent.contains(key)
+                            && entries
+                                .get(key)
+                                .is_none_or(|v| canonical_hash(v, mutable) != owner.sha256)
+                    })
+                {
+                    return Err(Error::RecoveryRequired(pending.tx_id.clone()));
+                }
+                self.finish(true, persist)
+            }
             _ => Err(Error::RecoveryRequired(pending.tx_id.clone())),
         }
     }
