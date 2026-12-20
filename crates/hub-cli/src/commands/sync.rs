@@ -124,6 +124,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     if !changed {
         println!("Already in sync.");
     }
+    store.save_upgrade()?;
     store.prune(Retention::default(), |_| Ok(()))?;
     Ok(0)
 }

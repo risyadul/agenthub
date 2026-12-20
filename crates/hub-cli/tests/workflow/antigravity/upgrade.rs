@@ -230,6 +230,20 @@ fn prune_expires_a_private_old_url_without_replaying_it() {
 #[test]
 fn pending_old_url_recovers_only_metadata_and_binds_the_owner() {
     let (f, state, journal) = old_http_transaction(true);
+    // Automatic recovery requires distinct before/after images of an
+    // already-owned key. The earlier transaction has aged out of retention.
+    let mut ledger = read_json(&state);
+    let mut record = read_json(&journal);
+    let file = &mut record["files"][0];
+    let old = json!({"command":"github"});
+    let hash = canonical_hash(&old, &[]);
+    let prior = json!({"keys":{"github":{"sha256":hash,"last_tx":"expired"}},"choices":{}});
+    ledger["targets"][file["path"].as_str().unwrap()] = prior.clone();
+    ledger["pending"]["previous"] = json!({"github":hash});
+    file["before"] = prior;
+    file["edits"]["github"]["previous"] = old;
+    write_private(&state, &ledger);
+    write_private(&journal, &record);
     let before = fs::read(&state).unwrap();
     let record = read_json(&journal);
     let path = record["files"][0]["path"].as_str().unwrap();
@@ -243,4 +257,73 @@ fn pending_old_url_recovers_only_metadata_and_binds_the_owner() {
     assert_eq!(ledger["active"][0], record["tx_id"]);
     assert_eq!(fs::read(path).unwrap(), target);
     assert_eq!(read_json(&journal), record);
+}
+
+#[test]
+fn retained_antigravity_metadata_identifies_an_unbound_writer() {
+    let f = json_fixture(false);
+    f.run(&["sync"], 0);
+    let (state, journal) = legacy_state(&f);
+    let record = read_json(&journal);
+    let path = record["files"][0]["path"].as_str().unwrap();
+    f.run(&["sync"], 0);
+    assert_eq!(read_json(&state)["targets"][path]["harness"], "antigravity");
+    f.run(&["rollback"], 0);
+    assert_eq!(strict(&f)["mcpServers"], json!({}));
+}
+
+#[test]
+fn mismatched_pending_metadata_never_changes_the_ledger() {
+    let (f, state, journal) = old_http_transaction(true);
+    let original = read_json(&journal);
+    let ledger = read_json(&state);
+    for mismatch in ["path", "tx", "extra-file", "ownership"] {
+        let mut record = original.clone();
+        let mut pending = ledger.clone();
+        match mismatch {
+            "path" => record["files"][0]["path"] = json!(f.target),
+            "tx" => record["tx_id"] = "other".into(),
+            "extra-file" => record["files"] = json!([record["files"][0], record["files"][0]]),
+            _ => pending["pending"]["after"]["harness"] = "antigravity".into(),
+        }
+        write_private(&journal, &record);
+        write_private(&state, &pending);
+        let before = fs::read(&state).unwrap();
+        let output = f.run(&["sync"], 1);
+        assert!(!output.contains(OLD_URL));
+        assert_eq!(fs::read(&state).unwrap(), before);
+        assert_eq!(read_json(&journal), record);
+        assert!(!f.target.exists());
+    }
+}
+
+#[test]
+fn ambiguous_legacy_first_claim_needs_explicit_confirmation_without_replay() {
+    for decision in ["applied", "aborted"] {
+        let (f, state, journal) = old_http_transaction(true);
+        let before = fs::read(&state).unwrap();
+        let record = read_json(&journal);
+        let tx = record["tx_id"].as_str().unwrap();
+        let path = record["files"][0]["path"].as_str().unwrap();
+        let target = fs::read(path).unwrap();
+        for args in [&["status", "--json"][..], &["sync"]] {
+            let output = f.run(args, 1);
+            assert!(output.contains("recover") && !output.contains(OLD_URL));
+            assert_eq!(fs::read(&state).unwrap(), before);
+        }
+        let output = f.run(&["rollback", "--tx", tx, "--recover", decision], 0);
+        assert!(!output.contains(OLD_URL));
+        let ledger = read_json(&state);
+        assert!(ledger.get("pending").is_none());
+        assert_eq!(fs::read(path).unwrap(), target);
+        if decision == "applied" {
+            assert_eq!(ledger["targets"][path]["harness"], "claude");
+            assert_eq!(ledger["active"], json!([tx]));
+            assert_eq!(read_json(&journal), record);
+            assert!(!f.run(&["rollback"], 1).contains(OLD_URL));
+        } else {
+            assert_eq!(ledger["active"], json!([]));
+            assert!(!journal.exists());
+        }
+    }
 }

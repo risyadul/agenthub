@@ -1,11 +1,17 @@
-use super::{canonical_hash, Entries, FilePatch, Journal, Ledger, Pending};
+use super::{canonical_hash, Entries, FilePatch, HarnessId, Journal, Ledger, Ownership, Pending};
 use crate::{
     fs::{CasFileWriter, ProcessLock},
     permissions::{assert_private_file, platform},
     Error, HostPaths,
 };
+use serde::{
+    de::{DeserializeOwned, IgnoredAny},
+    Deserialize,
+};
 use std::{
+    collections::BTreeMap,
     fs,
+    io::BufReader,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +37,7 @@ pub struct Store<'a> {
     lock: ProcessLock,
     original: Option<Vec<u8>>,
     pub ledger: Ledger,
+    upgraded: bool,
 }
 
 fn journal_path(tx: &str) -> Result<PathBuf, Error> {
@@ -45,6 +52,84 @@ fn read(paths: &HostPaths, relative: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
     assert_private_file(&path)?;
     Ok(Some(fs::read(path)?))
+}
+
+// Recovery and retention need only transaction identity, never the entry
+// values. Stream past edits without loading or admitting them for replay.
+#[derive(Deserialize)]
+struct JournalHeader<F> {
+    tx_id: String,
+    created_at: u64,
+    files: F,
+}
+
+#[derive(Deserialize)]
+struct JournalTarget {
+    harness: HarnessId,
+    path: PathBuf,
+}
+
+fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeader<F>, Error> {
+    platform::verify_private(file)?;
+    let header: JournalHeader<F> =
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| Error::InvalidState)?;
+    if header.tx_id != tx {
+        return Err(Error::InvalidState);
+    }
+    Ok(header)
+}
+
+fn journal_target(paths: &HostPaths, tx: &str) -> Result<JournalTarget, Error> {
+    let path = paths.runtime_destination(&journal_path(tx)?)?;
+    let file = platform::open_target(&path, false)?;
+    let [target] = header::<[JournalTarget; 1]>(&file, tx)?.files;
+    if !target.path.is_absolute() {
+        return Err(Error::InvalidState);
+    }
+    Ok(target)
+}
+
+fn nonempty(owner: &Ownership) -> bool {
+    !owner.keys.is_empty() || !owner.choices.is_empty()
+}
+
+// The original path-only format shipped with just Claude. A retained
+// single-target journal also identifies the writer, including pre-binding
+// Antigravity transactions. Never infer ownership from today's symlinks.
+fn bind_legacy(paths: &HostPaths, ledger: &mut Ledger) -> Result<bool, Error> {
+    let mut unbound = ledger
+        .targets
+        .iter_mut()
+        .filter(|(_, o)| o.harness.is_none() && nonempty(o))
+        .peekable();
+    if unbound.peek().is_none() {
+        return Ok(false);
+    }
+    let mut retained = BTreeMap::new();
+    for tx in &ledger.active {
+        retained.insert(tx.as_str(), journal_target(paths, tx)?);
+    }
+    for (path, owner) in unbound {
+        // Choices have no last_tx. All retained transactions for this
+        // destination must agree, as must each key's own provenance.
+        let mut writers = retained
+            .values()
+            .filter(|file| &file.path == path)
+            .map(|file| file.harness);
+        let harness = writers.next().unwrap_or(HarnessId::Claude);
+        if writers.any(|other| other != harness) {
+            return Err(Error::InvalidState);
+        }
+        for key in owner.keys.values() {
+            match retained.get(key.last_tx.as_str()) {
+                Some(file) if &file.path == path => (),
+                None if harness == HarnessId::Claude => (), // Pruned base journal.
+                _ => return Err(Error::InvalidState),
+            }
+        }
+        owner.harness = Some(harness);
+    }
+    Ok(true)
 }
 
 impl<'a> Store<'a> {
@@ -76,12 +161,48 @@ impl<'a> Store<'a> {
                 .cloned()
                 .collect();
         }
+        let upgraded = bind_legacy(paths, &mut ledger)?;
         Ok(Self {
+            upgraded,
             paths,
             lock,
             original,
             ledger,
         })
+    }
+
+    /// Validate the pending transaction against both sides of the ledger
+    /// before dispatching recovery, including a legacy unbound after-image.
+    pub fn pending_harness(&mut self) -> Result<Option<HarnessId>, Error> {
+        let Some(pending) = self.ledger.pending.as_mut() else {
+            return Ok(None);
+        };
+        let target = journal_target(self.paths, &pending.tx_id)?;
+        if pending.rollback != self.ledger.active.contains(&pending.tx_id)
+            || target.path != pending.path
+            || pending.after.harness.is_some_and(|id| id != target.harness)
+            || self
+                .ledger
+                .targets
+                .get(&pending.path)
+                .and_then(|o| o.harness)
+                .is_some_and(|id| id != target.harness)
+        {
+            return Err(Error::InvalidState);
+        }
+        if nonempty(&pending.after) {
+            pending.after.harness = Some(target.harness);
+        }
+        Ok(Some(target.harness))
+    }
+
+    /// A successful no-op sync may still need to persist the upgrade.
+    /// Read-only commands and failed plans never write this migration.
+    pub fn save_upgrade(&mut self) -> Result<(), Error> {
+        if self.upgraded {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn lock(&self) -> &ProcessLock {
@@ -97,6 +218,7 @@ impl<'a> Store<'a> {
             Ok(bytes.clone())
         })?;
         self.original = Some(bytes);
+        self.upgraded = false;
         Ok(())
     }
 
@@ -112,11 +234,18 @@ impl<'a> Store<'a> {
         if self.ledger.pending.is_some() {
             return Err(Error::InvalidState);
         }
+        let mut after = patch.after.clone();
+        if nonempty(&after) {
+            if after.harness.is_some_and(|id| id != patch.harness) {
+                return Err(Error::InvalidState);
+            }
+            after.harness = Some(patch.harness);
+        }
         self.ledger.pending = Some(Pending {
             tx_id: tx.to_owned(),
             rollback,
             path: patch.path.clone(),
-            after: patch.after.clone(),
+            after,
             require_absent: patch.required_absences().cloned().collect(),
             previous: patch
                 .edits
@@ -201,10 +330,14 @@ impl<'a> Store<'a> {
         if pending.tx_id != tx || pending.path != path {
             return Err(Error::UnknownTransaction);
         }
-        let journal = self.journal(tx)?;
-        if !matches!(journal.files.as_slice(), [file] if file.path == path) {
-            return Err(Error::InvalidState);
-        }
+        // Confirmation changes the ledger only. Validate transaction identity
+        // without admitting the journal's values for replay.
+        self.pending_harness()?.ok_or(Error::UnknownTransaction)?;
+        let pending = self
+            .ledger
+            .pending
+            .as_ref()
+            .ok_or(Error::UnknownTransaction)?;
         if applied && !pending.require_absent.is_empty() {
             validate(&pending.require_absent)?;
         }
@@ -244,7 +377,7 @@ impl<'a> Store<'a> {
         let file = parent.target(name, false)?;
         platform::verify_private(&file)?;
         let id = platform::file_identity(&file)?;
-        self.journal(tx)?;
+        header::<[JournalTarget; 1]>(&file, tx)?;
         parent.verify(dir)?;
         if !parent.remove(name, id)? {
             return Err(Error::PathChanged);
@@ -301,7 +434,7 @@ impl<'a> Store<'a> {
             }
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
-            let created = self.journal(tx)?.created_at;
+            let created = header::<Vec<IgnoredAny>>(&file, tx)?.created_at;
             let modified = file
                 .metadata()?
                 .modified()?

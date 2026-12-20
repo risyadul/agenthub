@@ -26,27 +26,12 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
         .ok_or(Error::InvalidState)
 }
 
-fn pending_adapter(store: &Store<'_>, tx: &str) -> Result<&'static dyn HarnessAdapter, Error> {
-    let pending = store
-        .ledger
-        .pending
-        .as_ref()
-        .filter(|pending| pending.tx_id == tx)
-        .ok_or(Error::UnknownTransaction)?;
-    let journal = store.journal(tx)?;
-    match journal.files.as_slice() {
-        [file] if file.path == pending.path => adapter_for(file.harness),
-        _ => Err(Error::InvalidState),
-    }
-}
-
 // A pending intent belongs to its journal's adapter, even if the user
 // changed enabled_harnesses before restarting the interrupted command.
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
     let mut store = Store::open(paths)?;
-    if let Some(pending) = &store.ledger.pending {
-        let adapter = pending_adapter(&store, &pending.tx_id)?;
-        let session = Session::open(paths, &store, adapter)?;
+    if let Some(id) = store.pending_harness()? {
+        let session = Session::open(paths, &store, adapter_for(id)?)?;
         store.recover(
             &session.path,
             &session.entries,

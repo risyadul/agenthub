@@ -13,7 +13,8 @@ pub fn run(
     if let Some(applied) = recovery {
         let mut store = Store::open(paths)?;
         let tx = tx.ok_or(Error::UnknownTransaction)?;
-        let adapter = super::pending_adapter(&store, &tx)?;
+        let adapter =
+            super::adapter_for(store.pending_harness()?.ok_or(Error::UnknownTransaction)?)?;
         let path = adapter.target_path(paths)?;
         store.confirm(&path, &tx, applied, |absent| {
             adapter.check_absence(paths, &path, absent)
@@ -21,13 +22,12 @@ pub fn run(
         println!("Confirmed transaction {tx}. Harness unchanged.");
         return Ok(0);
     }
+    let mut store = super::open_store(paths, true)?;
     if prune {
-        let mut store = Store::open(paths)?;
         let count = store.prune(Retention::default(), |_| Ok(()))?;
         println!("Pruned {count} transactions.");
         return Ok(0);
     }
-    let mut store = super::open_store(paths, true)?;
     let active = &store.ledger.active;
     let tx = tx
         .or_else(|| active.last().cloned())
