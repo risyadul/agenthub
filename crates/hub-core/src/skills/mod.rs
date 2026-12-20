@@ -43,7 +43,25 @@ pub(crate) fn plain(meta: &fs::Metadata) -> bool {
 /// All paths under a canonical root must retain their exact binding,
 /// including missing leaves and reparse points.
 pub fn direct(path: &Path) -> Result<(), Error> {
-    if !path.is_absolute() || resolved(path, None)? != path {
+    if canonical_direct(path)? != path {
+        return Err(Error::PathChanged);
+    }
+    Ok(())
+}
+
+/// Normalize an incoming spelling before storing a skill path. On Windows
+/// read_link may omit the verbatim prefix that canonicalize supplies.
+/// Check the original ancestors too, so a redirect cannot become a mount.
+pub(crate) fn canonical_direct(path: &Path) -> Result<PathBuf, Error> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Error::PathChanged);
+    }
+    let canonical = resolved(path, None)?;
+    if canonical != path && !crate::paths::same_root(path, &canonical) {
         return Err(Error::PathChanged);
     }
     for part in path.ancestors() {
@@ -53,7 +71,7 @@ pub fn direct(path: &Path) -> Result<(), Error> {
             _ => (),
         }
     }
-    Ok(())
+    Ok(canonical)
 }
 
 pub fn harness_path(paths: &HostPaths, relative: &str) -> Result<PathBuf, Error> {
@@ -268,6 +286,31 @@ pub fn backup(paths: &HostPaths, tx: &str, id: HarnessId, name: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn link_target_canonicalizes_spelling_without_accepting_redirects() {
+        let tmp = crate::private_tempdir();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let mount = root.join("kit");
+        let alias = root.join("alias");
+        fs::create_dir_all(mount.join("demo")).unwrap();
+        #[cfg(windows)]
+        junction::create(&mount, &alias).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&mount, &alias).unwrap();
+
+        let payload = fs::read_link(&alias).unwrap();
+        assert_eq!(
+            canonical_direct(&payload).unwrap().as_os_str(),
+            mount.as_os_str()
+        );
+        for indirect in [alias.clone(), alias.join("demo"), alias.join("missing")] {
+            assert!(matches!(
+                canonical_direct(&indirect),
+                Err(Error::PathChanged)
+            ));
+        }
+    }
+
     #[test]
     fn portable_names() {
         for bad in [
