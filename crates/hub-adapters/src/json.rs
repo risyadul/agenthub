@@ -6,8 +6,13 @@ use hub_core::{
     state::{Entries, FilePatch},
     Error,
 };
-use serde::Serialize;
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserializer, Serialize,
+};
+use serde_json::value::RawValue;
 use serde_json::{json, ser::PrettyFormatter, Serializer, Value};
+use std::collections::HashSet;
 use toml_edit::Item;
 
 fn indent(bytes: &[u8]) -> &[u8] {
@@ -23,11 +28,119 @@ fn indent(bytes: &[u8]) -> &[u8] {
     b"  "
 }
 
-pub fn entries(mut root: Value) -> Result<Entries, Error> {
-    match root.get_mut("mcpServers") {
-        None => Ok(Entries::new()),
-        Some(v) => serde_json::from_value(v.take()).map_err(|_| Error::UnsupportedTargetShape),
+// Keep the original scalar tokens separate from the planner's Value view.
+// Even arbitrary-precision Value normalizes exponent case and signs. Parse
+// each object as a sequence so duplicate decoded keys cannot overwrite data.
+pub enum Document {
+    Object(Vec<(String, Document)>),
+    Array(Vec<Document>),
+    Scalar(Box<RawValue>),
+    Edited(Value),
+}
+
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Object(fields) => serializer.collect_map(fields.iter().map(|(k, v)| (k, v))),
+            Self::Array(items) => items.serialize(serializer),
+            Self::Scalar(raw) => raw.serialize(serializer),
+            Self::Edited(entry) => entry.serialize(serializer),
+        }
     }
+}
+
+struct ObjectVisitor(usize);
+impl<'de> Visitor<'de> for ObjectVisitor {
+    type Value = Document;
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an object with unique members")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Document, M::Error> {
+        let mut seen = HashSet::new();
+        let mut fields = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            // serde_json interprets these decoded leading keys as internal
+            // representations with arbitrary_precision or raw_value enabled.
+            if fields.is_empty()
+                && matches!(
+                    key.as_str(),
+                    "$serde_json::private::Number" | "$serde_json::private::RawValue"
+                )
+            {
+                return Err(serde::de::Error::custom("reserved JSON key"));
+            }
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom("duplicate JSON key"));
+            }
+            let raw = map.next_value::<&RawValue>()?;
+            let child = parse(raw, self.0 + 1).map_err(serde::de::Error::custom)?;
+            fields.push((key, child));
+        }
+        Ok(Document::Object(fields))
+    }
+}
+
+fn parse(raw: &RawValue, depth: usize) -> Result<Document, Error> {
+    // Nested RawValue deserializers start with their own recursion budget.
+    if depth >= 128 {
+        return Err(Error::UnsupportedTargetShape);
+    }
+    let text = raw.get();
+    match text.as_bytes()[0] {
+        b'{' => serde_json::Deserializer::from_str(text)
+            .deserialize_map(ObjectVisitor(depth))
+            .map_err(|_| Error::UnsupportedTargetShape),
+        b'[' => {
+            let items: Vec<&RawValue> =
+                serde_json::from_str(text).map_err(|_| Error::UnsupportedTargetShape)?;
+            items
+                .into_iter()
+                .map(|item| parse(item, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Document::Array)
+        }
+        _ => {
+            // RawValue validates grammar but permits unpaired surrogate escapes.
+            if text.starts_with('"') {
+                serde_json::from_str::<String>(text).map_err(|_| Error::UnsupportedTargetShape)?;
+            }
+            Ok(Document::Scalar(raw.to_owned()))
+        }
+    }
+}
+
+pub fn document(bytes: &[u8], servers_only: bool) -> Result<Document, Error> {
+    let raw: &RawValue =
+        serde_json::from_slice(bytes).map_err(|_| Error::UnsupportedTargetShape)?;
+    let root = parse(raw, 0)?;
+    let Document::Object(fields) = &root else {
+        return Err(Error::UnsupportedTargetShape);
+    };
+    for (key, value) in fields {
+        if (key == "mcpServers" && !matches!(value, Document::Object(_)))
+            || (servers_only && key != "mcpServers")
+        {
+            return Err(Error::UnsupportedTargetShape);
+        }
+    }
+    Ok(root)
+}
+
+pub fn entries(root: &Document) -> Result<Entries, Error> {
+    let Document::Object(fields) = root else {
+        return Err(Error::UnsupportedTargetShape);
+    };
+    let Some((_, Document::Object(servers))) = fields.iter().find(|(k, _)| k == "mcpServers")
+    else {
+        return Ok(Entries::new());
+    };
+    servers
+        .iter()
+        .map(|(id, server)| {
+            let value = serde_json::to_value(server).map_err(|_| Error::UnsupportedTargetShape)?;
+            Ok((id.clone(), value))
+        })
+        .collect()
 }
 
 pub fn stdio(server: &Server<'_>) -> Result<Value, Error> {
@@ -74,27 +187,37 @@ pub fn add_maps(value: &mut Value, server: &Server<'_>) {
 }
 
 pub fn render_patch(
-    mut root: Value,
+    mut root: Document,
     raw: Option<&[u8]>,
     patch: &FilePatch,
     mutable: &[&str],
 ) -> Result<Vec<u8>, Error> {
-    let after = planner::patched(entries(root.clone())?, patch, mutable)?;
-    let servers = root
-        .as_object_mut()
-        .unwrap()
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .unwrap();
+    let mut after = planner::patched(entries(&root)?, patch, mutable)?;
+    let Document::Object(fields) = &mut root else {
+        return Err(Error::UnsupportedTargetShape);
+    };
+    if !fields.iter().any(|(k, _)| k == "mcpServers") {
+        fields.push(("mcpServers".into(), Document::Object(Vec::new())));
+    }
+    let Some((_, Document::Object(servers))) = fields.iter_mut().find(|(k, _)| k == "mcpServers")
+    else {
+        return Err(Error::UnsupportedTargetShape);
+    };
+    // Replacements retain their positions. Append only newly managed keys.
+    servers.retain_mut(|(key, entry)| {
+        if !patch.edits.contains_key(key) {
+            return true;
+        }
+        if let Some(value) = after.remove(key) {
+            *entry = Document::Edited(value);
+            true
+        } else {
+            false
+        }
+    });
     for key in patch.edits.keys() {
-        match after.get(key) {
-            Some(entry) => {
-                servers.insert(key.clone(), entry.clone());
-            }
-            None => {
-                servers.shift_remove(key);
-            }
+        if let Some(value) = after.remove(key) {
+            servers.push((key.clone(), Document::Edited(value)));
         }
     }
     let mut bytes = vec![];
@@ -104,5 +227,7 @@ pub fn render_patch(
     if raw.is_none_or(|s| s.ends_with(b"\n")) {
         bytes.push(b'\n');
     }
+    // Removing a server can promote a reserved marker to first position.
+    document(&bytes, false)?;
     Ok(bytes)
 }

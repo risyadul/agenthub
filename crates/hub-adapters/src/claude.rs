@@ -9,31 +9,8 @@ use std::path::PathBuf;
 
 pub struct ClaudeAdapter;
 
-fn document(raw: Option<&[u8]>) -> Result<Value, Error> {
-    let Some(bytes) = raw else {
-        return Ok(json!({}));
-    };
-    // With arbitrary_precision, serde_json interprets an object whose
-    // first key is this internal marker as a number. Check the first string
-    // after each opening brace before that distinction is lost. Let the
-    // JSON decoder handle escaped spellings of the key as well.
-    if bytes.split(|b| *b == b'{').skip(1).any(|part| {
-        serde_json::Deserializer::from_slice(part)
-            .into_iter::<String>()
-            .next()
-            .is_some_and(|key| key.is_ok_and(|s| s == "$serde_json::private::Number"))
-    }) {
-        return Err(Error::UnsupportedTargetShape);
-    }
-    let root: Value = serde_json::from_slice(bytes).map_err(|_| Error::UnsupportedTargetShape)?;
-    if !root.is_object()
-        || root
-            .get("mcpServers")
-            .is_some_and(|servers| !servers.is_object())
-    {
-        return Err(Error::UnsupportedTargetShape);
-    }
-    Ok(root)
+fn document(raw: Option<&[u8]>) -> Result<json::Document, Error> {
+    json::document(raw.unwrap_or(b"{}"), false)
 }
 
 impl HarnessAdapter for ClaudeAdapter {
@@ -54,7 +31,7 @@ impl HarnessAdapter for ClaudeAdapter {
         paths.harness_destination(&paths.home()?.join(".claude.json"))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
-        json::entries(document(raw)?)
+        json::entries(&document(raw)?)
     }
 
     fn render_entry(&self, server: &Server<'_>) -> Result<Value, Error> {
@@ -76,9 +53,7 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn render_patch(&self, raw: Option<&[u8]>, patch: &FilePatch) -> Result<Vec<u8>, Error> {
-        let output = json::render_patch(document(raw)?, raw, patch, &[])?;
-        self.validate_target_shape(&output)?;
-        Ok(output)
+        json::render_patch(document(raw)?, raw, patch, &[])
     }
 }
 

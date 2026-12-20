@@ -51,21 +51,10 @@ fn strip_comments(bytes: &mut [u8]) -> Result<bool, Error> {
     Ok(changed)
 }
 
-fn document(raw: Option<&[u8]>) -> Result<(Value, bool), Error> {
-    let Some(raw) = raw else {
-        return Ok((json!({}), false));
-    };
-    let mut bytes = raw.to_vec();
+fn document(raw: Option<&[u8]>) -> Result<(json::Document, bool), Error> {
+    let mut bytes = raw.unwrap_or(b"{}").to_vec();
     let comments = strip_comments(&mut bytes)?;
-    let root: Value = serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedTargetShape)?;
-    let obj = root.as_object().ok_or(Error::UnsupportedTargetShape)?;
-    if obj
-        .iter()
-        .any(|(key, value)| key != "mcpServers" || !value.is_object())
-    {
-        return Err(Error::UnsupportedTargetShape);
-    }
-    Ok((root, comments))
+    Ok((json::document(&bytes, true)?, comments))
 }
 
 impl HarnessAdapter for AntigravityAdapter {
@@ -97,7 +86,7 @@ impl HarnessAdapter for AntigravityAdapter {
         Ok(target)
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
-        json::entries(document(raw)?.0)
+        json::entries(&document(raw)?.0)
     }
     fn read_with_notices(
         &self,
@@ -108,7 +97,7 @@ impl HarnessAdapter for AntigravityAdapter {
         if comments {
             notices.push("Antigravity — Legacy JSONC comments will be removed on write. agy 1.5.32+ requires strict JSON.".into());
         }
-        json::entries(root)
+        json::entries(&root)
     }
     fn skip_reason(&self, server: &Server<'_>) -> Option<&'static str> {
         (server.is_http() && server.get("secret_headers").is_some()).then_some(SKIP)
