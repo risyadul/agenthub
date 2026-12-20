@@ -140,11 +140,7 @@ pub(super) fn execute(
     // staged mcp.toml, infer a target from a shim, or follow a moved alias.
     let targets = store.ledger.targets.clone();
     for (path, owner) in targets {
-        let has_choice = match server {
-            Some(name) => owner.choices.contains_key(&name.to_ascii_lowercase()),
-            None => !owner.choices.is_empty(),
-        };
-        if !has_choice && !owner.keys.keys().any(|k| selected(&owner, k, server)) {
+        if !hub_core::eject::targeted(&owner, server)? {
             continue;
         }
         let adapter = match owner.harness {
@@ -173,7 +169,7 @@ pub(super) fn execute(
         let files = FileSecretStore::under_lock(paths, store.lock());
         let mut sensitive = false;
         for (key, owner) in &patch.before.keys {
-            if !selected(&patch.before, key, server) {
+            if !selected(&patch.before, key, server)? {
                 continue;
             }
             let live = session.entries.get(key).ok_or(Error::StaleTransaction)?;
@@ -510,6 +506,7 @@ mod tests {
                 owner.keys.insert(
                     "demo".into(),
                     Owner {
+                        alias_source: None,
                         sha256: adapter.canonical_hash(&entry),
                         last_tx: "prior".into(),
                     },

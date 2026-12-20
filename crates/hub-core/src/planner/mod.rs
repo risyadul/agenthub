@@ -139,7 +139,7 @@ impl Target<'_> {
         let mut after = self.ownership.clone();
         let mut edits = BTreeMap::new();
         let mut collisions = vec![];
-        let mut wanted = BTreeSet::new();
+        let mut wanted = BTreeMap::new();
         let mut unresolved = BTreeSet::new();
         let mut used = BTreeSet::new();
         for (source, mut value) in desired {
@@ -163,12 +163,15 @@ impl Target<'_> {
                 }
                 None => (),
             }
-            let name = match after.choices.get(&id) {
+            let (name, alias_source) = match after.choices.get(&id) {
                 Some(Choice::Exclude) => continue,
-                Some(Choice::Rename(alias)) => alias,
-                None => &source,
+                Some(Choice::Rename(alias)) => (alias, Some(id.clone())),
+                None => (&source, None),
             };
-            if !wanted.insert(name.to_ascii_lowercase()) {
+            if wanted
+                .insert(name.to_ascii_lowercase(), id.clone())
+                .is_some()
+            {
                 return Err(Error::InvalidCollision);
             }
             let mut matches = self
@@ -205,12 +208,22 @@ impl Target<'_> {
             }
             preserve_mutable(&mut value, live, self.mutable);
             let hash = canonical_hash(&value, self.mutable);
-            if live == Some(&value) && owned.is_some_and(|o| o.sha256 == hash) {
+            // Reassignment is reversible even when the native shim and
+            // credential references are identical. Record a CAS edit for
+            // that key so later changes also invalidate this inverse.
+            if live == Some(&value)
+                && owned.is_some_and(|o| o.sha256 == hash && o.alias_source == alias_source)
+                && self
+                    .ownership
+                    .logical_name(&key)
+                    .is_ok_and(|s| s.eq_ignore_ascii_case(&source))
+            {
                 continue;
             }
             after.keys.insert(
                 key.clone(),
                 Owner {
+                    alias_source,
                     sha256: hash,
                     last_tx: String::new(),
                 },
@@ -227,9 +240,17 @@ impl Target<'_> {
         if used.len() != choices.len() {
             return Err(Error::InvalidCollision);
         }
+        // Wait until all desired names have been resolved. Removing a
+        // choice earlier would make duplicate detection depend on order.
+        after.choices.retain(|source, choice| match choice {
+            Choice::Rename(alias) => wanted
+                .get(&alias.to_ascii_lowercase())
+                .is_none_or(|id| id == source),
+            Choice::Exclude => true,
+        });
         for key in self.ownership.keys.keys() {
             if unresolved.contains(&key.to_ascii_lowercase())
-                || wanted.contains(&key.to_ascii_lowercase())
+                || wanted.contains_key(&key.to_ascii_lowercase())
                     && (edits.contains_key(key) || self.entries.contains_key(key))
             {
                 continue;

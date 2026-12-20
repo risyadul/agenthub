@@ -133,6 +133,7 @@ pub struct Review {
     pub transactions: Vec<String>,
     pub servers: Vec<String>,
     pub managed_skills: bool,
+    pub unverified_aliases: bool,
     pub blocked: bool,
 }
 

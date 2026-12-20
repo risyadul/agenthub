@@ -94,7 +94,7 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
         <Result data={done} title="Eject complete" />
       ) : !data ? (
         status
-      ) : !data.servers.length && !data.managed_skills ? (
+      ) : !data.servers.length && !data.managed_skills && !data.unverified_aliases ? (
         <p>No synced servers or skills to eject.</p>
       ) : (
         <div className="stack">
@@ -107,14 +107,16 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
               <label>
                 <strong>Servers to eject</strong>
                 <select
-                  disabled={busy}
+                  disabled={busy || data.unverified_aliases}
                   value={server}
                   onChange={(e) => {
                     reset()
                     scope(e.target.value)
                   }}
                 >
-                  <option value="">All synced servers ({data.servers.length})</option>
+                  <option value="">
+                    All synced servers{!data.unverified_aliases && ` (${data.servers.length})`}
+                  </option>
                   {data.servers.map((name) => (
                     <option
                       key={name}
@@ -205,7 +207,11 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
             <Button
               className="primary"
               disabled={
-                !current || current.blocked || busy || !ok || (!current.servers.length && !copy)
+                !current ||
+                current.blocked ||
+                busy ||
+                !ok ||
+                (!current.servers.length && !current.unverified_aliases && !copy)
               }
               onClick={() => void eject()}
             >

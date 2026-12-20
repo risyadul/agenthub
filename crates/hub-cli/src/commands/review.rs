@@ -123,7 +123,14 @@ fn inventory(store: &Store<'_>, report: &mut Review) -> Result<BTreeMap<String, 
             if !runtime.contains_key(key) {
                 return Err(Error::InvalidState);
             }
-            let name = hub_core::eject::logical_name(owner, key);
+            let name = match owner.logical_name(key) {
+                Ok(name) => name,
+                Err(Error::UnverifiedOwnership) => {
+                    report.unverified_aliases = true;
+                    key
+                }
+                Err(err) => return Err(err),
+            };
             validate_id(name)?;
             let display = label(report, name);
             names.insert(
@@ -132,8 +139,14 @@ fn inventory(store: &Store<'_>, report: &mut Review) -> Result<BTreeMap<String, 
             );
         }
     }
-    report.servers = names.values().map(|name| label(report, name)).collect();
     report.managed_skills = !store.ledger.skills.empty();
+    if report.unverified_aliases {
+        // The all-server projection needs no logical-name inference.
+        // Never accept a native display label as a scoped selector.
+        report.notices.push("Sync to verify older aliases before ejecting a single server. You can still eject all synced servers.".into());
+        return Ok(BTreeMap::new());
+    }
+    report.servers = names.values().map(|name| label(report, name)).collect();
     Ok(names)
 }
 

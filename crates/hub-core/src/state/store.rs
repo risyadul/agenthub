@@ -1177,6 +1177,7 @@ mod tests {
         owner.keys.insert(
             "demo".into(),
             crate::state::Owner {
+                alias_source: None,
                 sha256: canonical_hash(&old, &[]),
                 last_tx: "old".into(),
             },

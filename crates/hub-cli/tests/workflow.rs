@@ -1316,6 +1316,7 @@ fn interrupt_secret_sync(f: &Fixture) -> String {
     owner.keys.insert(
         "demo".into(),
         hub_core::state::Owner {
+            alias_source: None,
             sha256: ClaudeAdapter.canonical_hash(&old),
             last_tx: "prior".into(),
         },

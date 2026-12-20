@@ -3,8 +3,8 @@
 use crate::{
     config::{valid_env_name, SecretUri},
     state::{
-        applied_snapshot::PLACEHOLDER, canonical_hash, helper, Choice, Entries, FilePatch,
-        HarnessId, Journal, Ownership, RuntimeSpec,
+        applied_snapshot::PLACEHOLDER, canonical_hash, helper, Entries, FilePatch, HarnessId,
+        Journal, Ownership, RuntimeSpec,
     },
     Error,
 };
@@ -18,21 +18,23 @@ pub enum Policy {
     Plaintext,
 }
 
-/// Resolve the native spelling in this harness before comparing scopes.
-/// An alias can be a different server's logical name on another harness.
-pub fn logical_name<'a>(owner: &'a Ownership, key: &'a str) -> &'a str {
-    owner
-        .choices
-        .iter()
-        .find_map(|(name, choice)| match choice {
-            Choice::Rename(alias) if alias.eq_ignore_ascii_case(key) => Some(name.as_str()),
-            _ => None,
-        })
-        .unwrap_or(key)
+pub fn selected(owner: &Ownership, key: &str, server: Option<&str>) -> Result<bool, Error> {
+    match server {
+        None => Ok(true),
+        Some(id) => Ok(owner.logical_name(key)?.eq_ignore_ascii_case(id)),
+    }
 }
 
-pub fn selected(owner: &Ownership, key: &str, server: Option<&str>) -> bool {
-    server.is_none_or(|id| logical_name(owner, key).eq_ignore_ascii_case(id))
+/// A choice without a live key can still need ledger-only cleanup.
+pub fn targeted(owner: &Ownership, server: Option<&str>) -> Result<bool, Error> {
+    let Some(name) = server else {
+        return Ok(!owner.choices.is_empty() || !owner.keys.is_empty());
+    };
+    let mut found = owner.choices.contains_key(&name.to_ascii_lowercase());
+    for key in owner.keys.keys() {
+        found |= selected(owner, key, server)?;
+    }
+    Ok(found)
 }
 
 pub fn native(
