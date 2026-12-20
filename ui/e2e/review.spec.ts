@@ -22,10 +22,10 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { chromium } from 'playwright'
+import { assertRestricted, checkSeed, fixtureEnv, stopServer, windows as win } from './fixture.ts'
 import type { Review } from '../src/api/generated.ts'
 
 const root = resolve(import.meta.dirname, '../..')
-const win = process.platform === 'win32'
 const binary = resolve(process.argv[2] ?? root + '/target/release/agenthub' + (win ? '.exe' : ''))
 const shots = root + '/target/pr14-screenshots/'
 const check = (ok: unknown, message: string) => {
@@ -56,14 +56,7 @@ const all = ['claude', 'codex', 'antigravity']
 const single = (id: string, cmd = id) => `[servers.${id}]\ncommand='${cmd}'\n`
 async function fixture(movedCodex: boolean) {
   const home = temp()
-  const env = {
-    HOME: home,
-    USERPROFILE: home,
-    APPDATA: resolve(home, 'APPDATA'),
-    LOCALAPPDATA: resolve(home, 'LOCALAPPDATA'),
-    PATH: resolve(home, 'bin'),
-    CODEX_HOME: resolve(home, '.codex'),
-  }
+  const env = fixtureEnv(home)
   const config = home + (win ? '/APPDATA/agenthub/config/' : '/.config/agenthub/')
   const data = resolve(home, 'data')
   const file = home + '/.claude.json',
@@ -89,6 +82,7 @@ async function fixture(movedCodex: boolean) {
   cli('sync')
   configure('', all)
   cli('sync')
+  checkSeed(home)
   if (movedCodex) {
     configure(
       single('editor') + "harnesses=['codex']\n" + single('docs') + "harnesses=['claude']",
@@ -184,8 +178,8 @@ async function fixture(movedCodex: boolean) {
     other,
     invoke,
     second: () => auth(ticket()),
-    close() {
-      proc.kill()
+    async close() {
+      await stopServer(proc)
       rmSync(home, { recursive: true, force: true, maxRetries: 4 })
     },
   }
@@ -213,7 +207,7 @@ function regression(
           (e instanceof Error ? e.stack?.match(/review.spec.ts:\d+/)?.[0] : 'unknown'),
       )
     } finally {
-      f.close()
+      await f.close()
     }
   })
 }
@@ -641,6 +635,7 @@ for (const server of ['docs', 'guide']) {
           !runtime(f, selected)?.[native] && !owner(f, selected)?.keys[native],
           'selected ownership retained',
         )
+        if (plain) assertRestricted(file)
         const content = read(file)
         if (plain)
           check(
