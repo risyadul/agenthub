@@ -4,7 +4,7 @@ pub mod applied_snapshot;
 pub mod helper;
 pub use applied_snapshot::{AppliedSnapshot, RuntimeSpec};
 mod store;
-use crate::{redact, Error};
+use crate::{config::valid_env_name, redact, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -254,6 +254,10 @@ fn touched_names<E>(
 
 #[derive(Serialize, Deserialize)]
 pub struct Journal {
+    /// An omit transaction can have no surviving postimages. Distinguish
+    /// deliberate deletions from a missing digest or an ordinary sync.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omitted_secrets: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub detached: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -284,6 +288,10 @@ impl FilePatch {
 }
 
 impl Journal {
+    pub fn is_detach(&self) -> bool {
+        self.omitted_secrets || !self.detached.is_empty()
+    }
+
     // Detached copies remain a physical endpoint for verification and crash
     // recovery. They cease to be owned as soon as the transaction commits.
     pub fn matches_skill_owner(&self, state: &crate::skills::State, rollback: bool) -> bool {
@@ -304,6 +312,7 @@ impl Journal {
         let tx_id = format!("{:020}-{nonce:016x}", now.as_nanos());
         let mut result = Self {
             skills: None,
+            omitted_secrets: false,
             detached: BTreeMap::new(),
             detached_skills: false,
             runtime_before: BTreeMap::new(),
@@ -331,20 +340,24 @@ impl Journal {
         {
             return Err(Error::InvalidState);
         }
-        if !self.detached.is_empty() {
+        if self.is_detach() {
             let [file] = self.files.as_slice() else {
                 return Err(Error::InvalidState);
             };
-            if !file.edits.keys().eq(self.detached.keys())
-                || !self.runtime_before.keys().eq(self.detached.keys())
+            let survivors = self.runtime_before.iter().filter_map(|(key, spec)| {
+                (!self.omitted_secrets || !spec.has_secrets()).then_some(key)
+            });
+            if !file.edits.keys().eq(self.runtime_before.keys())
+                || !self.detached.keys().eq(survivors)
+                || (self.omitted_secrets && self.detached.len() == file.edits.len())
+                || self.detached.values().any(|digest| {
+                    digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                })
             {
                 return Err(Error::InvalidState);
             }
             for (key, edit) in &file.edits {
-                let digest = &self.detached[key];
-                if digest.len() != 64
-                    || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-                    || edit.new.is_some()
+                if edit.new.is_some()
                     || !edit.secret_refs.is_empty()
                     || file.after.keys.contains_key(key)
                     || file.before.keys.get(key).is_none_or(|owner| {
@@ -483,15 +496,9 @@ pub fn has_plain_maps(entry: &Value) -> bool {
 }
 
 fn valid_names(names: &Value) -> bool {
-    names.as_array().is_some_and(|items| {
-        items.iter().all(|v| {
-            v.as_str().is_some_and(|name| {
-                format!("env://{name}")
-                    .parse::<crate::config::SecretUri>()
-                    .is_ok()
-            })
-        })
-    })
+    names
+        .as_array()
+        .is_some_and(|items| items.iter().all(|v| v.as_str().is_some_and(valid_env_name)))
 }
 
 /// New adapter fields must be considered explicitly before persistence.
@@ -504,7 +511,21 @@ pub fn safe_entry(entry: &Value) -> bool {
         "command" | "args" if wrapper => true,
         "headersHelper" => helper::headers(entry, HarnessId::Claude),
         "http_headers_helper" => helper::headers(entry, HarnessId::Codex),
-        "env_vars" if wrapper => valid_names(v),
+        "env_vars"
+            if obj.contains_key("command")
+                && !obj.contains_key("url")
+                && !obj.contains_key("serverUrl") =>
+        {
+            valid_names(v)
+        }
+        "env_http_headers" if obj.contains_key("url") && !obj.contains_key("command") => {
+            v.as_object().is_some_and(|headers| {
+                headers.iter().all(|(key, name)| {
+                    crate::config::validate_id(key).is_ok()
+                        && name.as_str().is_some_and(valid_env_name)
+                })
+            })
+        }
         "http_headers_helper_env_vars" if helper::headers(entry, HarnessId::Codex) => {
             valid_names(v)
         }
@@ -560,5 +581,86 @@ impl Ownership {
                 Some((key.clone(), drift))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_env_fields_require_matching_transports_and_valid_names() {
+        let url = "https://example.invalid/mcp";
+        assert!(safe_entry(
+            &json!({"command":"runner","env_vars":["FIRST","_2"]})
+        ));
+        assert!(safe_entry(
+            &json!({"url":url,"env_http_headers":{"X-Name":"FIRST"}})
+        ));
+        for entry in [
+            json!({"command":"runner","env_vars":["FIRST","9bad"]}),
+            json!({"command":"runner","env_vars":[1]}),
+            json!({"command":"runner","env_vars":"FIELD"}),
+            json!({"url":url,"env_vars":["FIELD"]}),
+            json!({"serverUrl":url,"command":"runner","env_vars":["FIELD"]}),
+            json!({"command":"runner","env_http_headers":{"Other":"FIELD"}}),
+            json!({"url":url,"env_http_headers":["FIELD"]}),
+            json!({"url":url,"env_http_headers":{"bad key":"FIELD"}}),
+            json!({"url":url,"env_http_headers":{"Other":"bad-name"}}),
+            json!({"url":url,"env_http_headers":{"Other":false}}),
+        ] {
+            assert!(!safe_entry(&entry));
+        }
+    }
+
+    #[test]
+    fn omit_requires_exactly_the_nonsecret_digests() {
+        let mut patch = FilePatch {
+            harness: HarnessId::Claude,
+            path: std::env::current_dir().unwrap().join("fixture"),
+            before: Ownership::default(),
+            after: Ownership::default(),
+            edits: BTreeMap::new(),
+            codex_layout: None,
+        };
+        let previous = json!({"command":"runner"});
+        let digest = canonical_hash(&previous, &[]);
+        for key in ["wrapped", "direct"] {
+            patch.before.keys.insert(
+                key.into(),
+                Owner {
+                    sha256: digest.clone(),
+                    last_tx: "prior".into(),
+                },
+            );
+            patch.edits.insert(
+                key.into(),
+                Edit {
+                    previous: Some(previous.clone()),
+                    new: None,
+                    secret_refs: vec![],
+                },
+            );
+        }
+        let mut journal = Journal::new(vec![patch]).unwrap();
+        journal
+            .runtime_before
+            .insert("direct".into(), RuntimeSpec::from_entry(&previous).unwrap());
+        journal.runtime_before.insert(
+            "wrapped".into(),
+            RuntimeSpec::from_entry(&json!({
+                "command":"runner","secret_env":{"FIRST":"env://FIRST"}
+            }))
+            .unwrap(),
+        );
+        journal.detached.insert("direct".into(), digest.clone());
+        assert!(journal.validate().is_err());
+        journal.omitted_secrets = true;
+        journal.validate().unwrap();
+        journal.detached.insert("wrapped".into(), digest);
+        assert!(journal.validate().is_err());
+        journal.detached.clear();
+        assert!(journal.validate().is_err());
     }
 }
