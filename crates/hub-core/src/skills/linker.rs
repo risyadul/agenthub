@@ -5,7 +5,6 @@ use super::{
 use crate::Error;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -24,25 +23,7 @@ pub struct Link {
     pub tier: Tier,
 }
 
-#[cfg(unix)]
-use std::os::unix::fs::symlink as symlink_dir;
-#[cfg(windows)]
-use std::os::windows::fs::symlink_dir;
-
-#[cfg(windows)]
-fn unlink(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the buffer is NUL-terminated and remains live for this call.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::RemoveDirectoryW(wide.as_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-#[cfg(unix)]
-fn unlink(path: &Path) -> io::Result<()> {
-    fs::remove_file(path)
-}
+use super::pinned::{leaf, sibling, Dir, Kind};
 
 fn parent(path: &Path) -> Result<&Path, Error> {
     let dir = path.parent().ok_or(Error::InvalidSkill)?;
@@ -54,13 +35,13 @@ pub fn absent(path: &Path) -> Result<(), Error> {
     let dir = parent(path)?;
     if dir.try_exists()? {
         let name = path.file_name().ok_or(Error::InvalidSkill)?;
-        for entry in fs::read_dir(dir)? {
-            if entry?.file_name().eq_ignore_ascii_case(name) {
+        for entry in Dir::new(dir)?.names()? {
+            if entry.eq_ignore_ascii_case(name) {
                 return Err(Error::SkillConflict);
             }
         }
     }
-    match fs::symlink_metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
         Ok(_) => Err(Error::SkillConflict),
@@ -70,15 +51,15 @@ pub fn absent(path: &Path) -> Result<(), Error> {
 /// Probe only at apply time so the actual tier can be journaled before
 /// publishing any skill. Never probe or create a file in the source.
 pub fn probe(source: &Path, root: &Path) -> Result<Tier, Error> {
-    probe_with(source, root, |src, dst| symlink_dir(src, dst))
+    probe_with(source, root, |dir, name| dir.symlink(source, name))
 }
 
 fn probe_with(
     source: &Path,
     root: &Path,
-    symlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    symlink: impl FnOnce(&Dir, &std::ffi::OsStr) -> io::Result<()>,
 ) -> Result<Tier, Error> {
-    direct(root)?;
+    let pin = Dir::new(root)?;
     direct(source)?;
     let path = root.join(format!(
         ".agenthub-probe-{:016x}",
@@ -86,7 +67,9 @@ fn probe_with(
     ));
     #[cfg(all(test, unix))]
     super::swaps::hit("probe", root);
-    let tier = match symlink(source, &path) {
+    pin.verify()?;
+    let name = leaf(&path)?;
+    let tier = match symlink(&pin, name) {
         Ok(()) => Tier::Symlink,
         #[cfg(windows)]
         Err(e) if e.raw_os_error() == Some(1314) => {
@@ -97,7 +80,11 @@ fn probe_with(
                     // On non-NTFS volumes FSCTL_SET_REPARSE_POINT can fail
                     // after creation of the empty probe directory.
                     if path.try_exists()? {
-                        fs::remove_dir(path)?
+                        let entry = pin.entry(name)?;
+                        if entry.kind != Kind::Directory {
+                            return Err(Error::PathChanged);
+                        }
+                        pin.isolate(name, entry, |tmp| pin.unlink(leaf(tmp)?, entry))?
                     }
                     return Ok(Tier::ManagedCopy {
                         hash: tree_hash(source)?,
@@ -112,24 +99,34 @@ fn probe_with(
             })
         }
     };
-    unlink(&path)?;
+    let link = Link {
+        source: source.to_owned(),
+        tier: tier.clone(),
+    };
+    link.remove(&path)?;
     Ok(tier)
 }
 
 pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
-    let tree = tree_hash::read(source)?;
-    if digest(&tree) != expected {
+    let original = tree_hash::snapshot(source)?;
+    if digest(&original.tree) != expected {
         return Err(Error::SkillConflict);
     }
     absent(target)?;
+    let anchor = Dir::parent(target)?;
+    let temp = sibling()?;
+    let stage = target.with_file_name(&temp);
     #[cfg(all(test, unix))]
     super::swaps::hit("install", target);
-    fs::create_dir(target)?;
-    for (key, content) in tree {
-        let path = native(target, &key);
-        parent(&path)?;
+    anchor.mkdir(&temp)?;
+    let created = anchor.entry(&temp)?;
+    for (key, content) in original.tree {
+        anchor.check(&temp, created)?;
+        let path = native(&stage, &key);
+        let parent = Dir::parent(&path)?;
+        let name = leaf(&path)?;
         if let Some(bytes) = content {
-            let mut file = fs::File::create_new(&path)?;
+            let mut file = parent.pin.new_temp(name)?;
             #[cfg(all(test, unix))]
             if super::swaps::hit("write", &path) {
                 return Err(Error::ConcurrentWrite);
@@ -138,47 +135,71 @@ pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(native(source, &key))?.permissions().mode();
-                file.set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o100)))?;
+                let src = native(source, &key);
+                let p = Dir::parent(&src)?;
+                let input = p.pin.target(name, false)?;
+                if crate::permissions::platform::file_identity(&input)? != original.entries[&key].id
+                {
+                    return Err(Error::PathChanged);
+                }
+                if input.metadata()?.permissions().mode() & 0o100 != 0 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
             }
+            file.sync_all()?;
+            parent.verify()?;
         } else {
-            fs::create_dir(path)?
+            parent.mkdir(name)?
         }
     }
-    if tree_hash(target)? != expected {
+    if digest(&tree_hash::read(&stage)?) != expected {
         return Err(Error::VerificationFailed);
     }
-    Ok(())
+    anchor.check(&temp, created)?;
+    anchor.rename(&temp, leaf(target)?)?;
+    anchor.check(leaf(target)?, created)
 }
 
 pub fn remove_copy(path: &Path, expected: &str) -> Result<(), Error> {
-    let tree = tree_hash::read(path)?;
-    if digest(&tree) != expected {
+    let anchor = Dir::parent(path)?;
+    let name = leaf(path)?;
+    let entry = anchor.entry(name)?;
+    let original = tree_hash::snapshot(path)?;
+    if entry.kind != Kind::Directory || digest(&original.tree) != expected {
         return Err(Error::SkillConflict);
     }
-    // Only remove the inventoried entries, children first. No recursive
-    // deletion primitive is ever given a potentially redirected directory.
-    for (key, content) in tree.into_iter().rev() {
-        let file = native(path, &key);
-        direct(&file)?;
-        #[cfg(all(test, unix))]
-        super::swaps::hit("prune", path);
-        if content.is_some() {
-            fs::remove_file(file)?
-        } else {
-            fs::remove_dir(file)?
+    #[cfg(all(test, unix))]
+    super::swaps::hit("prune", path);
+    anchor.isolate(name, entry, |captured| {
+        let checked = tree_hash::snapshot(captured)?;
+        if checked != original || digest(&checked.tree) != expected {
+            return Err(Error::SkillConflict);
         }
-    }
-    fs::remove_dir(path)?;
-    Ok(())
+        for (key, content) in checked.tree.into_iter().rev() {
+            anchor.check(leaf(captured)?, entry)?;
+            let file = native(captured, &key);
+            let parent = Dir::parent(&file)?;
+            let item = checked.entries[&key];
+            parent.isolate(leaf(&file)?, item, |tmp| {
+                let name = leaf(tmp)?;
+                if let Some(bytes) = content {
+                    if parent.read(name, item)? != bytes {
+                        return Err(Error::SkillConflict);
+                    }
+                }
+                parent.unlink(name, item)
+            })?;
+        }
+        anchor.unlink(leaf(captured)?, entry)
+    })
 }
 
 impl Link {
     pub fn verify(&self, path: &Path) -> Result<(), Error> {
         let dir = parent(path)?;
         let name = path.file_name().ok_or(Error::InvalidSkill)?;
-        for entry in fs::read_dir(dir)? {
-            let live = entry?.file_name();
+        for entry in Dir::new(dir)?.names()? {
+            let live = entry;
             if live.eq_ignore_ascii_case(name) && live != name {
                 return Err(Error::SkillConflict);
             }
@@ -190,9 +211,18 @@ impl Link {
             }
             return Ok(());
         }
-        let meta = fs::symlink_metadata(path)?;
+        let pinned = Dir::new(dir)?;
+        let entry = pinned.entry(name)?;
+        if entry.kind != Kind::Link {
+            return Err(Error::SkillConflict);
+        }
+        #[cfg(windows)]
+        let meta = std::fs::symlink_metadata(path)?;
         let kind = match self.tier {
+            #[cfg(windows)]
             Tier::Symlink => meta.is_symlink(),
+            #[cfg(unix)]
+            Tier::Symlink => true,
             #[cfg(windows)]
             Tier::Junction => junction::exists(path)?,
             _ => false,
@@ -200,7 +230,8 @@ impl Link {
         if !kind {
             return Err(Error::SkillConflict);
         }
-        let actual = fs::read_link(path)?;
+        let actual = pinned.read_link(name)?;
+        pinned.check(name, entry)?;
         if !actual.is_absolute() {
             return Err(Error::SkillConflict);
         }
@@ -222,31 +253,41 @@ impl Link {
             return Err(Error::InvalidSkill);
         }
         absent(path)?;
+        let pinned = Dir::parent(path)?;
         match &self.tier {
-            Tier::Symlink => symlink_dir(&self.source, path)?,
+            Tier::Symlink => pinned.symlink(&self.source, leaf(path)?)?,
             #[cfg(windows)]
             Tier::Junction => junction::create(&self.source, path)?,
             #[cfg(unix)]
             Tier::Junction => return Err(Error::InvalidState),
             Tier::ManagedCopy { hash } => copy(&self.source, path, hash)?,
         }
+        pinned.verify()?;
         self.verify(path)
     }
 
     pub fn remove(&self, path: &Path) -> Result<(), Error> {
+        let pin = Dir::parent(path)?;
+        let name = leaf(path)?;
+        let entry = pin.entry(name)?;
         self.verify(path)?;
+        pin.check(name, entry)?;
         if let Tier::ManagedCopy { hash } = &self.tier {
             return remove_copy(path, hash);
         }
         #[cfg(all(test, unix))]
         super::swaps::hit("unlink", path);
-        Ok(unlink(path)?)
+        pin.isolate(name, entry, |tmp| {
+            self.verify(tmp)?;
+            pin.unlink(leaf(tmp)?, entry)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     fn roundtrip(forced: Option<Tier>) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();

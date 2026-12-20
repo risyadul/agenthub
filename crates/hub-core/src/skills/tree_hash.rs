@@ -1,6 +1,6 @@
 //! v2 frames paths and bytes separately so neither separator characters nor
 //! empty directories can introduce ambiguous concatenations.
-use super::{direct, plain};
+use super::pinned::{Dir, Entry, Kind};
 use crate::Error;
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,15 +11,19 @@ use std::{
 
 pub(crate) type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
+#[derive(Default, PartialEq)]
+pub(super) struct Snapshot {
+    pub tree: Tree,
+    pub entries: BTreeMap<String, Entry>,
+}
 pub(crate) fn read(root: &Path) -> Result<Tree, Error> {
-    fn visit(dir: &Path, prefix: &str, tree: &mut Tree) -> Result<(), Error> {
-        direct(dir)?;
-        for item in fs::read_dir(dir)? {
-            let entry = item?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| Error::InvalidSkill)?;
+    Ok(snapshot(root)?.tree)
+}
+pub(super) fn snapshot(root: &Path) -> Result<Snapshot, Error> {
+    fn visit(dir: &Path, prefix: &str, snapshot: &mut Snapshot) -> Result<(), Error> {
+        let parent = Dir::new(dir)?;
+        for leaf in parent.names()? {
+            let name = leaf.to_str().ok_or(Error::InvalidSkill)?;
             if name.contains(['\\', '/', ':', '\0'])
                 || name.ends_with(['.', ' '])
                 || name == "."
@@ -28,25 +32,26 @@ pub(crate) fn read(root: &Path) -> Result<Tree, Error> {
                 return Err(Error::InvalidSkill);
             }
             let key = format!("{prefix}{name}");
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if !plain(&meta) {
-                return Err(Error::InvalidSkill);
-            }
-            if meta.is_dir() {
-                tree.insert(key.clone(), None);
-                visit(&path, &format!("{key}/"), tree)?;
-            } else if meta.is_file() {
-                #[cfg(all(test, unix))]
-                super::swaps::hit("read", &path);
-                tree.insert(key, Some(fs::read(path)?));
-            } else {
-                return Err(Error::InvalidSkill);
+            let path = dir.join(name);
+            let entry = parent.entry(&leaf)?;
+            snapshot.entries.insert(key.clone(), entry);
+            match entry.kind {
+                Kind::Directory => {
+                    snapshot.tree.insert(key.clone(), None);
+                    visit(&path, &format!("{key}/"), snapshot)?;
+                    parent.check(&leaf, entry)?;
+                }
+                Kind::File => {
+                    #[cfg(all(test, unix))]
+                    super::swaps::hit("read", &path);
+                    snapshot.tree.insert(key, Some(parent.read(&leaf, entry)?));
+                }
+                Kind::Link => return Err(Error::InvalidSkill),
             }
         }
-        Ok(())
+        parent.verify()
     }
-    let mut tree = Tree::new();
+    let mut tree = Snapshot::default();
     visit(root, "", &mut tree)?;
     Ok(tree)
 }

@@ -1,5 +1,6 @@
 //! Skill ownership is separate from MCP entry ownership.
 pub mod linker;
+mod pinned;
 pub mod policies;
 pub mod tree_hash;
 
@@ -108,20 +109,42 @@ pub struct Pending {
 /// Only remove a generated file if it still has the expected contents and
 /// identity. Parent::remove never follows links or removes a replacement.
 pub fn remove_generated(path: &Path, expected: &[u8]) -> Result<(), Error> {
-    use crate::permissions::platform;
-    use std::io::Read;
-    direct(path)?;
-    let dir = path.parent().ok_or(Error::InvalidSkill)?;
-    let name = path.file_name().ok_or(Error::InvalidSkill)?;
-    let parent = platform::Parent::pin(dir)?;
-    let mut file = parent.target(name, false)?;
-    let id = platform::file_identity(&file)?;
-    let mut bytes = vec![];
-    file.read_to_end(&mut bytes)?;
-    drop(file);
-    parent.verify(dir)?;
-    if bytes != expected || !parent.remove(name, id)? {
-        return Err(Error::ConcurrentWrite);
+    let parent = pinned::Dir::parent(path)?;
+    let name = pinned::leaf(path)?;
+    let entry = parent.entry(name)?;
+    parent.isolate(name, entry, |tmp| {
+        let name = pinned::leaf(tmp)?;
+        if parent.read(name, entry)? != expected {
+            return Err(Error::ConcurrentWrite);
+        }
+        parent.unlink(name, entry)
+    })
+}
+
+pub fn preflight_parent(path: &Path) -> Result<(), Error> {
+    let parent = path.parent().ok_or(Error::InvalidSkill)?;
+    direct(parent)?;
+    for dir in parent.ancestors() {
+        if dir.try_exists()? {
+            return pinned::Dir::new(dir)?.verify();
+        }
+    }
+    Err(Error::InvalidSkill)
+}
+
+pub(crate) fn make_dir(path: &Path) -> Result<(), Error> {
+    pinned::Dir::parent(path)?.mkdir(pinned::leaf(path)?)
+}
+
+pub(crate) fn remove_empty(path: &Path) -> Result<(), Error> {
+    let dir = pinned::Dir::parent(path)?;
+    let name = pinned::leaf(path)?;
+    let entry = dir.entry(name)?;
+    if entry.kind != pinned::Kind::Directory {
+        return Err(Error::PathChanged);
+    }
+    if pinned::Dir::new(path)?.names()?.is_empty() {
+        dir.isolate(name, entry, |tmp| dir.unlink(pinned::leaf(tmp)?, entry))?;
     }
     Ok(())
 }

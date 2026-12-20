@@ -163,7 +163,7 @@ impl Edit {
         let parent = self.path.parent().ok_or(Error::InvalidSkill)?;
         if let Some(new) = &self.new {
             if !parent.try_exists()? {
-                fs::create_dir(parent)?
+                skills::make_dir(parent)?
             }
             CasFileWriter::default().update(&self.path, |raw| {
                 direct(&self.path)?;
@@ -177,8 +177,8 @@ impl Edit {
                 &self.path,
                 self.old.as_ref().ok_or(Error::InvalidState)?.as_bytes(),
             )?;
-            if self.remove_parent && fs::read_dir(parent)?.next().is_none() {
-                fs::remove_dir(parent)?
+            if self.remove_parent {
+                skills::remove_empty(parent)?
             }
         }
         Ok(())
