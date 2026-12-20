@@ -20,7 +20,21 @@ pub(crate) fn read(root: &Path) -> Result<Tree, Error> {
     Ok(snapshot(root)?.tree)
 }
 pub(super) fn snapshot(root: &Path) -> Result<Snapshot, Error> {
-    fn visit(dir: &Path, prefix: &str, snapshot: &mut Snapshot) -> Result<(), Error> {
+    snapshot_bounded(root, u64::MAX)
+}
+pub(crate) fn import_tree(root: &Path) -> Result<Tree, Error> {
+    Ok(snapshot_bounded(root, 32 * 1024 * 1024)?.tree)
+}
+fn snapshot_bounded(root: &Path, mut budget: u64) -> Result<Snapshot, Error> {
+    fn visit(
+        dir: &Path,
+        prefix: &str,
+        snapshot: &mut Snapshot,
+        budget: &mut u64,
+    ) -> Result<(), Error> {
+        if prefix.len() > 4096 || dir.components().count() > 256 {
+            return Err(Error::InvalidSkill);
+        }
         let parent = Dir::new(dir)?;
         for leaf in parent.names()? {
             let name = leaf.to_str().ok_or(Error::InvalidSkill)?;
@@ -34,17 +48,26 @@ pub(super) fn snapshot(root: &Path) -> Result<Snapshot, Error> {
             let key = format!("{prefix}{name}");
             let path = dir.join(name);
             let entry = parent.entry(&leaf)?;
+            if *budget != u64::MAX {
+                *budget = budget
+                    .checked_sub(key.len() as u64 + 256)
+                    .ok_or(Error::InvalidSkill)?;
+            }
             snapshot.entries.insert(key.clone(), entry);
             match entry.kind {
                 Kind::Directory => {
                     snapshot.tree.insert(key.clone(), None);
-                    visit(&path, &format!("{key}/"), snapshot)?;
+                    visit(&path, &format!("{key}/"), snapshot, budget)?;
                     parent.check(&leaf, entry)?;
                 }
                 Kind::File => {
                     #[cfg(all(test, unix))]
                     super::swaps::hit("read", &path);
-                    snapshot.tree.insert(key, Some(parent.read(&leaf, entry)?));
+                    let bytes = parent.read_bounded(&leaf, entry, *budget)?;
+                    if *budget != u64::MAX {
+                        *budget -= bytes.len() as u64;
+                    }
+                    snapshot.tree.insert(key, Some(bytes));
                 }
                 Kind::Link => return Err(Error::InvalidSkill),
             }
@@ -52,7 +75,7 @@ pub(super) fn snapshot(root: &Path) -> Result<Snapshot, Error> {
         parent.verify()
     }
     let mut tree = Snapshot::default();
-    visit(root, "", &mut tree)?;
+    visit(root, "", &mut tree, &mut budget)?;
     Ok(tree)
 }
 

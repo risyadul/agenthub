@@ -1,5 +1,6 @@
 //! Host paths and local storage permissions.
 
+pub mod adopt;
 pub mod config;
 pub mod fs;
 pub mod paths;

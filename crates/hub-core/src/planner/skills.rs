@@ -79,11 +79,29 @@ pub fn inventory(
     let settings = hub.document().get("skills");
     let mut seen = BTreeSet::new();
     let mut result = BTreeMap::new();
-    for dir in std::iter::once(root.clone()).chain(mounts(paths, hub)?) {
+    for (index, dir) in std::iter::once(root.clone())
+        .chain(mounts(paths, hub)?)
+        .enumerate()
+    {
         if !dir.try_exists()? {
             continue;
         }
-        for name in skills::source_names(&dir)? {
+        // A discovered mount names individual linked skills. Never expand
+        // the trust boundary to arbitrary siblings on a subsequent sync.
+        let include = index
+            .checked_sub(1)
+            .and_then(|i| settings?.get("external_sources")?.get(i)?.get("include"));
+        let names = if let Some(include) = include {
+            include
+                .as_array()
+                .ok_or(Error::InvalidSkill)?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or(Error::InvalidSkill))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            skills::source_names(&dir)?
+        };
+        for name in names {
             let source = dir.join(&name);
             skills::validate_name(&name)?;
             if !seen.insert(name.to_ascii_lowercase()) {

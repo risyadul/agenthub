@@ -1,7 +1,7 @@
 //! Skill ownership is separate from MCP entry ownership.
 pub mod artifact;
 pub mod linker;
-mod pinned;
+pub(crate) mod pinned;
 pub mod policies;
 pub mod tree_hash;
 

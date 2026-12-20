@@ -27,11 +27,21 @@ fn secret_flag(flag: &str) -> bool {
         return false;
     };
     let name = name.to_ascii_lowercase();
-    name == "header"
-        || name.starts_with("auth")
-        || ["key", "token", "secret", "pass"]
-            .iter()
-            .any(|part| name.contains(part))
+    name.starts_with("auth")
+        || [
+            "key",
+            "token",
+            "secret",
+            "pass",
+            "credential",
+            "cookie",
+            "bearer",
+            "pwd",
+            "signature",
+            "header",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 // Distinguish lower-case, multi-word option syntax from opaque arguments.
