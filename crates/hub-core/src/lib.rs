@@ -5,9 +5,12 @@ pub mod fs;
 pub mod paths;
 pub mod permissions;
 pub mod planner;
+pub mod plugins;
 pub mod redact;
 pub mod skills;
 pub mod state;
+#[cfg(windows)]
+pub mod win_job;
 
 pub use paths::{HostEnv, HostPaths};
 

@@ -121,36 +121,6 @@ impl RuntimeSpec {
     }
 }
 
-/// Keep only placeholders in the native harness until the runtime helpers
-/// are installed. Do not emit AgentHub-only fields or URIs as native values.
-pub fn placeholder_entry(entry: &mut Value, harness: HarnessId) -> Result<(), Error> {
-    let fields = entry.as_object_mut().ok_or(Error::InvalidServer)?;
-    let headers = if harness == HarnessId::Codex {
-        "http_headers"
-    } else {
-        "headers"
-    };
-    for (secret, plain) in [("secret_env", "env"), ("secret_headers", headers)] {
-        let Some(bindings) = fields.shift_remove(secret) else {
-            continue;
-        };
-        let values = fields
-            .entry(plain)
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
-            .ok_or(Error::InvalidServer)?;
-        for (key, uri) in bindings.as_object().ok_or(Error::InvalidServer)? {
-            uri.as_str()
-                .ok_or(Error::InvalidServer)?
-                .parse::<SecretUri>()?;
-            if values.insert(key.clone(), PLACEHOLDER.into()).is_some() {
-                return Err(Error::InvalidServer);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedSnapshot {
@@ -226,6 +196,7 @@ impl AppliedSnapshot {
         let snapshot = Self::read(paths, lock)?.ok_or(Error::InvalidState)?;
         snapshot.validate_runtime(paths)?;
         paths.check_recorded_config(&snapshot.canonical_config_dir)?;
+        lock.check_private_destination(paths, "secrets.json")?;
         Ok(snapshot)
     }
 
@@ -245,7 +216,7 @@ impl AppliedSnapshot {
 
     fn validate_runtime(&self, paths: &HostPaths) -> Result<(), Error> {
         if self.schema_version != 1
-            || self.canonical_data_dir.as_os_str() != paths.data_dir().as_os_str()
+            || !crate::paths::same_root(&self.canonical_data_dir, paths.data_dir())
         {
             return Err(Error::InvalidState);
         }
