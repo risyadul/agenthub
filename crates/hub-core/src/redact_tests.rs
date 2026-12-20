@@ -266,3 +266,28 @@ fn r3_block_009_pending_values_and_multiline_diffs() {
         assert_eq!(doc["args"][i].as_str(), Some(*expected));
     }
 }
+
+#[test]
+fn server_urls_require_a_complete_credential_free_endpoint() {
+    for endpoint in [
+        "https://example.invalid/<tenant>/mcp?token=SYNTHETIC_EXAMPLE",
+        "https://example.invalid/mcp?token=SYNTHETIC_EXAMPLE",
+        "https://user:SYNTHETIC_EXAMPLE@example.invalid/mcp",
+        "https://example.invalid/partial path",
+        "https://example.invalid/%ZZ",
+        "https://[::1]:65536/mcp",
+        "https:///missing-host",
+        MASK,
+    ] {
+        let entry = json!({"serverUrl":endpoint});
+        assert_eq!(json(&entry)["serverUrl"], MASK);
+        assert!(!crate::state::safe_entry(&entry));
+    }
+    for endpoint in [
+        "http://localhost:8080/mcp",
+        "https://example.invalid/a%20b",
+        "http://[::1]/mcp",
+    ] {
+        assert!(crate::state::safe_entry(&json!({"serverUrl":endpoint})));
+    }
+}

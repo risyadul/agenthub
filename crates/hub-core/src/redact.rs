@@ -275,7 +275,47 @@ impl Arguments {
     }
 }
 
+// Harness URLs must match in full. The free-text matcher intentionally
+// stops at delimiters, which is unsafe for a structured field. Admit only
+// HTTP(S) endpoints without userinfo, query strings or fragments.
+pub(crate) fn public_endpoint(value: &str) -> bool {
+    static ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\Ahttps?://(?:",
+            r"(?<host>[A-Za-z0-9.-]+)|\[(?<ip>[A-Fa-f0-9:.]+)\])",
+            r"(?::(?<port>[0-9]+))?",
+            r"(?:/(?:[A-Za-z0-9._~!$&'()*+,;=:/-]|%[0-9a-fA-F]{2})*)?\z"
+        ))
+        .unwrap()
+    });
+    let Some(parts) = ENDPOINT.captures(value) else {
+        return false;
+    };
+    if parts
+        .name("port")
+        .is_some_and(|port| port.as_str().parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if let Some(ip) = parts.name("ip") {
+        return ip.as_str().parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let host = &parts["host"];
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.bytes().all(|b| b == b'.' || b.is_ascii_digit()) {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len()) && !label.starts_with('-') && !label.ends_with('-')
+        })
+}
+
 fn json_item(value: &mut Json, field: &str) {
+    if field == "serverUrl" && !value.as_str().is_some_and(public_endpoint) {
+        *value = MASK.into();
+        return;
+    }
     if sensitive_map(field) {
         if let Json::Object(map) = value {
             for v in map.values_mut() {
