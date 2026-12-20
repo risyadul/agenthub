@@ -576,6 +576,7 @@ struct Observation {
 thread_local! {
     static BEFORE_READ:std::cell::RefCell<Option<Box<dyn FnOnce()+Send>>>=const{std::cell::RefCell::new(None)};
     static OBSERVATIONS:std::cell::RefCell<Option<Vec<Observation>>>=const{std::cell::RefCell::new(None)};
+    pub(super) static FAIL_METADATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(unix)]
@@ -690,5 +691,35 @@ fn r2_block_005_access_change_before_read_skips_stale_callback() {
     assert_eq!(
         xattr::get(path, "user.agenthub").unwrap().unwrap(),
         b"changed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_warn_002_metadata_sync_failure_discards_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    fs::write(&path, "original").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let original = File::open(&path).unwrap();
+    let mut calls = 0;
+    OBSERVATIONS.set(Some(Vec::new()));
+    FAIL_METADATA_SYNC.set(true);
+    let result = CasFileWriter::default().update(&path, |_| {
+        calls += 1;
+        Ok(b"updated".to_vec())
+    });
+    let observed = OBSERVATIONS.take().unwrap();
+    assert!(matches!(result, Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EIO)));
+    assert_eq!(calls, 1);
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].discarded);
+    assert_eq!(observed[0].mode, 0o640);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert_eq!(
+        platform::file_identity(&original).unwrap(),
+        platform::file_identity(&File::open(&path).unwrap()).unwrap()
     );
 }

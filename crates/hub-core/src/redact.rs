@@ -15,6 +15,10 @@ fn sensitive_map(key: &str) -> bool {
     )
 }
 
+fn flag_name(arg: &str) -> &str {
+    arg.split(['=', ' ', '\t', '\r', '\n']).next().unwrap()
+}
+
 fn secret_flag(flag: &str) -> bool {
     if matches!(flag, "-H" | "-p" | "-u") {
         return true;
@@ -126,11 +130,15 @@ impl Arguments {
     // itself contain a command, a quoted value, or a compact diff.
     fn structured(&mut self, arg: &str) -> String {
         if arg.contains('\n') {
-            return if std::mem::take(&mut self.hide_next) {
-                MASK.into()
-            } else {
-                text(arg)
-            };
+            // Newlines inside a sensitive argv element belong to its value.
+            // Only ordinary text should be split into separate diff lines.
+            if std::mem::take(&mut self.hide_next)
+                || secret_flag(flag_name(arg))
+                || attached_short(arg)
+            {
+                return MASK.into();
+            }
+            return text(arg);
         }
         let safe = self.next(arg);
         if safe == arg && arg.starts_with(['+', '-']) {
@@ -141,7 +149,7 @@ impl Arguments {
     }
 
     fn next(&mut self, arg: &str) -> String {
-        let name = arg.split(['=', ' ', '\t']).next().unwrap();
+        let name = flag_name(arg);
         let flag = secret_flag(name);
         let hide = std::mem::replace(
             &mut self.hide_next,

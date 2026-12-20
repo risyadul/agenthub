@@ -228,3 +228,41 @@ fn r2_benign_options_survive_both_interpretations() {
         assert_hidden_everywhere(input, "canary");
     }
 }
+
+#[test]
+fn r3_block_009_multiline_secret_arguments() {
+    let mut leaks = Vec::new();
+    for flag in ["--token=", "--api-key=", "--password=", "-p", "-H", "-u"] {
+        let arg = format!("{flag}first\ncanary");
+        let data = json(&json!({"args": [arg]}));
+        let source = format!(r#"args = ["{flag}first\ncanary"]"#);
+        let doc = toml_str(&source).parse::<DocumentMut>().unwrap();
+        for (format, value) in [
+            ("JSON", data["args"][0].as_str().unwrap()),
+            ("TOML", doc["args"][0].as_str().unwrap()),
+        ] {
+            for fragment in ["first", "canary"] {
+                if value.contains(fragment) {
+                    leaks.push((format, flag, fragment));
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "unmasked argument fragments: {leaks:?}");
+}
+
+#[test]
+fn r3_block_009_pending_values_and_multiline_diffs() {
+    let diff = " --token\n-previous\n+canary\n+visible";
+    let args = json!({"args": ["--token", "first\ncanary", diff, "--path"]});
+    let data = json(&args);
+    let source = r#"args = ["--token", "first\ncanary", " --token\n-previous\n+canary\n+visible", "--path"]"#;
+    let doc = toml_str(source).parse::<DocumentMut>().unwrap();
+    let safe_diff = text(diff);
+    assert!(!safe_diff.contains("canary"));
+    assert!(safe_diff.contains("+visible"));
+    for (i, expected) in ["--token", MASK, &safe_diff, "--path"].iter().enumerate() {
+        assert_eq!(data["args"][i].as_str(), Some(*expected));
+        assert_eq!(doc["args"][i].as_str(), Some(*expected));
+    }
+}

@@ -209,6 +209,7 @@ impl CasFileWriter {
                         continue;
                     }
                     snapshot.apply(&file)?;
+                    sync_restored_metadata(&file)?;
                     if !snapshot.still_matches(live)? {
                         continue;
                     }
@@ -253,6 +254,17 @@ impl CasFileWriter {
         }
         Err(Error::ConcurrentWrite)
     }
+}
+
+// The initial sync covers the private sibling's bytes. Flush restored
+// permissions, ACLs and xattrs before the final live-entry checks.
+#[cfg(unix)]
+fn sync_restored_metadata(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_METADATA_SYNC.take() {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    file.sync_all()
 }
 
 fn same_snapshot(original: &Option<File>, current: &Option<File>) -> Result<bool, Error> {
