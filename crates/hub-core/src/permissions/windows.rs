@@ -207,7 +207,12 @@ pub(super) fn child(
         Err(e) => return Err(e),
     }
     with_descriptor(Kind::Directory.flags(), |sd, _| {
-        relative(parent, name, Request::Directory, Some(sd), before_create)
+        match relative(parent, name, Request::Directory, Some(sd), before_create) {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                relative(parent, name, Request::Directory, None, || Ok(Vec::new()))
+            }
+            result => result,
+        }
     })
 }
 

@@ -72,4 +72,22 @@ mod tests {
         ));
         assert!(!target.exists());
     }
+
+    #[test]
+    fn r1_warn_001_concurrent_cold_start() {
+        use crate::HostEnv;
+        for _ in 0..4 {
+            let dir = crate::private_tempdir();
+            let paths = HostPaths::resolve(&HostEnv::isolated(dir.path())).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let _guard = ProcessLock::lock(&paths).unwrap();
+                    });
+                }
+            });
+        }
+    }
 }

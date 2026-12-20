@@ -121,7 +121,10 @@ pub(super) fn child(
         if child < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
             let _pins = before_create()?;
             if libc::mkdirat(fd, name.as_ptr(), 0o700) != 0 {
-                return Err(io::Error::last_os_error().into());
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
             }
             child = libc::openat(fd, name.as_ptr(), ACCESS | FLAGS);
         }
