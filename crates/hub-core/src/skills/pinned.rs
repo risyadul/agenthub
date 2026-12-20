@@ -10,16 +10,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Kind {
     Directory,
     File,
     Link,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Entry {
-    pub kind: Kind,
-    pub id: platform::FileId,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    pub(super) kind: Kind,
+    pub(super) id: platform::FileId,
 }
 
 pub(super) struct Dir<'a> {
@@ -151,27 +151,6 @@ impl<'a> Dir<'a> {
         #[cfg(windows)]
         self.pin.install(from, to, false, false, &mut None)?;
         Ok(())
-    }
-    // Never delete a public name after checking it. Move to an unpredictable
-    // sibling without clobbering anything and validate the captured object.
-    pub fn isolate(
-        &self,
-        name: &OsStr,
-        entry: Entry,
-        cleanup: impl FnOnce(&Path) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        self.check(name, entry)?;
-        let tmp = sibling()?;
-        self.rename(name, &tmp)?;
-        #[cfg(feature = "cas-test-hooks")]
-        super::fail_at("isolated")?;
-        let result = self
-            .check(&tmp, entry)
-            .and_then(|()| cleanup(&self.path.join(&tmp)));
-        if result.is_err() {
-            let _ = self.rename(&tmp, name);
-        }
-        result
     }
     pub fn unlink(&self, name: &OsStr, entry: Entry) -> Result<(), Error> {
         self.check(name, entry)?;

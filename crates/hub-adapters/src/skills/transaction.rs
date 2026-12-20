@@ -5,7 +5,7 @@ use super::*;
 use hub_core::{
     fs::CasFileWriter,
     skills::{
-        fingerprint,
+        artifact, fingerprint,
         linker::{self, Link, Tier},
         policies::{self, Policy},
         tree_hash::tree_hash,
@@ -141,6 +141,7 @@ impl Step<'_> {
     }
     fn write_file(
         &self,
+        store: &mut Store,
         paths: &HostPaths,
         from: &State,
         to: &State,
@@ -166,10 +167,10 @@ impl Step<'_> {
         }
         let parent = path.parent().ok_or(Error::InvalidSkill)?;
         if output.is_none() {
-            skills::remove_generated(path, &raw.ok_or(Error::ConcurrentWrite)?)?;
+            skills::remove_generated(store, path, &raw.ok_or(Error::ConcurrentWrite)?)?;
             if let Self::Policy(name, 1, _) = self {
                 if policy(from, name, 1).remove_agents() {
-                    skills::remove_empty(parent)?
+                    skills::remove_empty(store, parent)?
                 }
             }
         } else {
@@ -196,6 +197,7 @@ struct Run<'a> {
 impl Run<'_> {
     fn change_link(
         &self,
+        store: &mut Store,
         id: HarnessId,
         name: &str,
         path: &Path,
@@ -221,13 +223,13 @@ impl Run<'_> {
                 if let Tier::ManagedCopy { hash } = &prev.tier {
                     let saved = backup(reverse)?;
                     if !saved.try_exists()? {
-                        linker::copy(path, &saved, hash)?
+                        linker::copy_tracked(Some(store), path, &saved, hash)?
                     }
                     if tree_hash(&saved)? != *hash {
                         return Err(Error::SkillConflict);
                     }
                 }
-                prev.remove(path)?;
+                prev.remove_tracked(Some(store), path)?;
             }
         }
         if let Some(next) = new {
@@ -240,10 +242,15 @@ impl Run<'_> {
             if let Tier::ManagedCopy { hash } = &next.tier {
                 let saved = backup(!reverse)?;
                 if saved.try_exists()? {
-                    return linker::copy(&saved, path, hash);
+                    return linker::copy_tracked(Some(store), &saved, path, hash);
+                }
+                // Compensation must use the complete original, even when
+                // the current source has the same normalized digest.
+                if reverse || side == 0 {
+                    return Err(Error::SkillConflict);
                 }
             }
-            next.install(path)?;
+            next.install_tracked(Some(store), path)?;
         }
         Ok(())
     }
@@ -270,6 +277,33 @@ impl Run<'_> {
         }
         let done = pending.completed;
         let inflight = pending.in_flight;
+        // Never infer a first claim from a matching target or digest.
+        // The only admissible public identity was pinned before removal or
+        // durably recorded at the private staging name before publication.
+        for step in steps {
+            if let Step::Link(_, _, path) = step {
+                artifact::check_claim(store, path)?;
+            }
+        }
+        if let Some(work) = &store.ledger.skill_artifact {
+            let step = steps
+                .get(inflight.ok_or(Error::InvalidState)?)
+                .ok_or(Error::InvalidState)?;
+            let path = work.destination.clone();
+            let allowed = match step {
+                Step::Link(id, name, _) => {
+                    path == skills::backup(self.paths, self.tx, *id, name)?
+                        || path
+                            == skills::backup(self.paths, &format!("undo-{}", self.tx), *id, name)?
+                }
+                Step::Policy(_, 1, file) => file.parent() == Some(path.as_path()),
+                _ => false,
+            };
+            if path != step.path() && !allowed {
+                return Err(Error::InvalidState);
+            }
+            artifact::resume(store, &path)?;
+        }
         // Refuse unrelated edits before attempting even the first repair.
         for (i, step) in steps.iter().enumerate() {
             if Some(i) != inflight {
@@ -325,15 +359,21 @@ impl Run<'_> {
                     .in_flight = Some(i);
                 store.save()?;
             }
+            if let Step::Link(_, _, path) = step {
+                artifact::check_claim(store, path)?;
+            }
             if !uncertain || step.verify(to, &self.files, side).is_err() {
                 match step {
                     Step::Link(id, name, path) => {
-                        self.change_link(*id, name, path, side, uncertain)?
+                        self.change_link(store, *id, name, path, side, uncertain)?
                     }
-                    _ => step.write_file(self.paths, from, to, &self.files, side)?,
+                    _ => step.write_file(store, self.paths, from, to, &self.files, side)?,
                 }
             }
             step.verify(to, &self.files, side)?;
+            if let Step::Link(_, _, path) = step {
+                artifact::check_claim(store, path)?;
+            }
             store.checkpoint_skills(i, side)?;
         }
         for step in steps {
@@ -342,7 +382,8 @@ impl Run<'_> {
         for (id, links) in &to.links {
             let dir = to.roots.get(id).ok_or(Error::InvalidState)?;
             for (name, l) in links {
-                l.verify(&dir.join(name))?
+                l.verify(&dir.join(name))?;
+                artifact::check_claim(store, &dir.join(name))?
             }
         }
         for (name, policies) in &to.policies {

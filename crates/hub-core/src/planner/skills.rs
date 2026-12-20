@@ -252,6 +252,9 @@ impl Plan {
                 skills::preflight_parent(&root.join(name))?;
                 link.verify(&root.join(name))?;
                 if self.after.links.get(&id).and_then(|m| m.get(name)) != Some(link) {
+                    if let Tier::ManagedCopy { hash } = &link.tier {
+                        linker::preflight_removal(&root.join(name), hash)?
+                    }
                     self.diff.push(format!("- {} skill {name}", id.name()));
                 }
             }

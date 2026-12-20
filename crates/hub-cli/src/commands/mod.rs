@@ -39,6 +39,9 @@ fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Resul
     if let Some(pending) = &store.ledger.pending_skills {
         return Err(Error::RecoveryRequired(pending.tx_id.clone()));
     }
+    if write {
+        store.resume_prune()?;
+    }
     if let Some(id) = store.pending_harness()? {
         let adapter = adapter_for(id)?;
         let path = adapter.target_path(paths)?;

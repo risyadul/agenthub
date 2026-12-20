@@ -148,6 +148,14 @@ fn partial_delete(applied: bool) {
     skills::FAIL_AT.set(Some("deleted"));
     assert!(sync::run(&c.paths, false, vec![]).is_err());
     assert!(!c.live.exists());
+    #[cfg(unix)]
+    {
+        let nested = sibling(c.live.parent().unwrap()).join("a");
+        mode(&nested, 0o555);
+        assert!(c.recover(applied).is_err());
+        assert!(!c.live.exists());
+        mode(&nested, 0o700);
+    }
     c.recover(applied).unwrap();
     if applied {
         rollback::run(&c.paths, None, false, None).unwrap();
@@ -187,6 +195,13 @@ fn r2_block_007_prune() {
         .file_name()
         .to_string_lossy()
         .ends_with(".copy")));
+    #[cfg(unix)]
+    {
+        let nested = sibling(&dir).join("a");
+        mode(&nested, 0o555);
+        assert!(prune().is_err());
+        mode(&nested, 0o700);
+    }
     prune().unwrap();
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
 }
@@ -274,4 +289,88 @@ fn r2_block_008_gemini_abort() {
 #[test]
 fn r2_block_008_gemini_rollback() {
     manifest(false, false)
+}
+
+fn sibling(dir: &Path) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".agenthub-skill-")
+        })
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn r2_block_006_owned_publication_boundaries() {
+    for copy in [true, false] {
+        for point in ["staged", "published"] {
+            for applied in [true, false] {
+                let c = Case::new();
+                let link = c.link(copy);
+                skills::FAIL_AT.set(Some(point));
+                assert!(c.install(&link).is_err());
+                assert_eq!(c.live.exists(), point == "published");
+                c.recover(applied).unwrap();
+                if applied {
+                    link.verify(&c.live).unwrap();
+                } else {
+                    assert!(!c.live.exists());
+                }
+                assert!(Store::open(&c.paths)
+                    .unwrap()
+                    .ledger
+                    .skill_artifact
+                    .is_none());
+                clean(c.live.parent().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn r2_warn_005_replaced_staging_directory_blocks_cleanup() {
+    let c = Case::new();
+    let link = c.link(true);
+    skills::FAIL_AT.set(Some("staged"));
+    assert!(c.install(&link).is_err());
+    let stage = sibling(c.live.parent().unwrap());
+    let saved = stage.with_file_name("moved");
+    fs::rename(&stage, &saved).unwrap();
+    link.install(&stage).unwrap();
+    assert!(c.recover(false).is_err());
+    link.verify(&stage).unwrap();
+    fs::rename(&stage, stage.with_file_name("independent")).unwrap();
+    fs::rename(saved, &stage).unwrap();
+    c.recover(false).unwrap();
+    clean(c.live.parent().unwrap());
+}
+
+#[cfg(unix)]
+fn mode(path: &Path, bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_007_nested_directory_preflight() {
+    let c = Case::new();
+    let link = c.link(true);
+    c.install(&link).unwrap();
+    c.config("[skills.a]\nharnesses=[]");
+    mode(&c.live.join("a"), 0o555);
+    assert!(sync::run(&c.paths, false, vec![]).is_err());
+    mode(&c.live.join("a"), 0o700);
+    link.verify(&c.live).unwrap();
+    assert!(Store::open(&c.paths)
+        .unwrap()
+        .ledger
+        .pending_skills
+        .is_none());
+    c.sync();
+    assert!(!c.live.exists());
 }

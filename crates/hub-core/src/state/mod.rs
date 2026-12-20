@@ -55,6 +55,8 @@ pub struct Ownership {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Ledger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_artifact: Option<crate::skills::artifact::Artifact>,
     #[serde(default, skip_serializing_if = "crate::skills::State::empty")]
     pub skills: crate::skills::State,
     #[serde(default, skip_serializing_if = "Option::is_none")]

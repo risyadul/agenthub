@@ -556,7 +556,27 @@ impl<'a> Store<'a> {
         {
             return Err(Error::StaleTransaction);
         }
+        if self.ledger.skill_artifact.is_some() {
+            return Err(Error::InvalidState);
+        }
+        let mut identities = BTreeMap::new();
+        for (id, links) in &self.ledger.skills.links {
+            let root = self
+                .ledger
+                .skills
+                .roots
+                .get(id)
+                .ok_or(Error::InvalidState)?;
+            for (name, link) in links {
+                crate::skills::validate_name(name)?;
+                let path = root.join(name);
+                let identity = crate::skills::artifact::identity(&path)?;
+                link.verify(&path)?;
+                identities.insert(path, identity);
+            }
+        }
         self.ledger.pending_skills = Some(crate::skills::Pending {
+            identities,
             tx_id: journal.tx_id.clone(),
             files,
             total,
@@ -592,7 +612,8 @@ impl<'a> Store<'a> {
             .filter(|p| p.tx_id == tx)
             .ok_or(Error::UnknownTransaction)?;
         let change = self.journal(tx)?.skills.ok_or(Error::InvalidState)?;
-        if pending.in_flight.is_some()
+        if self.ledger.skill_artifact.is_some()
+            || pending.in_flight.is_some()
             || pending.completed != if applied { pending.total } else { 0 }
             || pending.rollback != self.ledger.active.contains(&tx.to_owned())
             || self.ledger.skills
@@ -687,6 +708,22 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    pub fn resume_prune(&mut self) -> Result<(), Error> {
+        if let Some(work) = &self.ledger.skill_artifact {
+            let path = work.destination.clone();
+            let backup_dir = self.paths.destination(Path::new("backups"))?;
+            if self.ledger.pending_skills.is_some()
+                || path.parent() != Some(backup_dir.as_path())
+                || backup_dir != self.paths.data_dir().join("backups")
+                || path.extension().is_none_or(|s| s != "copy")
+            {
+                return Err(Error::InvalidState);
+            }
+            crate::skills::artifact::resume(self, &path)?;
+        }
+        Ok(())
+    }
+
     fn retention_directory(&self) -> Result<Option<(PathBuf, platform::Parent)>, Error> {
         let dir = self.paths.destination(Path::new("backups"))?;
         if dir != self.paths.data_dir().join("backups") {
@@ -726,6 +763,7 @@ impl<'a> Store<'a> {
         let Some((dir, parent)) = self.retention_directory()? else {
             return Ok(0);
         };
+        self.resume_prune()?;
         let mut journals = Vec::new();
         for name in parent.names()? {
             let Some(tx) = retention_id(&name) else {
@@ -787,7 +825,7 @@ impl<'a> Store<'a> {
                                     &name,
                                 )?;
                                 if path.try_exists()? {
-                                    crate::skills::linker::remove_copy(&path, &hash)?
+                                    crate::skills::linker::remove_backup(self, &path, &hash)?
                                 }
                             }
                         }

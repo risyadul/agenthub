@@ -23,7 +23,9 @@ pub struct Link {
     pub tier: Tier,
 }
 
-use super::pinned::{leaf, sibling, Dir, Kind};
+use super::artifact::{self, Artifact, Tracking};
+use super::pinned::{leaf, sibling, Dir, Entry, Kind};
+use crate::state::Store;
 
 fn parent(path: &Path) -> Result<&Path, Error> {
     let dir = path.parent().ok_or(Error::InvalidSkill)?;
@@ -84,7 +86,7 @@ fn probe_with(
                         if entry.kind != Kind::Directory {
                             return Err(Error::PathChanged);
                         }
-                        pin.isolate(name, entry, |tmp| pin.unlink(leaf(tmp)?, entry))?
+                        pin.unlink(name, entry)?
                     }
                     return Ok(Tier::ManagedCopy {
                         hash: tree_hash(source)?,
@@ -103,11 +105,22 @@ fn probe_with(
         source: source.to_owned(),
         tier: tier.clone(),
     };
-    link.remove(&path)?;
+    let entry = pin.entry(name)?;
+    link.verify(&path)?;
+    pin.unlink(name, entry)?;
     Ok(tier)
 }
 
 pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
+    copy_tracked(None, source, target, expected)
+}
+
+pub fn copy_tracked(
+    mut tracking: Option<&mut Store>,
+    source: &Path,
+    target: &Path,
+    expected: &str,
+) -> Result<(), Error> {
     let original = tree_hash::snapshot(source)?;
     if digest(&original.tree) != expected {
         return Err(Error::SkillConflict);
@@ -120,93 +133,98 @@ pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
     super::swaps::hit("install", target);
     anchor.mkdir(&temp)?;
     let created = anchor.entry(&temp)?;
-    for (key, content) in original.tree {
-        anchor.check(&temp, created)?;
-        let path = native(&stage, &key);
-        let parent = Dir::parent(&path)?;
-        let name = leaf(&path)?;
-        if let Some(bytes) = content {
-            let mut file = parent.pin.new_temp(name)?;
-            #[cfg(all(test, unix))]
-            if super::swaps::hit("write", &path) {
-                file.write_all(&bytes[..bytes.len() / 2])?;
-                super::swaps::hit("partial", &path);
-                return Err(Error::ConcurrentWrite);
-            }
-            file.write_all(&bytes)?;
-            #[cfg(feature = "cas-test-hooks")]
-            super::fail_at("write")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let src = native(source, &key);
-                let p = Dir::parent(&src)?;
-                let input = p.pin.target(name, false)?;
-                if crate::permissions::platform::file_identity(&input)? != original.entries[&key].id
+    let mut artifact = Artifact::new(target, &stage, created)?;
+    let result = (|| -> Result<(), Error> {
+        artifact.record(&mut tracking)?;
+        for (key, content) in original.tree {
+            anchor.check(&temp, created)?;
+            let path = native(&stage, &key);
+            let parent = Dir::parent(&path)?;
+            let name = leaf(&path)?;
+            if let Some(bytes) = content {
+                let mut file = parent.pin.new_temp(name)?;
+                let id = crate::permissions::platform::file_identity(&file)?;
+                artifact.child(
+                    &key,
+                    Entry {
+                        kind: Kind::File,
+                        id,
+                    },
+                    &mut tracking,
+                )?;
+                #[cfg(all(test, unix))]
+                if super::swaps::hit("write", &path) {
+                    file.write_all(&bytes[..bytes.len() / 2])?;
+                    super::swaps::hit("partial", &path);
+                    return Err(Error::ConcurrentWrite);
+                }
+                file.write_all(&bytes)?;
+                #[cfg(feature = "cas-test-hooks")]
+                super::fail_at("write")?;
+                #[cfg(unix)]
                 {
-                    return Err(Error::PathChanged);
+                    use std::os::unix::fs::PermissionsExt;
+                    let src = native(source, &key);
+                    let p = Dir::parent(&src)?;
+                    let input = p.pin.target(name, false)?;
+                    if crate::permissions::platform::file_identity(&input)?
+                        != original.entries[&key].id
+                    {
+                        return Err(Error::PathChanged);
+                    }
+                    if input.metadata()?.permissions().mode() & 0o100 != 0 {
+                        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                    }
                 }
-                if input.metadata()?.permissions().mode() & 0o100 != 0 {
-                    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-                }
+                file.sync_all()?;
+                parent.verify()?;
+            } else {
+                parent.mkdir(name)?;
+                artifact.child(&key, parent.entry(name)?, &mut tracking)?;
             }
-            file.sync_all()?;
-            parent.verify()?;
-        } else {
-            parent.mkdir(name)?
         }
+        let staged = tree_hash::snapshot(&stage)?;
+        artifact.finished_copy(&staged)?;
+        if digest(&staged.tree) != expected {
+            return Err(Error::VerificationFailed);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        // Leave an identity-bound cleanup record if cleanup itself fails.
+        artifact.cleanup(&mut tracking)?;
+        return Err(error);
     }
-    if digest(&tree_hash::read(&stage)?) != expected {
-        return Err(Error::VerificationFailed);
+    artifact.publish(&anchor, &mut tracking)
+}
+
+pub fn preflight_removal(path: &Path, expected: &str) -> Result<(), Error> {
+    let original = tree_hash::snapshot(path)?;
+    if digest(&original.tree) != expected {
+        return Err(Error::SkillConflict);
     }
-    anchor.check(&temp, created)?;
-    anchor.rename(&temp, leaf(target)?)?;
-    anchor.check(leaf(target)?, created)
+    artifact::writable(path, &original)
 }
 
 pub fn remove_copy(path: &Path, expected: &str) -> Result<(), Error> {
-    let anchor = Dir::parent(path)?;
-    let name = leaf(path)?;
-    let entry = anchor.entry(name)?;
-    remove_captured(path, expected, &anchor, entry)
+    remove_captured(path, expected, artifact::identity(path)?, None)
+}
+pub(crate) fn remove_backup(store: &mut Store, path: &Path, expected: &str) -> Result<(), Error> {
+    remove_captured(path, expected, artifact::identity(path)?, Some(store))
 }
 fn remove_captured(
     path: &Path,
     expected: &str,
-    anchor: &Dir,
-    entry: super::pinned::Entry,
+    entry: Entry,
+    tracking: Tracking,
 ) -> Result<(), Error> {
-    let name = leaf(path)?;
     let original = tree_hash::snapshot(path)?;
     if entry.kind != Kind::Directory || digest(&original.tree) != expected {
         return Err(Error::SkillConflict);
     }
     #[cfg(all(test, unix))]
     super::swaps::hit("prune", path);
-    anchor.isolate(name, entry, |captured| {
-        let checked = tree_hash::snapshot(captured)?;
-        if checked != original || digest(&checked.tree) != expected {
-            return Err(Error::SkillConflict);
-        }
-        for (key, content) in checked.tree.into_iter().rev() {
-            anchor.check(leaf(captured)?, entry)?;
-            let file = native(captured, &key);
-            let parent = Dir::parent(&file)?;
-            let item = checked.entries[&key];
-            parent.isolate(leaf(&file)?, item, |tmp| {
-                let name = leaf(tmp)?;
-                if let Some(bytes) = content {
-                    if parent.read(name, item)? != bytes {
-                        return Err(Error::SkillConflict);
-                    }
-                }
-                parent.unlink(name, item)
-            })?;
-            #[cfg(feature = "cas-test-hooks")]
-            super::fail_at("deleted")?;
-        }
-        anchor.unlink(leaf(captured)?, entry)
-    })
+    artifact::isolate(path, entry, Some(&original), None, tracking)
 }
 
 impl Link {
@@ -260,6 +278,13 @@ impl Link {
     }
 
     pub fn install(&self, path: &Path) -> Result<(), Error> {
+        self.install_tracked(None, path)
+    }
+    pub fn install_tracked(
+        &self,
+        mut tracking: Option<&mut Store>,
+        path: &Path,
+    ) -> Result<(), Error> {
         direct(&self.source)?;
         if !matches!(
             tree_hash::read(&self.source)?.get("SKILL.md"),
@@ -269,33 +294,45 @@ impl Link {
         }
         absent(path)?;
         let pinned = Dir::parent(path)?;
+        let temp = sibling()?;
+        let stage = path.with_file_name(&temp);
         match &self.tier {
-            Tier::Symlink => pinned.symlink(&self.source, leaf(path)?)?,
+            Tier::Symlink => pinned.symlink(&self.source, &temp)?,
             #[cfg(windows)]
-            Tier::Junction => junction::create(&self.source, path)?,
+            Tier::Junction => junction::create(&self.source, &stage)?,
             #[cfg(unix)]
             Tier::Junction => return Err(Error::InvalidState),
-            Tier::ManagedCopy { hash } => copy(&self.source, path, hash)?,
+            Tier::ManagedCopy { hash } => return copy_tracked(tracking, &self.source, path, hash),
         }
-        pinned.verify()?;
+        let entry = pinned.entry(&temp)?;
+        let mut artifact = Artifact::new(path, &stage, entry)?;
+        artifact.record(&mut tracking)?;
+        if let Err(error) = self.verify(&stage) {
+            artifact.cleanup(&mut tracking)?;
+            return Err(error);
+        }
+        artifact.publish(&pinned, &mut tracking)?;
         self.verify(path)
     }
 
     pub fn remove(&self, path: &Path) -> Result<(), Error> {
+        self.remove_tracked(None, path)
+    }
+    pub fn remove_tracked(&self, tracking: Option<&mut Store>, path: &Path) -> Result<(), Error> {
         let pin = Dir::parent(path)?;
         let name = leaf(path)?;
         let entry = pin.entry(name)?;
+        if let Some(store) = &tracking {
+            artifact::check_claim(store, path)?;
+        }
         self.verify(path)?;
         pin.check(name, entry)?;
         if let Tier::ManagedCopy { hash } = &self.tier {
-            return remove_captured(path, hash, &pin, entry);
+            return remove_captured(path, hash, entry, tracking);
         }
         #[cfg(all(test, unix))]
         super::swaps::hit("unlink", path);
-        pin.isolate(name, entry, |tmp| {
-            self.verify(tmp)?;
-            pin.unlink(leaf(tmp)?, entry)
-        })
+        artifact::isolate(path, entry, None, None, tracking)
     }
 }
 

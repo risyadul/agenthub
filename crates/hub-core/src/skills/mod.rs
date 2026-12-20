@@ -1,4 +1,5 @@
 //! Skill ownership is separate from MCP entry ownership.
+pub mod artifact;
 pub mod linker;
 mod pinned;
 pub mod policies;
@@ -108,6 +109,8 @@ pub struct Change {
 
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
+    #[serde(default)]
+    pub identities: BTreeMap<PathBuf, pinned::Entry>,
     /// Steps are derived deterministically from the validated journal.
     /// Fingerprints never contain the surrounding document or skill body.
     pub files: BTreeMap<PathBuf, [Option<String>; 2]>,
@@ -120,17 +123,18 @@ pub struct Pending {
 
 /// Only remove a generated file if it still has the expected contents and
 /// identity. Parent::remove never follows links or removes a replacement.
-pub fn remove_generated(path: &Path, expected: &[u8]) -> Result<(), Error> {
+pub fn remove_generated(
+    store: &mut crate::state::Store,
+    path: &Path,
+    expected: &[u8],
+) -> Result<(), Error> {
     let parent = pinned::Dir::parent(path)?;
     let name = pinned::leaf(path)?;
     let entry = parent.entry(name)?;
-    parent.isolate(name, entry, |tmp| {
-        let name = pinned::leaf(tmp)?;
-        if parent.read(name, entry)? != expected {
-            return Err(Error::ConcurrentWrite);
-        }
-        parent.unlink(name, entry)
-    })
+    if parent.read(name, entry)? != expected {
+        return Err(Error::ConcurrentWrite);
+    }
+    artifact::isolate(path, entry, None, Some(expected), Some(store))
 }
 
 pub(crate) fn source_names(path: &Path) -> Result<Vec<String>, Error> {
@@ -205,7 +209,7 @@ pub fn make_dir(path: &Path) -> Result<(), Error> {
     pinned::Dir::parent(path)?.mkdir(pinned::leaf(path)?)
 }
 
-pub fn remove_empty(path: &Path) -> Result<(), Error> {
+pub fn remove_empty(store: &mut crate::state::Store, path: &Path) -> Result<(), Error> {
     let dir = pinned::Dir::parent(path)?;
     let name = pinned::leaf(path)?;
     let entry = dir.entry(name)?;
@@ -213,7 +217,13 @@ pub fn remove_empty(path: &Path) -> Result<(), Error> {
         return Err(Error::PathChanged);
     }
     if pinned::Dir::new(path)?.names()?.is_empty() {
-        dir.isolate(name, entry, |tmp| dir.unlink(pinned::leaf(tmp)?, entry))?;
+        artifact::isolate(
+            path,
+            entry,
+            Some(&tree_hash::Snapshot::default()),
+            None,
+            Some(store),
+        )?;
     }
     Ok(())
 }

@@ -140,10 +140,7 @@ fn r1_warn_004_private_before_write_and_on_failure() {
     let dst = root.join("dest");
     assert!(linker::copy(&src, &dst, &hash).is_err());
     assert!(HOOK.take().is_none());
-    let stage = fs::read_dir(&root)
-        .unwrap()
-        .flatten()
-        .find(|e| e.path() != src)
-        .unwrap();
-    check(&stage.path().join("SKILL.md"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    linker::copy(&src, &dst, &hash).unwrap();
+    check(&dst.join("SKILL.md"));
 }
