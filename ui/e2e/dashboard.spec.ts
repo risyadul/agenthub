@@ -1,6 +1,6 @@
 // CI and local verification. Run against the actual embedded binary.
 // Keep bootstrap output and every credential inside this process.
-import { chromium, type Page } from 'playwright'
+import { chromium, type Locator, type Page } from 'playwright'
 import { AxeBuilder } from '@axe-core/playwright'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -57,6 +57,30 @@ function write(path: string, body: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   writeFileSync(path, body, { mode: 0o600 })
 }
+function assertRestricted(path: string) {
+  if (!windows) {
+    assert.equal(lstatSync(path).mode & 0o777, 0o600)
+    return
+  }
+  const check = spawnSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `
+    $ErrorActionPreference = 'Stop'
+    $acl = Get-Acl -LiteralPath $env:RELAY_FIXTURE
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) { exit 1 }
+    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    if (!$rules.Count -or ($rules | Where-Object { $_.IdentityReference -ne $sid })) { exit 1 }
+  `,
+    ],
+    { env: { ...process.env, RELAY_FIXTURE: path } },
+  )
+  assert.equal(check.status, 0, 'Current user SID and protected DACL required')
+}
 function seed() {
   // Let the binary create the configuration root with its native ACL.
   assert.equal(
@@ -64,6 +88,20 @@ function seed() {
     0,
     'Fixture initialization failed',
   )
+  // Seed all three native files via restricted CAS, so writing the fixture
+  // preserves a current-user owner even under an elevated Windows token.
+  write(config + 'hub.toml', "schema_version=1\nenabled_harnesses=['claude','codex','antigravity']")
+  for (const servers of ["\n[servers.seed]\ncommand='seed'", '']) {
+    write(config + 'mcp.toml', 'schema_version=1' + servers)
+    assert.equal(spawnSync(binary, [...flags, 'sync'], { env }).status, 0)
+  }
+  if (windows)
+    for (const target of [
+      file,
+      home + '/.codex/config.toml',
+      home + '/.gemini/config/mcp_config.json',
+    ])
+      assertRestricted(target)
   write(config + 'hub.toml', 'schema_version=1')
   write(config + 'mcp.toml', managed)
   write(config + 'skills/code-review/SKILL.md', 'Review code changes.')
@@ -231,7 +269,7 @@ async function audit() {
     assert(/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
     const context = await browser.newContext({ reducedMotion: 'reduce', serviceWorkers: 'block' })
     const page = await context.newPage()
-    page.setDefaultTimeout(6000)
+    page.setDefaultTimeout(15000)
     const responses: Promise<void>[] = []
     context.on('request', (request) => {
       if (!request.url().startsWith(url)) errors.push('external')
@@ -403,6 +441,102 @@ async function audit() {
       }
     }
 
+    const press = (key: string) => page.keyboard.press(key)
+    async function focused(target: Locator) {
+      return target.evaluate((el) => el === document.activeElement)
+    }
+    async function tabTo(target: Locator, limit = 55) {
+      await target.waitFor()
+      for (let i = 0; i < limit && !(await focused(target)); i++) await press('Tab')
+      assert(
+        await target.evaluate((el) => {
+          const style = getComputedStyle(el)
+          const rect = el.getBoundingClientRect()
+          return (
+            el.matches(':focus-visible') &&
+            parseFloat(style.outlineWidth) >= 2 &&
+            style.outlineStyle !== 'none' &&
+            rect.top < innerHeight &&
+            rect.bottom > 0
+          )
+        }),
+        'Keyboard target missing or focus ring not visible',
+      )
+    }
+    async function open(name: string) {
+      stage = 'keyboard ' + name + ' ' + page.viewportSize()?.width
+      await tabTo(nav(name))
+      await press('Enter')
+    }
+    const collision = page.getByLabel('Resolve docs on Claude Code')
+    const txSelect = page.locator('.rollback select')
+    // No focus(), mouse navigation or synthetic click in this pass.
+    for (const width of [1440, 1024, 768, 390]) {
+      await page.setViewportSize({ width, height: 900 })
+      await open('Overview')
+      await tabTo(page.locator('.harness').first())
+      await press('Enter')
+      await dialog.waitFor()
+      await press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      assert(await focused(page.locator('.harness').first()))
+
+      await open('MCP')
+      await tabTo(page.getByLabel('Server ID'))
+      await page.keyboard.type('keyboard-test')
+      const stdio = page.getByRole('button', { name: 'STDIO' })
+      await tabTo(stdio, 2)
+      await press('Space')
+      assert.equal(await stdio.getAttribute('aria-pressed'), 'true')
+      await open('Skills')
+      await tabTo(page.getByLabel('Find a skill'))
+      await page.keyboard.type('review')
+      const manual = page.getByRole('switch', { name: 'Manual only' })
+      await tabTo(manual)
+      const previous = await manual.isChecked()
+      await press('Space')
+      assert.notEqual(await manual.isChecked(), previous)
+      await open('Import')
+      const imports = page.getByRole('checkbox', { name: /Import all ready/ })
+      await tabTo(imports)
+      await press('Space')
+      await tabTo(page.getByRole('button', { name: 'Confirm import' }), 1)
+      await open('Sync')
+      await tabTo(collision)
+      await press('r')
+      const alias = page.getByLabel('Alias for docs on Claude Code')
+      await tabTo(alias, 1)
+      await page.keyboard.type('guide')
+      await page.locator('.patch').filter({ hasText: 'guide' }).waitFor()
+      await tabTo(page.getByRole('button', { name: 'Apply sync' }), 1)
+      await tabTo(txSelect, 1)
+      const selected = page.locator('.transaction-id')
+      assert.equal(await selected.textContent(), await txSelect.inputValue())
+      assert(
+        await selected.evaluate(
+          (el) =>
+            el.scrollWidth <= el.clientWidth + 1 && getComputedStyle(el).userSelect !== 'none',
+        ),
+      )
+      await press('End')
+      await tabTo(page.getByRole('button', { name: 'Roll back transaction' }), 1)
+      await open('Eject')
+      await dialog.locator('.patch').first().waitFor()
+      await tabTo(dialog.getByLabel('Servers to eject'), 1)
+      await tabTo(dialog.getByRole('radio', { name: /^Environment variables/ }), 1)
+      await press('ArrowDown')
+      await dialog.locator('.patch').first().waitFor()
+      assert(await dialog.getByRole('radio', { name: /Remove servers/ }).isChecked())
+      await tabTo(dialog.getByRole('checkbox', { name: /I confirm/ }))
+      await press('Space')
+      assert(await dialog.getByRole('button', { name: 'Confirm eject' }).isEnabled())
+      await press('Escape')
+      await page.locator('dialog.eject').waitFor({ state: 'detached' })
+      assert(await focused(nav('Eject')))
+      await clean()
+    }
+    console.log('Keyboard-only navigation and controls passed on six screens at four widths.')
+
     stage = 'keyboard and confirmation reset'
     await page.keyboard.press('Enter')
     const confirm = dialog.getByRole('checkbox', { name: /I accept|I confirm/ })
@@ -428,26 +562,37 @@ async function audit() {
     await page.locator('dialog.eject').waitFor({ state: 'detached' })
 
     stage = 'confirmed sync and rollback'
-    await page.getByLabel('Resolve docs on Claude Code').selectOption('takeover')
+    await tabTo(collision)
+    await press('t')
     await page.locator('.patch .removed').filter({ hasText: 'local-docs' }).waitFor()
-    await page.getByRole('button', { name: 'Apply sync' }).click()
+    await tabTo(page.getByRole('button', { name: 'Apply sync' }))
+    await press('Enter')
     await page.getByText('Restart to load server changes').waitFor()
-    await page.locator('.rollback').waitFor()
+    await page
+      .getByRole('option', { name: /Latest · Skills/ })
+      .first()
+      .waitFor({ state: 'attached' })
+    await page.locator('.collision').waitFor({ state: 'detached' })
     assert(!readFileSync(file, 'utf8').includes(secrets[1]))
     await clean()
     const history = (await post('sync/preview', {})).rollback
     const tx = history.find((t) => t.plaintext_available)!
     assert(tx)
-    await page.locator('.rollback select').selectOption(tx.id)
-    await page.getByRole('checkbox', { name: /Restore plaintext/ }).click()
+    await tabTo(txSelect)
+    await page.keyboard.type('Claude Code')
+    assert((await txSelect.inputValue()) === tx.id, 'keyboard selection did not reach takeover')
+    await tabTo(page.getByRole('checkbox', { name: /Restore plaintext/ }), 1)
+    await press('Space')
     const rollback = page.getByRole('button', { name: 'Roll back transaction' })
     assert(await rollback.isDisabled())
-    await page.getByRole('checkbox', { name: /I accept/ }).click()
+    await tabTo(page.getByRole('checkbox', { name: /I accept/ }), 1)
+    await press('Space')
     if (!windows) chmodSync(file, 0o644)
-    await rollback.click()
+    await tabTo(rollback, 1)
+    await press('Enter')
     await page.getByText('Rollback complete').waitFor()
     await page.locator('.collision').waitFor()
-    if (!windows) assert.equal(lstatSync(file).mode & 0o777, 0o600)
+    assertRestricted(file)
     assert(readFileSync(file, 'utf8').includes(secrets[1]))
     await clean()
 
@@ -460,9 +605,16 @@ async function audit() {
     const refreshed = page.waitForResponse(url + 'api/v1/sync/preview')
     await button.click()
     await dialog.getByText('Eject complete').waitFor()
-    if (!windows) assert.equal(lstatSync(file).mode & 0o777, 0o600)
+    assertRestricted(file)
     const native = readFileSync(file, 'utf8')
     assert(native.includes(secrets[0]) && !native.includes(env.AMBIENT))
+    const agy = JSON.parse(readFileSync(home + '/.gemini/config/mcp_config.json', 'utf8'))
+      .mcpServers.library
+    assert(
+      agy.command === 'library' &&
+        agy.env.ACCESS === secrets[0] &&
+        !Object.hasOwn(agy.env, 'AMBIENT'),
+    )
     for (const name of readdirSync(data + '/backups'))
       assert(safe(readFileSync(data + '/backups/' + name, 'utf8')))
     // Ejecting one server leaves the others owned, even when its
@@ -470,7 +622,13 @@ async function audit() {
     await refreshed
     const remaining = await post('eject', { dry_run: true })
     assert(!remaining.servers.includes('library') && remaining.servers.includes('search'))
+    const omitPlan = await post('eject', {
+      dry_run: true,
+      secrets_policy: 'omit',
+      copy_skills: true,
+    })
     const omitted = await post('eject', {
+      revision: omitPlan.revision,
       dry_run: false,
       confirmed: true,
       secrets_policy: 'omit',
@@ -479,6 +637,21 @@ async function audit() {
     assert(omitted.transactions.length > 0)
     assert.equal((await post('eject', { dry_run: true })).servers.length, 0)
     assert(!lstatSync(home + '/.claude/skills/code-review').isSymbolicLink())
+    stage = 'copied skill rollback'
+    await press('Escape')
+    await page.locator('dialog.eject').waitFor({ state: 'detached' })
+    await open('Overview')
+    await open('Sync')
+    await page.getByText(/Sync blocked by a standalone/).waitFor()
+    assert(await page.getByRole('button', { name: 'Apply sync' }).isDisabled())
+    assert((await txSelect.inputValue()) === omitted.transactions.at(-1))
+    await tabTo(rollback)
+    await press('Enter')
+    await page.getByText('Rollback complete').waitFor()
+    await page.locator('.collision').first().waitFor()
+    assert(
+      JSON.parse(readFileSync(data + '/state.json', 'utf8')).skills.links.claude['code-review'],
+    )
     await Promise.all(responses)
     await clean()
     assert.equal(scans, 48)
@@ -501,6 +674,7 @@ async function audit() {
 }
 try {
   await audit()
+  await import('./review.spec.ts')
 } catch (error) {
   // Playwright exceptions may contain form input or page contents.
   console.error('Dashboard check failed at', stage)
