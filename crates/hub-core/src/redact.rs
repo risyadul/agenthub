@@ -60,11 +60,25 @@ static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
 
-// Split only at a complete argv boundary. WORD deliberately consumes up
-// to two padding characters, so it cannot identify an assignment by itself.
-fn option_value(arg: &str) -> Option<&str> {
-    let (name, value) = arg.split_once('=')?;
-    (LONG_OPTION.is_match(name) && !value.is_empty() && !value.starts_with('=')).then_some(value)
+// Match the assignment grammar in ui/src/lib/stdio.ts. LONG_OPTION only
+// exempts known name shapes from opacity checks. Never strip an unchecked
+// name, or a separator that could be terminal padding.
+fn checked_operand(mut arg: &str) -> Option<&str> {
+    static OPTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^--[A-Za-z][A-Za-z0-9_-]*$").unwrap());
+    while let Some((name, value)) = arg.split_once('=') {
+        if !OPTION.is_match(name) || value.is_empty() || value.starts_with('=') {
+            break;
+        }
+        if secret_flag(name) || sensitive_word(name) {
+            return None;
+        }
+        if secret_flag(flag_name(value)) || attached_short(value) {
+            return None;
+        }
+        arg = value;
+    }
+    Some(arg)
 }
 
 fn sensitive_word(token: &str) -> bool {
@@ -156,12 +170,9 @@ pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     }) {
         return false;
     }
-    // The original flag has been checked. Scan the entire assigned value
-    // just like a positional operand, including paths and negative numbers.
-    let input = option_value(input).unwrap_or(input);
-    if secret_flag(flag_name(input)) || attached_short(input) {
+    let Some(input) = checked_operand(input) else {
         return false;
-    }
+    };
     if let Some((scheme, rest)) = input.split_once("://") {
         if sensitive_segment(scheme)
             || input.contains(['@', '?', '#'])
@@ -230,10 +241,9 @@ fn scalar(input: &str) -> String {
     if BEARER.is_match(input) || PREFIXES.iter().any(|p| input.starts_with(p)) {
         return MASK.into();
     }
-    let value = option_value(input).unwrap_or(input);
-    if value != input && (secret_flag(flag_name(value)) || attached_short(value)) {
+    let Some(value) = checked_operand(input) else {
         return MASK.into();
-    }
+    };
     let mut output = input[..input.len() - value.len()].to_owned();
     let input = value;
     let mut start = 0;
