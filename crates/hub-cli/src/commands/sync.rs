@@ -20,62 +20,87 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             return Err(Error::InvalidCollision);
         }
     }
-    let Some(mut session) = Session::enabled(paths, !dry)? else {
-        println!("Claude Code is disabled.");
-        return Ok(0);
-    };
+    let mut store = super::open_store(paths, !dry)?;
+    let plans = Session::plans(paths, &store, &choices)?;
     if !dry {
-        // Session holds the process lock. Only visit the resolved harness
-        // parent and direct runtime directories that can contain CAS files.
+        // The store holds the process lock. Revalidate all paths before
+        // sweeping any of them. A first sync can have no Codex home yet.
         let backups = paths.destination(std::path::Path::new("backups"))?;
-        if backups != paths.data_dir().join("backups")
-            || session.adapter.target_path(paths)? != session.path
-        {
+        if backups != paths.data_dir().join("backups") {
             return Err(Error::PathChanged);
         }
-        sweep_stale(session.path.parent().ok_or(Error::InvalidDestination)?)?;
-        sweep_stale(paths.data_dir())?;
-        if backups.try_exists()? {
-            sweep_stale(&backups)?;
+        let mut directories =
+            std::collections::BTreeSet::from([paths.data_dir(), backups.as_path()]);
+        for (session, _) in &plans {
+            if session.adapter.target_path(paths)? != session.path {
+                return Err(Error::PathChanged);
+            }
+            directories.insert(session.path.parent().ok_or(Error::InvalidDestination)?);
+        }
+        for directory in directories {
+            if directory.try_exists()? {
+                sweep_stale(directory)?;
+            }
         }
     }
-    let plan = session.plan(&choices)?;
-    if !plan.collisions.is_empty() {
-        let names = DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
-        for collision in &plan.collisions {
-            let labels = names.collision(collision);
-            let source = if validate_id(labels.source).is_ok() {
-                labels.source
-            } else {
-                "SERVER"
-            };
-            eprintln!(
-                "{labels}. Use --collision {source}=rename:ALIAS or --collision {source}=exclude. \
-                 To replace the entry named {source}, use --collision {source}=takeover."
-            );
+    if plans.iter().any(|(_, plan)| !plan.collisions.is_empty()) {
+        for (session, plan) in &plans {
+            let names = DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
+            for collision in &plan.collisions {
+                let labels = names.collision(collision);
+                let source = if validate_id(labels.source).is_ok() {
+                    labels.source
+                } else {
+                    "SERVER"
+                };
+                let hint = if session
+                    .adapter
+                    .is_app_managed_mcp(labels.live, &serde_json::Value::Null)
+                {
+                    "AppManaged.".to_owned()
+                } else {
+                    format!(
+                        "To replace the entry named {source}, use --collision {source}=takeover."
+                    )
+                };
+                eprintln!("{}: {labels}. Use --collision {source}=rename:ALIAS or --collision {source}=exclude. {hint}",session.adapter.binary());
+            }
         }
         return Ok(2);
     }
-    print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
-    if plan.unsafe_for_backup() {
-        if dry {
-            eprintln!("{}", Error::UnsafeJournal);
-            return Ok(2);
+    let mut versions = hub_adapters::VersionCache::default();
+    // Preflight every destination before recording the first transaction.
+    for (session, plan) in &plans {
+        print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
+        session.check_version(&plan.patch, &mut versions)?;
+        if plan.unsafe_for_backup() {
+            if dry {
+                eprintln!("{}", Error::UnsafeJournal);
+                return Ok(2);
+            }
+            return Err(Error::UnsafeJournal);
         }
-        return Err(Error::UnsafeJournal);
+        session.validate_patch(&plan.patch)?;
     }
-    session.check_version(&plan.patch)?;
+    let changed = plans.iter().any(|(_, plan)| plan.changed());
     if dry {
-        return Ok(if plan.changed() { 2 } else { 0 });
+        return Ok(if changed { 2 } else { 0 });
     }
-    if plan.changed() {
+    for (session, plan) in plans.into_iter().filter(|(_, plan)| plan.changed()) {
         let journal = Journal::new(vec![plan.patch])?;
-        session.store.record(&journal)?;
-        session.commit(&journal.tx_id, false, &journal.files[0], plan.reload)?;
+        store.record(&journal)?;
+        session.commit(
+            &mut store,
+            &journal.tx_id,
+            false,
+            &journal.files[0],
+            plan.reload,
+        )?;
         println!("Applied transaction {}", journal.tx_id);
-    } else {
+    }
+    if !changed {
         println!("Already in sync.");
     }
-    session.store.prune(Retention::default(), |_| Ok(()))?;
+    store.prune(Retention::default(), |_| Ok(()))?;
     Ok(0)
 }

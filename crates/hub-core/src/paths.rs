@@ -193,6 +193,20 @@ impl HostPaths {
         Ok(target)
     }
 
+    /// Create a missing harness directory only at apply time. An existing
+    /// harness home has its own permission policy and is left unchanged.
+    pub fn create_harness_parent(&self, target: &Path) -> Result<(), Error> {
+        let parent = target.parent().ok_or(Error::InvalidDestination)?;
+        if !parent.try_exists()? {
+            if self.harness_destination(target)? != target {
+                return Err(Error::PathChanged);
+            }
+            let binding = permissions::ConfigBinding::pin(&self.data_source, &self.data)?;
+            permissions::create_private_dir(parent, &binding)?;
+        }
+        Ok(())
+    }
+
     pub fn create_config_dir(&self) -> Result<(), Error> {
         self.recheck()?;
         let binding = permissions::ConfigBinding::pin(&self.data_source, &self.data)?;

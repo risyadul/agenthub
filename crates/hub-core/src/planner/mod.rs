@@ -22,6 +22,7 @@ pub enum ReloadRequirement {
     RestartPanel,
 }
 
+#[derive(Clone)]
 pub enum Resolution {
     Takeover,
     Rename(String),

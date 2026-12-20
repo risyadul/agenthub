@@ -96,6 +96,9 @@ pub trait HarnessAdapter {
         false
     }
     fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    fn warnings(&self, _paths: &HostPaths, _managed: &Ownership) -> Result<Vec<String>, Error> {
+        Ok(vec![])
+    }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error>;
     fn validate_target_shape(&self, raw: &[u8]) -> Result<(), Error> {
         self.read_entries(Some(raw)).map(drop)
@@ -262,6 +265,7 @@ pub trait HarnessAdapter {
                 &patch.required_absences().cloned().collect(),
             );
         }
+        paths.create_harness_parent(&patch.path)?;
         CasFileWriter::default().update(&patch.path, |raw| {
             if self.target_path(paths)? != patch.path {
                 return Err(Error::PathChanged);

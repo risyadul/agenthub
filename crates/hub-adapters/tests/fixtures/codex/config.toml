@@ -1,0 +1,34 @@
+# Synthetic settings
+model = "example" # model
+[features]
+multi_agent  = true
+
+[plugins."github@example"]
+enabled = true # plugin
+
+[marketplaces.example]
+source = "example"
+
+[projects."example"]
+trust_level = "trusted"
+
+[profiles.work]
+model = "example-work"   # profile
+
+[mcp_servers.node_repl] # supplied by Codex
+command = "fixture"
+enabled = true
+
+[mcp_servers.github]  # keep header
+command   =   "before"  # transport
+args = [
+    "before", # argument, with a comma
+] # arguments
+enabled = false    # user toggle
+
+[mcp_servers.github.tools.search]
+approval_mode = "prompt" # preserve tool policy
+output_token_limit = 200
+
+[mcp_servers.sentry]
+url = "https://example.invalid/sentry" # unrelated
