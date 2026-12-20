@@ -66,6 +66,26 @@ fn field_value(item: &Item) -> Value {
 }
 
 impl HarnessAdapter for CodexAdapter {
+    fn skill_directory(&self) -> &'static str {
+        ".agents/skills"
+    }
+    fn skill_policy(
+        &self,
+        skill: &hub_core::planner::skills::Skill,
+        fields: &mut std::collections::BTreeSet<hub_core::skills::policies::Field>,
+        notices: &mut Vec<String>,
+    ) {
+        use hub_core::skills::policies::Field;
+        if skill.manual_only {
+            fields.insert(Field::AllowImplicitInvocation);
+        }
+        if skill.hide_from_menu {
+            notices.push(
+                "hide_from_menu is unsupported on Codex. Enabled skills remain in the / selector."
+                    .into(),
+            );
+        }
+    }
     fn id(&self) -> HarnessId {
         HarnessId::Codex
     }
@@ -376,4 +396,84 @@ fn shadow_warnings(
             redact::text(key)
         ));
     }
+}
+
+// The generated tables have a narrow ownership boundary. Never take over
+// an existing rule or remove a table that gained user-authored fields.
+pub(crate) fn disables(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+) -> Result<Option<Vec<u8>>, Error> {
+    let doc = document(raw)?;
+    let text =
+        std::str::from_utf8(raw.unwrap_or_default()).map_err(|_| Error::UnsupportedTargetShape)?;
+    let mut result = text.to_owned();
+    let mut remaining = old.tracked_codex_disables.clone();
+    let mut removals = Vec::new();
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let block =
+        |name: &str| format!("[[skills.config]]{nl}name = \"{name}\"{nl}enabled = false{nl}");
+    if let Some(skills) = doc.get("skills") {
+        if let Some(config) = table(skills)?.get("config") {
+            for rule in config
+                .as_array_of_tables()
+                .ok_or(Error::UnsupportedTargetShape)?
+            {
+                let Some(name) = rule.get("name").and_then(Item::as_str) else {
+                    continue;
+                };
+                if remaining.remove(name) {
+                    let start = rule.span().ok_or(Error::UnsupportedTargetShape)?.start;
+                    let expected = block(name);
+                    if rule.len() != 2 || !text[start..].starts_with(&expected) {
+                        return Err(Error::SkillConflict);
+                    }
+                    if !next.tracked_codex_disables.contains(name) {
+                        removals.push(start..start + expected.len());
+                    }
+                } else if old.tracked_codex_disables.contains(name)
+                    || next.tracked_codex_disables.remove(name)
+                        && rule.get("enabled").and_then(Item::as_bool) != Some(false)
+                {
+                    return Err(Error::SkillConflict);
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(Error::SkillConflict);
+    }
+    for span in removals.into_iter().rev() {
+        result.replace_range(span, "")
+    }
+    let active = !next.tracked_codex_disables.is_empty();
+    next.created_codex_file = active && (raw.is_none() || old.created_codex_file);
+    next.codex_separator = active && old.codex_separator;
+    if !active {
+        next.codex_config = None;
+        if old.codex_separator && result.ends_with(nl) {
+            result.truncate(result.len() - nl.len());
+        }
+    }
+    for name in next
+        .tracked_codex_disables
+        .difference(&old.tracked_codex_disables)
+    {
+        hub_core::skills::validate_name(name)?;
+        if !result.is_empty() && !result.ends_with('\n') {
+            result.push_str(nl);
+            next.codex_separator = true
+        }
+        result.push_str(&block(name));
+    }
+    document(Some(result.as_bytes()))?;
+    if result == text {
+        return Ok(raw.map(Vec::from));
+    }
+    Ok(if old.created_codex_file && result.is_empty() {
+        None
+    } else {
+        Some(result.into_bytes())
+    })
 }

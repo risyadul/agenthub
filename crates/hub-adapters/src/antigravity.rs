@@ -58,6 +58,23 @@ fn document(raw: Option<&[u8]>) -> Result<(json::Document, bool), Error> {
 }
 
 impl HarnessAdapter for AntigravityAdapter {
+    fn skill_directory(&self) -> &'static str {
+        ".gemini/config/skills"
+    }
+    fn skill_policy(
+        &self,
+        skill: &hub_core::planner::skills::Skill,
+        fields: &mut std::collections::BTreeSet<hub_core::skills::policies::Field>,
+        notices: &mut Vec<String>,
+    ) {
+        use hub_core::skills::policies::Field;
+        if skill.hide_from_menu {
+            fields.insert(Field::DisableSlashCommand);
+        }
+        if skill.manual_only {
+            notices.push("manual_only is unsupported on Antigravity. Exclude Antigravity if autonomous use is unsafe.".into());
+        }
+    }
     fn id(&self) -> HarnessId {
         HarnessId::Antigravity
     }
@@ -134,4 +151,91 @@ impl HarnessAdapter for AntigravityAdapter {
             self.capabilities().app_mutable_subfields,
         )
     }
+}
+
+// Validate the entire strict JSON document (including duplicate keys), then
+// splice only the exclude value. Preserve every other token verbatim.
+pub(crate) fn exclusions(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+) -> Result<Option<Vec<u8>>, Error> {
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+    let bytes = raw.unwrap_or(b"{}");
+    json::document(bytes, false)?;
+    let fields: BTreeMap<String, &RawValue> =
+        serde_json::from_slice(bytes).map_err(|_| Error::UnsupportedTargetShape)?;
+    let exclude = fields.get("exclude");
+    let values: Vec<&RawValue> = exclude
+        .map_or(Ok(Vec::new()), |v| serde_json::from_str(v.get()))
+        .map_err(|_| Error::UnsupportedTargetShape)?;
+    let mut remaining = old.tracked_antigravity_excludes.clone();
+    let requested = next.tracked_antigravity_excludes.clone();
+    let mut kept = vec![];
+    for token in values {
+        let name: String =
+            serde_json::from_str(token.get()).map_err(|_| Error::UnsupportedTargetShape)?;
+        if !remaining.remove(&name) {
+            if old.tracked_antigravity_excludes.contains(&name) {
+                return Err(Error::SkillConflict);
+            }
+            next.tracked_antigravity_excludes.remove(&name);
+            kept.push(token.get().to_owned());
+        } else if requested.contains(&name) {
+            kept.push(token.get().to_owned());
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(Error::SkillConflict);
+    }
+    for name in next
+        .tracked_antigravity_excludes
+        .difference(&old.tracked_antigravity_excludes)
+    {
+        hub_core::skills::validate_name(name)?;
+        kept.push(format!("\"{name}\""));
+    }
+    let active = !next.tracked_antigravity_excludes.is_empty();
+    next.created_gemini_file = active && (raw.is_none() || old.created_gemini_file);
+    next.created_exclude = active && (exclude.is_none() || old.created_exclude);
+    if !active {
+        next.gemini_config = None
+    }
+    if next.tracked_antigravity_excludes == old.tracked_antigravity_excludes {
+        return Ok(raw.map(Vec::from));
+    }
+    let array = format!("[{}]", kept.join(","));
+    let mut text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::UnsupportedTargetShape)?
+        .to_owned();
+    if let Some(v) = exclude {
+        let start = v.get().as_ptr() as usize - bytes.as_ptr() as usize;
+        let end = start + v.get().len();
+        if old.created_exclude
+            && kept.is_empty()
+            && text[..start].ends_with("\"exclude\":")
+            && text[end..].trim_start().starts_with('}')
+        {
+            let key = start - "\"exclude\":".len();
+            let from = if text[..key].ends_with(',') {
+                key - 1
+            } else {
+                key
+            };
+            text.replace_range(from..end, "");
+        } else {
+            text.replace_range(start..end, &array)
+        }
+    } else {
+        let at = text.rfind('}').ok_or(Error::UnsupportedTargetShape)?;
+        let separator = if fields.is_empty() { "" } else { "," };
+        text.insert_str(at, &format!("{separator}\"exclude\":{array}"));
+    }
+    json::document(text.as_bytes(), false)?;
+    Ok(if old.created_gemini_file && text == "{}" {
+        None
+    } else {
+        Some(text.into_bytes())
+    })
 }

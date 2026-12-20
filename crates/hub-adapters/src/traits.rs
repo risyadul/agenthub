@@ -146,6 +146,14 @@ pub struct TargetRead {
 }
 
 pub trait HarnessAdapter {
+    fn skill_directory(&self) -> &'static str;
+    fn skill_policy(
+        &self,
+        skill: &hub_core::planner::skills::Skill,
+        fields: &mut std::collections::BTreeSet<hub_core::skills::policies::Field>,
+        notices: &mut Vec<String>,
+    );
+
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> AdapterCapabilities;
     fn binary(&self) -> &'static str;
