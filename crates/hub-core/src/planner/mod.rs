@@ -47,6 +47,7 @@ impl std::str::FromStr for Resolution {
 
 pub struct Plan {
     pub patch: FilePatch,
+    /// Exact live spellings so diagnostics can share preview labels.
     pub collisions: Vec<String>,
     pub reload: ReloadRequirement,
 }
@@ -125,7 +126,11 @@ impl Target<'_> {
             if !wanted.insert(name.to_ascii_lowercase()) {
                 return Err(Error::InvalidCollision);
             }
-            let mut matches = self.entries.keys().filter(|k| k.eq_ignore_ascii_case(name));
+            let mut matches = self
+                .entries
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(name))
+                .peekable();
             // Repair a removed takeover using the original on-disk spelling.
             let key = matches
                 .next()
@@ -139,13 +144,14 @@ impl Target<'_> {
                 .clone();
             let live = self.entries.get(&key);
             let owned = self.ownership.keys.get(&key);
-            if matches.next().is_some()
+            if matches.peek().is_some()
                 || (live.is_some()
                     && owned.is_none()
                     && !matches!(resolution, Some(Resolution::Takeover)))
             {
                 unresolved.insert(name.to_ascii_lowercase());
-                collisions.push(source);
+                collisions.push(key);
+                collisions.extend(matches.cloned());
                 continue;
             }
             preserve_mutable(&mut value, live, self.mutable);

@@ -1,5 +1,5 @@
 use super::Session;
-use hub_core::{planner, redact, Error, HostPaths};
+use hub_core::{planner, Error, HostPaths};
 use serde_json::json;
 
 pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
@@ -37,7 +37,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             json!({
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
-                "drift":drift,"FIRST_SYNC_COLLISION":redact::json(&json!(plan.collisions)),
+                "drift":drift,"FIRST_SYNC_COLLISION":plan.collisions.iter().map(|id| names.get(id)).collect::<Vec<_>>(),
                 "preview":names.preview(&session.entries),"diff":diff,
                 "unsafe_for_backup":plan.unsafe_for_backup(),
             })
@@ -57,7 +57,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             }
         }
         for id in &plan.collisions {
-            println!("FIRST_SYNC_COLLISION {}", redact::text(id));
+            println!("FIRST_SYNC_COLLISION {}", names.get(id));
         }
         print!("{diff}");
         if plan.unsafe_for_backup() {

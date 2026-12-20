@@ -2,8 +2,7 @@ use super::Session;
 use hub_core::{
     config::validate_id,
     fs::cas_writer::sweep_stale,
-    planner::Resolution,
-    redact,
+    planner::{DisplayNames, Resolution},
     state::{Journal, Retention},
     Error, HostPaths,
 };
@@ -42,8 +41,9 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     }
     let plan = session.plan(&choices)?;
     if !plan.collisions.is_empty() {
+        let names = DisplayNames::new(&session.entries, &plan.patch);
         for id in &plan.collisions {
-            eprintln!("FIRST_SYNC_COLLISION {}. Use --collision SERVER=takeover, rename:ALIAS or exclude.",redact::text(id));
+            eprintln!("FIRST_SYNC_COLLISION {}. Use --collision SERVER=takeover, rename:ALIAS or exclude.",names.get(id));
         }
         return Ok(2);
     }
