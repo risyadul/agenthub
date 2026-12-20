@@ -18,7 +18,9 @@ impl Fixture {
             fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
         let paths = HostPaths::resolve(&HostEnv::isolated(home.path())).unwrap();
-        let target = home.path().join(".claude.json");
+        let target = paths
+            .harness_destination(&home.path().join(".claude.json"))
+            .unwrap();
         Self {
             home,
             paths,
@@ -826,4 +828,24 @@ fn r1_preimage_recovery_keeps_all_twenty_installed_transactions() {
             .count(),
         20
     );
+}
+
+#[test]
+fn target_identity_survives_creation_and_canonical_home_spelling() {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    let f = Fixture::new();
+    f.configure("command='fixture'");
+    f.run(&["sync"], 0);
+    let root = f.home.path().canonicalize().unwrap();
+    let paths = HostPaths::resolve(&HostEnv::isolated(&root)).unwrap();
+    let resolved = ClaudeAdapter.target_path(&paths).unwrap();
+    assert_eq!(resolved, f.target.canonicalize().unwrap());
+    let store = hub_core::state::Store::open(&paths).unwrap();
+    assert!(store.ledger.targets.contains_key(&resolved));
+    assert_eq!(
+        store.journal(&store.ledger.active[0]).unwrap().files[0].path,
+        resolved
+    );
+    drop(store);
+    f.run(&["rollback"], 0);
 }

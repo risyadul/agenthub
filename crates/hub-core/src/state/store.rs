@@ -319,7 +319,9 @@ mod tests {
         use crate::state::{Edit, HarnessId, Ownership};
         let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
-        let path = temp.path().join(".claude.json");
+        let path = paths
+            .harness_destination(&temp.path().join(".claude.json"))
+            .unwrap();
         let new = serde_json::json!({"command":"fixture"});
         let old = serde_json::json!({"command":"old"});
         let mut owner = Ownership::default();
@@ -384,7 +386,9 @@ mod tests {
         };
         journal.files.push(FilePatch {
             harness: HarnessId::Claude,
-            path: temp.path().join(".claude.json"),
+            path: paths
+                .harness_destination(&temp.path().join(".claude.json"))
+                .unwrap(),
             edits: [("demo".into(), edit)].into(),
             before: Ownership::default(),
             after: Ownership::default(),
