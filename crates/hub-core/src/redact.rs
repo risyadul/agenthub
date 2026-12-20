@@ -77,30 +77,17 @@ fn masked_path(path: &str) -> &str {
     }
 }
 
+// Match the sensitive suffix of an assignment name before any equals
+// sign. This also covers shell operators, quoted names, URL parameters
+// and nested assignments without trying to parse the enclosing language.
 fn sensitive_assignment(input: &str) -> bool {
-    input.split_ascii_whitespace().any(|part| {
-        let Some((name, _)) = part.trim_start_matches(['\'', '"']).split_once('=') else {
-            return false;
-        };
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return false;
-        }
-        let name = name.to_ascii_lowercase();
-        [
-            "key",
-            "token",
-            "secret",
-            "pass",
-            "auth",
-            "credential",
-            "header",
-        ]
-        .iter()
-        .any(|part| name.contains(part))
-    })
+    static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i-u:(?:key|token|secret|pass|auth|credential|header)[a-z0-9_.-]*["']?[ \t]*=)"#,
+        )
+        .unwrap()
+    });
+    ASSIGNMENT.is_match(input)
 }
 
 // Admission examines the original scalar. A scoped npm argument can look
