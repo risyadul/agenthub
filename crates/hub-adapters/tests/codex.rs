@@ -112,3 +112,23 @@ fn app_managed_entries_cannot_be_patched_even_by_inverse_edits() {
         ));
     }
 }
+
+#[test]
+fn r1_warn_002_cas_forgets_removed_toggle() {
+    let raw = "[mcp_servers.github]\ncommand='old'\nenabled=false\n";
+    let entries = CodexAdapter.read_entries(Some(raw.as_bytes())).unwrap();
+    let plan = CodexAdapter
+        .plan(
+            "config.toml".into(),
+            &entries,
+            &Default::default(),
+            Entries::from([("github".into(), json!({"command":"fixture"}))]),
+            &BTreeMap::from([("github".into(), Resolution::Takeover)]),
+        )
+        .unwrap();
+    let live = raw.replace("enabled=false\n", "");
+    let updated = CodexAdapter
+        .render_patch(Some(live.as_bytes()), &plan.patch)
+        .unwrap();
+    assert!(!String::from_utf8(updated).unwrap().contains("enabled"));
+}

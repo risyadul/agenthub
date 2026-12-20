@@ -303,3 +303,232 @@ fn r1_block_001_empty_root() {
 fn r1_block_001_populated_root() {
     inline_root("mcp_servers = { github = { command = 'fixture' } }\n");
 }
+
+fn storage(f: &Fixture) -> (Vec<u8>, usize) {
+    (
+        fs::read(f.paths.data_dir().join("state.json")).unwrap(),
+        fs::read_dir(f.paths.data_dir().join("backups"))
+            .unwrap()
+            .count(),
+    )
+}
+
+fn commented_child(rollback: bool) {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'\nargs=['one']");
+    let raw = "[mcp_servers]\ngithub = { command = \"fixture\", args = [\n  \"one\", # SYNTHETIC deployment note\n] }\n";
+    if rollback {
+        f.run(&["sync"], 0);
+        f.seed_codex(raw);
+    } else {
+        f.seed_codex(raw);
+        f.run(&["sync", "--collision", "github=takeover"], 0);
+        f.servers("");
+    }
+    let before = storage(&f);
+    assert!(f
+        .run(&[if rollback { "rollback" } else { "sync" }], 1)
+        .contains("UnsupportedTargetShape"));
+    assert_eq!(f.toml(), raw);
+    assert_eq!(storage(&f), before);
+}
+
+#[test]
+fn r1_block_002_inline_sync() {
+    commented_child(false);
+}
+
+#[test]
+fn r1_block_002_inline_rollback() {
+    commented_child(true);
+}
+
+#[test]
+fn r1_block_003_append_without_final_newline() {
+    for raw in ["[features]\nexample=true", "[features]\r\nexample=true"] {
+        let f = Fixture::codex("[servers.linear]\ncommand='fixture'");
+        f.seed_codex(raw);
+        f.run(&["sync"], 0);
+        f.run(&["rollback"], 0);
+        assert_eq!(f.toml(), raw);
+    }
+}
+
+#[test]
+fn r1_block_003_restore_literals_and_keep_newer_siblings() {
+    let f = Fixture::codex("[servers.github]\ncommand='new'\nargs=['changed']");
+    let raw = "model='SYNTHETIC sibling'\r\n[mcp_servers.github]\r\nenabled=false\r\ncommand  =  'old' # SYNTHETIC note\r\nargs = ['first',  'second']\r\n[features]\r\nexample=true";
+    f.seed_codex(raw);
+    f.run(&["sync", "--collision", "github=takeover"], 0);
+    let change = |s: &str| {
+        s.replace("false", "true")
+            .replace("sibling", "edited sibling")
+            .replace("example=true", "example=false")
+    };
+    f.seed_codex(&change(&f.toml()));
+    f.run(&["rollback"], 0);
+    assert_eq!(f.toml(), change(raw));
+    f.check_storage();
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_block_004_indirect_shared_profile() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::codex("[servers.linear]\ncommand='fixture'");
+    f.seed_codex(PROFILE);
+    let shared = f.target.with_file_name("shared.toml");
+    fs::rename(&f.target, &shared).unwrap();
+    symlink("shared.toml", f.target.with_file_name("work.config.toml")).unwrap();
+    symlink("work.config.toml", &f.target).unwrap();
+    f.run(&["sync"], 1);
+    no_writes(&f, PROFILE);
+    assert_eq!(fs::read_to_string(shared).unwrap(), PROFILE);
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_block_004_profile_link_before_rollback() {
+    let f = Fixture::codex("[servers.linear]\ncommand='fixture'");
+    f.run(&["sync"], 0);
+    let raw = f.toml();
+    let before = storage(&f);
+    std::os::unix::fs::symlink("config.toml", f.target.with_file_name("work.config.toml")).unwrap();
+    f.run(&["rollback"], 1);
+    assert_eq!(f.toml(), raw);
+    assert_eq!(storage(&f), before);
+}
+
+#[test]
+fn r1_block_005_embedded_final_alias() {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    let raw = "[profiles.work.mcp_servers.linear]\ncommand='SYNTHETIC override'\n[profiles.other.mcp_servers.github]\ncommand='SYNTHETIC unrelated'\n[mcp_servers.github]\ncommand='native'\n";
+    f.seed_codex(raw);
+    for args in [
+        &["sync", "--collision", "github=rename:linear"][..],
+        &["status"],
+        &["sync"],
+    ] {
+        let out = f.run(args, 0);
+        assert!(
+            out.contains("profile work shadows managed server linear"),
+            "{out}"
+        );
+        assert!(!out.contains("profile other"));
+        assert!(f.toml().starts_with(raw));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_block_005_linked_regular_profile() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    f.seed_codex("");
+    let raw = "[mcp_servers.github]\ncommand='SYNTHETIC override'\n";
+    let linked = f.target.with_file_name("extra.toml");
+    fs::write(&linked, raw).unwrap();
+    symlink(&linked, f.target.with_file_name("work.config.toml")).unwrap();
+    fs::write(
+        f.target.with_file_name("other.config.toml"),
+        raw.replace("github", "linear"),
+    )
+    .unwrap();
+    for command in ["sync", "status"] {
+        let out = f.run(&[command], 0);
+        assert!(
+            out.contains("profile work shadows managed server github"),
+            "{out}"
+        );
+        assert!(!out.contains("profile other"));
+        assert_eq!(fs::read_to_string(&linked).unwrap(), raw);
+    }
+}
+
+fn saved_choice(choice: &str) {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'\nexclude=['codex']");
+    f.enable("['claude','codex']");
+    let claude = f.home.path().join(".claude.json");
+    fs::write(&claude, r#"{"mcpServers":{"GiTHub":{"command":"native"}}}"#).unwrap();
+    f.run(&["sync", "--collision", choice], 0);
+    let previous = fs::read(&claude).unwrap();
+    let ledger = || serde_json::from_slice::<Value>(&storage(&f).0).unwrap();
+    let before = ledger()["targets"].clone();
+    f.servers("[servers.github]\ncommand='fixture'");
+    f.seed_codex("[mcp_servers.GITHUB]\ncommand='other'\n");
+    f.run(&["sync", "--collision", "gItHub=takeover"], 0);
+    assert_eq!(fs::read(&claude).unwrap(), previous);
+    for (path, entry) in before.as_object().unwrap() {
+        assert_eq!(&ledger()["targets"][path], entry);
+    }
+    assert!(f.toml().contains("fixture"));
+    f.run(&["status"], 0);
+}
+
+#[test]
+fn r1_warn_001_saved_rename() {
+    saved_choice("github=rename:linear");
+}
+
+#[test]
+fn r1_warn_001_saved_exclusion() {
+    saved_choice("github=exclude");
+}
+
+#[test]
+fn r1_warn_001_ambiguous() {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    f.enable("['claude','codex']");
+    let claude = f.home.path().join(".claude.json");
+    let raw = r#"{"mcpServers":{"GiTHub":{"command":"native"}}}"#;
+    fs::write(&claude, raw).unwrap();
+    f.seed_codex(PROFILE);
+    f.run(&["sync", "--collision", "github=takeover"], 1);
+    assert_eq!(fs::read_to_string(claude).unwrap(), raw);
+    assert_eq!(f.toml(), PROFILE);
+    assert!(!f.paths.data_dir().join("backups").exists());
+}
+
+#[test]
+fn r1_warn_002_toggle_absence_and_deleted_server() {
+    let f = Fixture::codex("[servers.github]\ncommand='fixture'");
+    let raw = "[mcp_servers.github]\ncommand=\"old\"\nenabled=false\n";
+    f.seed_codex(raw);
+    f.run(&["sync", "--collision", "github=takeover"], 0);
+    f.servers("");
+    f.run(&["sync"], 0);
+    f.run(&["rollback"], 0);
+    assert!(f.toml().contains("false"));
+    f.seed_codex("[mcp_servers.github]\ncommand=\"fixture\"\n");
+    f.run(&["rollback"], 0);
+    assert!(!f.toml().contains("enabled"));
+}
+
+#[test]
+fn r1_block_003_live_field_coordinates_survive_inserted_lines_and_toggle_removal() {
+    let f = Fixture::codex("[servers.github]\ncommand='new'\nargs=['one']");
+    let raw = "[mcp_servers.github]\nenabled = false\ncommand = 'old'\nargs = ['one', 'two']\n";
+    f.seed_codex(raw);
+    f.run(&["sync", "--collision", "github=takeover"], 0);
+    let edit = |s: &str| {
+        format!(
+            "# later comment\nmodel = 'example'\n{}",
+            s.replace("enabled = false\n", "")
+        )
+    };
+    f.seed_codex(&edit(&f.toml()));
+    f.run(&["rollback"], 0);
+    assert_eq!(f.toml(), edit(raw));
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_block_004_dangling_profile_would_alias_new_config() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::codex("[servers.linear]\ncommand='fixture'");
+    fs::create_dir_all(f.target.parent().unwrap()).unwrap();
+    symlink("config.toml", f.target.with_file_name("alias.toml")).unwrap();
+    symlink("alias.toml", f.target.with_file_name("work.config.toml")).unwrap();
+    f.run(&["sync"], 1);
+    assert!(!f.target.exists());
+    assert!(!f.paths.data_dir().join("backups").exists());
+}
