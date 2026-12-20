@@ -93,8 +93,10 @@ impl HarnessAdapter for AntigravityAdapter {
         let (root, comments) = document(raw)?;
         Ok(crate::TargetRead {
             entries: json::entries(&root)?,
-            profiles:Default::default(),
-            rewrite_notice: comments.then_some("Antigravity — Legacy JSONC comments will be removed on write. agy 1.5.32+ requires strict JSON."),
+            profiles: Default::default(),
+            rewrite_notice: comments.then_some(
+                "Antigravity — Legacy JSONC comments will be removed on write. agy 1.5.32+ requires strict JSON.",
+            ),
         })
     }
     fn skip_reason(&self, server: &Server<'_>) -> Option<&'static str> {

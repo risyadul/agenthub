@@ -269,10 +269,7 @@ pub(crate) fn redacted_entry(entry: &Value) -> Value {
             "command" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
             "type" if matches!(value.as_str(), Some("stdio" | "http" | "sse")) => (),
             "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec"
-                if value.is_number() =>
-            {
-                ()
-            }
+                if value.is_number() => {}
             "auth" if value.as_str() == Some("oauth") => (),
             "enabled" | "disabled" if value.is_boolean() => (),
             _ => *value = redact::MASK.into(),

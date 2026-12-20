@@ -327,3 +327,36 @@ fn ambiguous_legacy_first_claim_needs_explicit_confirmation_without_replay() {
         }
     }
 }
+
+#[test]
+fn pr4_codex_ledger_upgrades_after_partial_or_complete_journal_expiry() {
+    for expired in [1, 2] {
+        let f = fixture();
+        enable(&f, "'codex'");
+        configure(&f, "[servers.github]\ncommand='github'");
+        f.run(&["sync"], 0);
+        configure(
+            &f,
+            "[servers.github]\ncommand='github'\n[servers.linear]\ncommand='linear'",
+        );
+        f.run(&["sync"], 0);
+        let (state, _) = legacy_state(&f);
+        let mut ledger = read_json(&state);
+        for tx in ledger["active"].as_array_mut().unwrap().drain(..expired) {
+            fs::remove_file(journal_path(&f, tx.as_str().unwrap())).unwrap();
+        }
+        write_private(&state, &ledger);
+        let codex = f.home.path().join("custom/config.toml");
+        let before = fs::read(&codex).unwrap();
+        f.run(&["sync"], 0);
+        let ledger = read_json(&state);
+        let owner = ledger["targets"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(owner["harness"], "codex");
+        assert_eq!(fs::read(&codex).unwrap(), before);
+    }
+}

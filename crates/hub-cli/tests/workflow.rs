@@ -894,3 +894,6 @@ mod round_two;
 
 #[path = "workflow/antigravity.rs"]
 mod antigravity;
+
+#[path = "workflow/registry.rs"]
+mod registry;

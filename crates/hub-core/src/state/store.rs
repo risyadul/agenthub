@@ -93,9 +93,19 @@ fn nonempty(owner: &Ownership) -> bool {
     !owner.keys.is_empty() || !owner.choices.is_empty()
 }
 
-// The original path-only format shipped with just Claude. A retained
-// single-target journal also identifies the writer, including pre-binding
-// Antigravity transactions. Never infer ownership from today's symlinks.
+// Both Claude and Codex wrote path-only ledgers. After all journals
+// expire, recognize only their direct configuration names. Do not follow
+// a current file link to assign an arbitrary historical destination.
+fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Error> {
+    if path == crate::paths::resolved(paths.home()?, None)?.join(".claude.json") {
+        return Ok(HarnessId::Claude);
+    }
+    if path == crate::paths::resolved(paths.codex_home()?, None)?.join("config.toml") {
+        return Ok(HarnessId::Codex);
+    }
+    Err(Error::InvalidState)
+}
+
 fn bind_legacy(paths: &HostPaths, ledger: &mut Ledger) -> Result<bool, Error> {
     let mut unbound = ledger
         .targets
@@ -116,14 +126,17 @@ fn bind_legacy(paths: &HostPaths, ledger: &mut Ledger) -> Result<bool, Error> {
             .values()
             .filter(|file| &file.path == path)
             .map(|file| file.harness);
-        let harness = writers.next().unwrap_or(HarnessId::Claude);
+        let harness = match writers.next() {
+            Some(id) => id,
+            None => direct_legacy_owner(paths, path)?,
+        };
         if writers.any(|other| other != harness) {
             return Err(Error::InvalidState);
         }
         for key in owner.keys.values() {
             match retained.get(key.last_tx.as_str()) {
                 Some(file) if &file.path == path => (),
-                None if harness == HarnessId::Claude => (), // Pruned base journal.
+                None if direct_legacy_owner(paths, path)? == harness => (), // Pruned base journal.
                 _ => return Err(Error::InvalidState),
             }
         }
@@ -322,14 +335,6 @@ impl<'a> Store<'a> {
         applied: bool,
         validate: impl FnOnce(&std::collections::BTreeSet<String>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let pending = self
-            .ledger
-            .pending
-            .as_ref()
-            .ok_or(Error::UnknownTransaction)?;
-        if pending.tx_id != tx || pending.path != path {
-            return Err(Error::UnknownTransaction);
-        }
         // Confirmation changes the ledger only. Validate transaction identity
         // without admitting the journal's values for replay.
         self.pending_harness()?.ok_or(Error::UnknownTransaction)?;
@@ -337,6 +342,7 @@ impl<'a> Store<'a> {
             .ledger
             .pending
             .as_ref()
+            .filter(|pending| pending.tx_id == tx && pending.path == path)
             .ok_or(Error::UnknownTransaction)?;
         if applied && !pending.require_absent.is_empty() {
             validate(&pending.require_absent)?;
