@@ -59,7 +59,7 @@ jobs:
             git cat-file -e "$BASE^{commit}"
             echo "RANGE=$BASE..$HEAD_SHA" >> "$GITHUB_ENV"
           fi
-      - name: Scan commits and merge changes with Gitleaks
+      - name: Install pinned Gitleaks
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/gitleaks.tar.gz"
@@ -67,7 +67,10 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" > "$archive.sha256"
           sha256sum --check "$archive.sha256"
           tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --log-opts="--full-history --no-renames --diff-merges=first-parent $RANGE"
+      - name: Test scanner history coverage and redaction
+        run: python3 scripts/ci/test-scanners.py "$RUNNER_TEMP/gitleaks"
+      - name: Scan commits and merge changes with Gitleaks
+        run: scripts/ci/scan-secrets.sh "$RUNNER_TEMP/gitleaks" "$RANGE"
       - name: Check added lines for private workstation data
         if: ${{ !cancelled() && env.RANGE != '' }}
         env:
