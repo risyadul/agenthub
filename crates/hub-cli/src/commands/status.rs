@@ -23,7 +23,8 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             .into_iter()
             .map(|(id, kind)| (names.get(&id), kind))
             .collect();
-        let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
+        let clean =
+            !session.rewrite && drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
         all_clean &= clean;
         let diff = if plan.collisions.is_empty() {
             session.adapter.diff(&session.entries, &plan.patch)?
@@ -32,7 +33,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         };
         if as_json {
             reports.push(json!({
-                "notices":session.notices,
+                "notices":session.notices, "rewrite_required":session.rewrite,
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
                 "drift":drift,"collisions":collisions,

@@ -65,6 +65,7 @@ struct Session<'a> {
     adapter: &'static dyn HarnessAdapter,
     path: PathBuf,
     notices: Vec<String>,
+    rewrite: bool,
     raw: Option<Vec<u8>>,
     entries: Entries,
     profiles: hub_adapters::ProfileKeys,
@@ -188,15 +189,7 @@ impl<'a> Session<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let mut notices = Vec::new();
-        let (entries, profiles) = if adapter.id() == HarnessId::Antigravity {
-            (
-                adapter.read_with_notices(raw.as_deref(), &mut notices)?,
-                Default::default(),
-            )
-        } else {
-            adapter.read_snapshot(raw.as_deref())?
-        };
+        let read = adapter.read_target(raw.as_deref())?;
         let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
         if ownership.harness.is_some_and(|id| id != adapter.id()) {
             return Err(Error::InvalidDestination);
@@ -206,9 +199,10 @@ impl<'a> Session<'a> {
             adapter,
             path,
             raw,
-            profiles,
-            notices,
-            entries,
+            profiles: read.profiles,
+            notices: read.rewrite_notice.into_iter().map(String::from).collect(),
+            entries: read.entries,
+            rewrite: read.rewrite_notice.is_some(),
             ownership,
         })
     }
@@ -216,7 +210,7 @@ impl<'a> Session<'a> {
     // Refuse an unrenderable change before creating a backup or committing
     // any other target. CAS will render again against its own fresh snapshot.
     fn validate_patch(&self, patch: &FilePatch) -> Result<(), Error> {
-        if !patch.edits.is_empty() {
+        if self.rewrite || !patch.edits.is_empty() {
             self.adapter.render_patch(self.raw.as_deref(), patch)?;
         }
         Ok(())
@@ -260,7 +254,10 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let mutable = self.adapter.capabilities().app_mutable_subfields;
         store.begin(tx, rollback, patch, mutable)?;
-        if let Err(error) = self.adapter.apply(self.paths, store.lock(), patch) {
+        if let Err(error) =
+            self.adapter
+                .apply_with_rewrite(self.paths, store.lock(), patch, self.rewrite)
+        {
             if !matches!(error, Error::InstallUncertain(_)) {
                 store.finish(false, true)?;
             }

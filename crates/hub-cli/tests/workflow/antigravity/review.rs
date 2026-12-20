@@ -250,6 +250,11 @@ fn comment_only_drift_is_previewed_and_rewritten_once() {
     for args in [&["status", "--json"][..], &["sync", "--dry-run"]] {
         let output = f.run(args, 2);
         assert_eq!(output.matches("Legacy JSONC").count(), 1);
+        if args[0] == "status" {
+            let report: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(report["rewrite_required"], true);
+            assert_eq!(report["clean"], false);
+        }
         assert_eq!(fs::read_to_string(&f.target).unwrap(), raw);
         assert_eq!(fs::read(&state).unwrap(), ledger);
     }
@@ -257,7 +262,9 @@ fn comment_only_drift_is_previewed_and_rewritten_once() {
     assert!(!output.contains("Already in sync"));
     assert_eq!(strict(&f), original);
     assert_eq!(fs::read(&state).unwrap(), ledger);
-    assert!(!f.run(&["sync"], 0).contains("Legacy JSONC"));
+    let again = f.run(&["sync"], 0);
+    assert!(!again.contains("Legacy JSONC") && again.contains("Already in sync"));
+    assert_eq!(fs::read(&state).unwrap(), ledger);
     f.run(&["status"], 0);
     f.run(&["rollback"], 0);
     assert_eq!(strict(&f)["mcpServers"], json!({}));

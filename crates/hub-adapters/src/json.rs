@@ -186,14 +186,12 @@ pub fn add_maps(value: &mut Value, server: &Server<'_>) {
     }
 }
 
-pub fn render_patch(
-    mut root: Document,
-    raw: Option<&[u8]>,
-    patch: &FilePatch,
-    mutable: &[&str],
-) -> Result<Vec<u8>, Error> {
-    let mut after = planner::patched(entries(&root)?, patch, mutable)?;
-    let Document::Object(fields) = &mut root else {
+fn edit_servers(root: &mut Document, patch: &FilePatch, mutable: &[&str]) -> Result<(), Error> {
+    let mut after = planner::patched(entries(root)?, patch, mutable)?;
+    if patch.edits.is_empty() {
+        return Ok(());
+    }
+    let Document::Object(fields) = root else {
         return Err(Error::UnsupportedTargetShape);
     };
     if !fields.iter().any(|(k, _)| k == "mcpServers") {
@@ -220,6 +218,16 @@ pub fn render_patch(
             servers.push((key.clone(), Document::Edited(value)));
         }
     }
+    Ok(())
+}
+
+pub fn render_patch(
+    mut root: Document,
+    raw: Option<&[u8]>,
+    patch: &FilePatch,
+    mutable: &[&str],
+) -> Result<Vec<u8>, Error> {
+    edit_servers(&mut root, patch, mutable)?;
     let mut bytes = vec![];
     let formatter = PrettyFormatter::with_indent(indent(raw.unwrap_or_default()));
     root.serialize(&mut Serializer::with_formatter(&mut bytes, formatter))

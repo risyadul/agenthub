@@ -138,6 +138,13 @@ impl Server<'_> {
 /// denotes a profile whose server map could not be inspected.
 pub type ProfileKeys = BTreeMap<String, Option<Vec<String>>>;
 
+pub struct TargetRead {
+    pub entries: Entries,
+    pub profiles: ProfileKeys,
+    /// A required file-format migration which does not alter ownership.
+    pub rewrite_notice: Option<&'static str>,
+}
+
 pub trait HarnessAdapter {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> AdapterCapabilities;
@@ -158,12 +165,24 @@ pub trait HarnessAdapter {
         Ok((self.read_entries(raw)?, ProfileKeys::new()))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error>;
+    fn read_target(&self, raw: Option<&[u8]>) -> Result<TargetRead, Error> {
+        let (entries, profiles) = self.read_snapshot(raw)?;
+        Ok(TargetRead {
+            entries,
+            profiles,
+            rewrite_notice: None,
+        })
+    }
     fn read_with_notices(
         &self,
         raw: Option<&[u8]>,
-        _notices: &mut Vec<String>,
+        notices: &mut Vec<String>,
     ) -> Result<Entries, Error> {
-        self.read_entries(raw)
+        let read = self.read_target(raw)?;
+        if let Some(notice) = read.rewrite_notice {
+            notices.push(notice.into());
+        }
+        Ok(read.entries)
     }
     fn validate_target_shape(&self, raw: &[u8]) -> Result<(), Error> {
         self.read_entries(Some(raw)).map(drop)
@@ -318,11 +337,15 @@ pub trait HarnessAdapter {
     }
 
     /// The same CAS path installs forward and inverse semantic patches.
-    fn apply(
+    fn apply(&self, paths: &HostPaths, lock: &ProcessLock, patch: &FilePatch) -> Result<(), Error> {
+        self.apply_with_rewrite(paths, lock, patch, false)
+    }
+    fn apply_with_rewrite(
         &self,
         paths: &HostPaths,
         _lock: &ProcessLock,
         patch: &FilePatch,
+        rewrite: bool,
     ) -> Result<(), Error> {
         self.check_managed(patch)?;
         if patch.harness != self.id() || self.target_path(paths)? != patch.path {
@@ -338,21 +361,26 @@ pub trait HarnessAdapter {
         }) {
             return Err(Error::UnsafeJournal);
         }
-        if patch
+        let ledger_only = patch
             .edits
             .values()
-            .all(|edit| edit.previous.is_none() && edit.new.is_none())
-        {
+            .all(|edit| edit.previous.is_none() && edit.new.is_none());
+        if ledger_only && !rewrite {
             return self.check_absence(
                 paths,
                 &patch.path,
                 &patch.required_absences().cloned().collect(),
             );
         }
-        paths.create_harness_parent(&patch.path)?;
+        if !ledger_only {
+            paths.create_harness_parent(&patch.path)?;
+        }
         CasFileWriter::default().update(&patch.path, |raw| {
             if self.target_path(paths)? != patch.path {
                 return Err(Error::PathChanged);
+            }
+            if ledger_only && raw.is_none() {
+                return Err(Error::ConcurrentWrite);
             }
             self.render_patch(raw, patch)
         })

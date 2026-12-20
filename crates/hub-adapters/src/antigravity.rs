@@ -88,16 +88,13 @@ impl HarnessAdapter for AntigravityAdapter {
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
         json::entries(&document(raw)?.0)
     }
-    fn read_with_notices(
-        &self,
-        raw: Option<&[u8]>,
-        notices: &mut Vec<String>,
-    ) -> Result<Entries, Error> {
+    fn read_target(&self, raw: Option<&[u8]>) -> Result<crate::TargetRead, Error> {
         let (root, comments) = document(raw)?;
-        if comments {
-            notices.push("Antigravity — Legacy JSONC comments will be removed on write. agy 1.5.32+ requires strict JSON.".into());
-        }
-        json::entries(&root)
+        Ok(crate::TargetRead {
+            entries: json::entries(&root)?,
+            profiles:Default::default(),
+            rewrite_notice: comments.then_some("Antigravity — Legacy JSONC comments will be removed on write. agy 1.5.32+ requires strict JSON."),
+        })
     }
     fn skip_reason(&self, server: &Server<'_>) -> Option<&'static str> {
         (server.is_http() && server.get("secret_headers").is_some()).then_some(SKIP)

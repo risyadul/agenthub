@@ -85,17 +85,31 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             }
             return Err(Error::UnsafeJournal);
         }
-        if !plan.patch.edits.is_empty() {
+        if session.rewrite || !plan.patch.edits.is_empty() {
             session
                 .adapter
                 .prepare_patch(session.raw.as_deref(), &mut plan.patch)?;
         }
     }
-    let changed = plans.iter().any(|(_, plan)| plan.changed());
+    let changed = plans.iter().any(|(s, plan)| s.rewrite || plan.changed());
     if dry {
         return Ok(if changed { 2 } else { 0 });
     }
-    for (session, plan) in plans.into_iter().filter(|(_, plan)| plan.changed()) {
+    for (session, plan) in plans {
+        if !plan.changed() {
+            if session.rewrite {
+                // A format migration has no inverse entry edits and should
+                // not consume a slot in the rollback window.
+                session
+                    .adapter
+                    .apply_with_rewrite(paths, store.lock(), &plan.patch, true)?;
+                println!(
+                    "Rewrote {} configuration as strict JSON.",
+                    session.adapter.id().name()
+                );
+            }
+            continue;
+        }
         let journal = Journal::new(vec![plan.patch])?;
         store.record(&journal)?;
         session.commit(
