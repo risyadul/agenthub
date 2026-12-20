@@ -4,12 +4,32 @@ pub mod config;
 pub mod fs;
 pub mod paths;
 pub mod permissions;
+pub mod planner;
 pub mod redact;
+pub mod state;
 
 pub use paths::{HostEnv, HostPaths};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+    #[error("UnsupportedTargetShape: expected a supported harness configuration")]
+    UnsupportedTargetShape,
+    #[error("invalid or unsupported server configuration")]
+    InvalidServer,
+    #[error("cannot sync or take over secret-bearing entries until backup secret storage is available. Use rename or exclude for a collision")]
+    UnsafeJournal,
+    #[error("invalid ownership ledger or rollback journal")]
+    InvalidState,
+    #[error("no matching active rollback transaction")]
+    UnknownTransaction,
+    #[error("transaction conflicts with later changes. Roll back newer changes first")]
+    StaleTransaction,
+    #[error("cannot detect a supported harness version")]
+    UnsupportedVersion,
+    #[error("invalid collision choice or duplicate server alias")]
+    InvalidCollision,
     #[error("cannot determine an absolute {0} directory")]
     MissingDirectory(&'static str),
     #[error("--data-dir must be an absolute directory path")]

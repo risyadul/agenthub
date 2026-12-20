@@ -1,0 +1,193 @@
+//! Ownership is local to a resolved harness file. Never persist a whole
+//! harness document, even temporarily, as a backup.
+mod store;
+use crate::{redact, Error};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::PathBuf};
+pub use store::{Retention, Store};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessId {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl HarnessId {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+pub type Entries = BTreeMap<String, Value>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub sha256: String,
+    pub last_tx: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Choice {
+    Rename(String),
+    Exclude,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ownership {
+    pub keys: BTreeMap<String, Owner>,
+    pub choices: BTreeMap<String, Choice>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Ledger {
+    pub targets: BTreeMap<PathBuf, Ownership>,
+    pub active: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Pending {
+    pub tx_id: String,
+    pub rollback: bool,
+    pub path: PathBuf,
+    pub after: Ownership,
+    pub expected: BTreeMap<String, Option<String>>,
+}
+
+/// Backup URIs have a different namespace from user-authored SecretUri.
+/// Reserved until the backup provider can validate and resolve these.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BackupSecretUri(String);
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Edit {
+    pub previous: Option<Value>,
+    pub new: Option<Value>,
+    /// Reserved for secret://backup/<tx>/<harness>/<server>/<key>.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_refs: Vec<BackupSecretUri>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FilePatch {
+    pub harness: HarnessId,
+    pub path: PathBuf,
+    pub edits: BTreeMap<String, Edit>,
+    pub before: Ownership,
+    pub after: Ownership,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Journal {
+    pub tx_id: String,
+    pub created_at: u64,
+    pub files: Vec<FilePatch>,
+}
+
+impl Journal {
+    pub fn new(files: Vec<FilePatch>) -> Result<Self, Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::InvalidState)?;
+        let nonce = getrandom::u64().map_err(|_| Error::InvalidState)?;
+        let tx_id = format!("{:020}-{nonce:016x}", now.as_nanos());
+        let mut result = Self {
+            tx_id,
+            created_at: now.as_secs(),
+            files,
+        };
+        for patch in &mut result.files {
+            for key in patch.edits.keys() {
+                if let Some(owner) = patch.after.keys.get_mut(key) {
+                    owner.last_tx = result.tx_id.clone();
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        for file in &self.files {
+            for edit in file.edits.values() {
+                // Block accidental serialization on either side, including
+                // externally modified managed entries and deletions.
+                if !edit.secret_refs.is_empty()
+                    || edit
+                        .previous
+                        .iter()
+                        .chain(&edit.new)
+                        .any(|entry| !safe_entry(entry))
+                {
+                    return Err(Error::UnsafeJournal);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// PR 3 only journals known, non-secret structures. New adapter fields
+/// must be considered explicitly before being copied into runtime data.
+pub fn safe_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    obj.iter().all(|(k, v)| match k.as_str() {
+        "command" | "url" | "cwd" => v.is_string(),
+        "type" => matches!(v.as_str(), Some("stdio" | "http" | "sse")),
+        "args" => v
+            .as_array()
+            .is_some_and(|args| args.iter().all(Value::is_string)),
+        "timeout" => v.is_number(),
+        "enabled" | "disabled" => v.is_boolean(),
+        "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),
+        _ => false,
+    }) && redact::json(entry) == *entry
+}
+
+pub fn canonical_hash(entry: &Value, mutable: &[&str]) -> String {
+    let mut value = entry.clone();
+    if let Some(obj) = value.as_object_mut() {
+        for key in mutable {
+            obj.shift_remove(*key);
+        }
+    }
+    value.sort_all_objects();
+    format!("{:x}", Sha256::digest(value.to_string()))
+}
+
+#[derive(Serialize, PartialEq, Debug)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Drift {
+    RemovedByHarnessApp,
+    ModifiedOutsideHub,
+}
+
+impl Ownership {
+    pub fn drift(&self, entries: &Entries, mutable: &[&str]) -> BTreeMap<String, Drift> {
+        self.keys
+            .iter()
+            .filter_map(|(key, owner)| {
+                let drift = match entries.get(key) {
+                    None => Drift::RemovedByHarnessApp,
+                    Some(value) if canonical_hash(value, mutable) != owner.sha256 => {
+                        Drift::ModifiedOutsideHub
+                    }
+                    _ => return None,
+                };
+                Some((key.clone(), drift))
+            })
+            .collect()
+    }
+}

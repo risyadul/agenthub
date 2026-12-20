@@ -1,0 +1,372 @@
+//! Pure reconciliation over adapter-normalized entries. Plans may hold
+//! untrusted on-disk data. Only expose the redacted preview to callers.
+use crate::{
+    config::validate_id,
+    redact,
+    state::{
+        canonical_hash, safe_entry, Choice, Edit, Entries, FilePatch, HarnessId, Owner, Ownership,
+    },
+    Error,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+#[derive(Clone, Copy, Serialize)]
+pub enum ReloadRequirement {
+    RestartSession,
+    ReconnectMcp,
+    RestartPanel,
+}
+
+pub enum Resolution {
+    Takeover,
+    Rename(String),
+    Exclude,
+}
+
+impl std::str::FromStr for Resolution {
+    type Err = Error;
+    fn from_str(input: &str) -> Result<Self, Error> {
+        match input {
+            "takeover" => Ok(Self::Takeover),
+            "exclude" => Ok(Self::Exclude),
+            _ => {
+                let name = input
+                    .strip_prefix("rename:")
+                    .ok_or(Error::InvalidCollision)?;
+                validate_id(name)?;
+                Ok(Self::Rename(name.into()))
+            }
+        }
+    }
+}
+
+pub struct Plan {
+    pub patch: FilePatch,
+    pub collisions: Vec<String>,
+    pub reload: ReloadRequirement,
+}
+
+impl Plan {
+    pub fn changed(&self) -> bool {
+        !self.patch.edits.is_empty() || self.patch.before != self.patch.after
+    }
+    pub fn unsafe_for_backup(&self) -> bool {
+        self.patch.edits.values().any(|edit| {
+            edit.previous
+                .iter()
+                .chain(&edit.new)
+                .any(|v| !safe_entry(v))
+        })
+    }
+}
+
+pub struct Target<'a> {
+    pub harness: HarnessId,
+    pub path: PathBuf,
+    pub mutable: &'a [&'a str],
+    pub entries: &'a Entries,
+    pub ownership: &'a Ownership,
+    pub reload: ReloadRequirement,
+}
+
+fn preserve_mutable(new: &mut Value, live: Option<&Value>, mutable: &[&str]) {
+    if let (Some(obj), Some(live)) = (new.as_object_mut(), live) {
+        for key in mutable {
+            if let Some(v) = live.get(key) {
+                obj.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+}
+
+impl Target<'_> {
+    pub fn sync(
+        self,
+        desired: Entries,
+        choices: &BTreeMap<String, Resolution>,
+    ) -> Result<Plan, Error> {
+        let mut after = self.ownership.clone();
+        let mut edits = BTreeMap::new();
+        let mut collisions = vec![];
+        let mut wanted = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for (source, mut value) in desired {
+            let id = source.to_ascii_lowercase();
+            let resolution = choices.get(&id);
+            if resolution.is_some() {
+                used.insert(id.clone());
+            }
+            match resolution {
+                Some(Resolution::Rename(alias)) => {
+                    validate_id(alias)?;
+                    after
+                        .choices
+                        .insert(id.clone(), Choice::Rename(alias.clone()));
+                }
+                Some(Resolution::Exclude) => {
+                    after.choices.insert(id.clone(), Choice::Exclude);
+                }
+                Some(Resolution::Takeover) => {
+                    after.choices.remove(&id);
+                }
+                None => (),
+            }
+            let name = match after.choices.get(&id) {
+                Some(Choice::Exclude) => continue,
+                Some(Choice::Rename(alias)) => alias,
+                None => &source,
+            };
+            if !wanted.insert(name.to_ascii_lowercase()) {
+                return Err(Error::InvalidCollision);
+            }
+            let mut matches = self.entries.keys().filter(|k| k.eq_ignore_ascii_case(name));
+            let key = matches.next().unwrap_or(name).clone();
+            let live = self.entries.get(&key);
+            let owned = self.ownership.keys.get(&key);
+            if matches.next().is_some()
+                || (live.is_some()
+                    && owned.is_none()
+                    && !matches!(resolution, Some(Resolution::Takeover)))
+            {
+                collisions.push(source);
+                continue;
+            }
+            preserve_mutable(&mut value, live, self.mutable);
+            let hash = canonical_hash(&value, self.mutable);
+            if live == Some(&value) && owned.is_some_and(|o| o.sha256 == hash) {
+                continue;
+            }
+            after.keys.insert(
+                key.clone(),
+                Owner {
+                    sha256: hash,
+                    last_tx: String::new(),
+                },
+            );
+            edits.insert(
+                key,
+                Edit {
+                    previous: live.cloned(),
+                    new: Some(value),
+                    secret_refs: vec![],
+                },
+            );
+        }
+        if used.len() != choices.len() {
+            return Err(Error::InvalidCollision);
+        }
+        for key in self.ownership.keys.keys() {
+            if wanted.contains(&key.to_ascii_lowercase())
+                && (edits.contains_key(key) || self.entries.contains_key(key))
+            {
+                continue;
+            }
+            after.keys.remove(key);
+            edits.insert(
+                key.clone(),
+                Edit {
+                    previous: self.entries.get(key).cloned(),
+                    new: None,
+                    secret_refs: vec![],
+                },
+            );
+        }
+        Ok(Plan {
+            patch: FilePatch {
+                path: self.path,
+                harness: self.harness,
+                edits,
+                before: self.ownership.clone(),
+                after,
+            },
+            collisions,
+            reload: self.reload,
+        })
+    }
+
+    /// Invert only keys owned by this transaction. Reject stale inverses
+    /// rather than wiping out a more recent sync of the same server.
+    pub fn rollback(self, patch: &FilePatch) -> Result<Plan, Error> {
+        if patch.path != self.path || patch.harness != self.harness {
+            return Err(Error::PathChanged);
+        }
+        let mut after = self.ownership.clone();
+        let mut edits = BTreeMap::new();
+        for (key, edit) in &patch.edits {
+            let live = self.entries.get(key);
+            if after.keys.get(key) != patch.after.keys.get(key)
+                || (edit.new.is_none() && live.is_some())
+                || self
+                    .entries
+                    .keys()
+                    .any(|k| k != key && k.eq_ignore_ascii_case(key))
+            {
+                return Err(Error::StaleTransaction);
+            }
+            let mut new = edit.previous.clone();
+            if let Some(v) = &mut new {
+                preserve_mutable(v, live, self.mutable);
+            }
+            edits.insert(
+                key.clone(),
+                Edit {
+                    previous: live.cloned(),
+                    new,
+                    secret_refs: vec![],
+                },
+            );
+            match patch.before.keys.get(key) {
+                Some(owner) => {
+                    after.keys.insert(key.clone(), owner.clone());
+                }
+                None => {
+                    after.keys.remove(key);
+                }
+            }
+        }
+        for id in patch
+            .before
+            .choices
+            .keys()
+            .chain(patch.after.choices.keys())
+        {
+            if patch.before.choices.get(id) == patch.after.choices.get(id) {
+                continue;
+            }
+            if self.ownership.choices.get(id) != patch.after.choices.get(id) {
+                return Err(Error::StaleTransaction);
+            }
+            match patch.before.choices.get(id) {
+                Some(choice) => {
+                    after.choices.insert(id.clone(), choice.clone());
+                }
+                None => {
+                    after.choices.remove(id);
+                }
+            }
+        }
+        Ok(Plan {
+            patch: FilePatch {
+                path: self.path,
+                harness: self.harness,
+                edits,
+                before: self.ownership.clone(),
+                after,
+            },
+            collisions: vec![],
+            reload: self.reload,
+        })
+    }
+}
+
+/// Recheck touched entries against each live CAS snapshot. A sibling
+/// change is harmless. A new collision or changed inverse is not.
+pub fn patched(
+    mut entries: Entries,
+    patch: &FilePatch,
+    mutable: &[&str],
+) -> Result<Entries, Error> {
+    for (key, edit) in &patch.edits {
+        let hash = |v: &Value| canonical_hash(v, mutable);
+        if entries.get(key).map(hash) != edit.previous.as_ref().map(hash)
+            || entries.keys().any(|name| {
+                name != key && name.eq_ignore_ascii_case(key) && !patch.edits.contains_key(name)
+            })
+        {
+            return Err(Error::ConcurrentWrite);
+        }
+        if let Some(mut new) = edit.new.clone() {
+            preserve_mutable(&mut new, entries.get(key), mutable);
+            entries.insert(key.clone(), new);
+        } else {
+            entries.remove(key);
+        }
+    }
+    Ok(entries)
+}
+
+pub fn preview(entries: &Entries) -> Value {
+    let mut copy = redact::json(&json!({"mcpServers":entries}));
+    // Do not expose arbitrary vendor-specific credential fields or
+    // non-MCP app state through the diagnostic interface.
+    for entry in copy["mcpServers"].as_object_mut().unwrap().values_mut() {
+        if let Some(obj) = entry.as_object_mut() {
+            for (key, value) in obj {
+                if !matches!(
+                    key.as_str(),
+                    "command"
+                        | "args"
+                        | "type"
+                        | "url"
+                        | "timeout"
+                        | "env"
+                        | "headers"
+                        | "http_headers"
+                        | "enabled"
+                        | "disabled"
+                        | "cwd"
+                ) {
+                    *value = redact::MASK.into();
+                }
+            }
+        } else {
+            *entry = redact::MASK.into();
+        }
+    }
+    copy
+}
+
+pub fn json_diff(before: &Entries, after: &Entries, name: &str) -> String {
+    let render = |entries| format!("{:#}\n", preview(entries));
+    similar::TextDiff::from_lines(&render(before), &render(after))
+        .unified_diff()
+        .header(name, name)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toggles_and_nested_order_are_not_drift() {
+        let a = json!({"enabled":true,"nested":{"a":1,"b":2}});
+        let b = json!({"nested":{"b":2,"a":1},"enabled":false});
+        assert_eq!(
+            canonical_hash(&a, &["enabled"]),
+            canonical_hash(&b, &["enabled"])
+        );
+        assert_ne!(canonical_hash(&a, &[]), canonical_hash(&b, &[]));
+    }
+
+    #[test]
+    fn cas_rebases_siblings_and_toggles_but_not_new_collisions() {
+        let live = Entries::from([("a".into(), json!({"command":"old","enabled":true}))]);
+        let owner = Ownership::default();
+        let plan = Target {
+            harness: HarnessId::Codex,
+            path: "test".into(),
+            mutable: &["enabled"],
+            entries: &live,
+            ownership: &owner,
+            reload: ReloadRequirement::RestartSession,
+        }
+        .sync(
+            Entries::from([("a".into(), json!({"command":"new"}))]),
+            &BTreeMap::from([("a".into(), Resolution::Takeover)]),
+        )
+        .unwrap();
+        let mut concurrent = live;
+        concurrent.get_mut("a").unwrap()["enabled"] = false.into();
+        concurrent.insert("b".into(), json!({"command":"sibling"}));
+        let result = patched(concurrent.clone(), &plan.patch, &["enabled"]).unwrap();
+        assert_eq!(result["a"], json!({"command":"new","enabled":false}));
+        assert_eq!(result["b"], concurrent["b"]);
+        concurrent.insert("A".into(), json!({}));
+        assert!(patched(concurrent, &plan.patch, &["enabled"]).is_err());
+    }
+}

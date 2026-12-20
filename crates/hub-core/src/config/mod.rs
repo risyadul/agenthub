@@ -212,7 +212,7 @@ fn listed(item: &Item, harness: &str) -> Result<bool, ConfigError> {
     Ok(found)
 }
 
-fn effective_name<'a>(
+pub fn effective_name<'a>(
     server: &'a dyn TableLike,
     id: &'a str,
     harness: &str,
