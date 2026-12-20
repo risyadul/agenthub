@@ -254,3 +254,39 @@ async fn external_include_filter_and_overrides_never_touch_skill_contents() {
             == "fixture-private-value"
     );
 }
+
+#[tokio::test]
+async fn preview_preserves_files_and_round_trips_oauth_and_environment_names() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    let file = app.paths.config_dir().join("mcp.toml");
+    let oauth = json!({"id":"docs","transport":"http","url":"https://example.invalid/api","auth":"oauth","harnesses":["claude","codex","antigravity"]});
+    check(&app, req("POST", "mcp?preview", oauth.clone()), 200).await;
+    assert!(!file.exists());
+    check(&app, req("POST", "mcp", oauth), 200).await;
+    assert!(check(&app, req("GET", "mcp", Value::Null), 200)
+        .await
+        .contains("oauth"));
+    let mut stdio = command("-y");
+    stdio["bindings"] = json!([{"key":"INPUT","uri":"env://EXAMPLE_API"}]);
+    check(&app, req("PUT", "mcp", stdio.clone()), 200).await;
+    let result = check(&app, req("GET", "mcp", Value::Null), 200).await;
+    assert!(result.contains("env://EXAMPLE_API") && !result.contains("oauth"));
+    assert!(!app.paths.data_dir().join("secrets.json").exists());
+    for id in ["".into(), "a/b".into(), "a".repeat(65)] {
+        stdio["bindings"][0]["key"] = json!(id);
+        check(&app, req("PUT", "mcp", stdio.clone()), 422).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preview_rejects_insecure_config_before_any_credential_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.paths.create_config_dir().unwrap();
+    fs::set_permissions(app.paths.config_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    check(&app, req("POST", "mcp?preview", command("-y")), 422).await;
+    assert!(!app.paths.data_dir().join("process.lock").exists());
+}

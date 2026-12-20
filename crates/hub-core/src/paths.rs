@@ -223,6 +223,18 @@ impl HostPaths {
         Ok(())
     }
 
+    /// Preflight an editor save before asking for a credential. Do not create
+    /// a directory or tighten the permissions of an existing one.
+    pub fn check_config_dir(&self) -> Result<(), Error> {
+        self.recheck()?;
+        if self.config.try_exists()? {
+            permissions::check_private_directory(
+                permissions::platform::Parent::pin(&self.config)?.dir(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn create_config_dir(&self) -> Result<(), Error> {
         self.recheck()?;
         let binding = permissions::ConfigBinding::pin(&self.data_source, &self.data)?;

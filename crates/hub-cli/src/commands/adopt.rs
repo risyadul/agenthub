@@ -217,6 +217,7 @@ fn execute(
     let Some(mut store) = store else {
         return Ok(preview);
     };
+    paths.check_config_dir()?;
     store.flush_changes()?;
     store.resume_prune()?;
     super::recover_preparation(paths, &mut store)?;

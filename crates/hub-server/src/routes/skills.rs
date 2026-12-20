@@ -31,16 +31,24 @@ fn snapshot(paths: &HostPaths) -> Result<Value, Error> {
             if skill.external {
                 fields.clear();
             }
-            effective.push(json!({"id":id,"enabled":skill.targets.contains(&id),
-                    "manual_only":fields.contains(&Field::AllowImplicitInvocation)||fields.contains(&Field::DisableModelInvocation),
-                    "hide_from_menu":fields.contains(&Field::DisableSlashCommand)||fields.contains(&Field::UserInvocable)}));
+            effective.push(json!({
+                "id": id, "enabled": skill.targets.contains(&id),
+                "manual_only": fields.contains(&Field::AllowImplicitInvocation)
+                    || fields.contains(&Field::DisableModelInvocation),
+                "hide_from_menu": fields.contains(&Field::DisableSlashCommand)
+                    || fields.contains(&Field::UserInvocable)
+            }));
         }
         if skill.external {
             warnings.push(
                 "Read-only mount. Overrides cannot change the source policies in v0.1.".into(),
             );
         }
-        rows.push(json!({"name":name,"external":skill.external,"manual_only":skill.manual_only,"hide_from_menu":skill.hide_from_menu,"harnesses":skill.targets,"effective":effective,"warnings":warnings}));
+        rows.push(json!({
+            "name": name, "external": skill.external, "manual_only": skill.manual_only,
+            "hide_from_menu": skill.hide_from_menu, "harnesses": skill.targets,
+            "effective": effective, "warnings": warnings
+        }));
     }
     let queue = read(&paths.data_dir().join("dangling-skills.json"))?
         .map(|b| serde_json::from_slice::<Vec<(String, String)>>(&b))

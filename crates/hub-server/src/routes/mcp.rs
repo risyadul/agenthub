@@ -45,6 +45,22 @@ fn visible_id(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
+// Only return typed references. Free-form text redaction treats "env:"
+// as a plaintext map, so check the individual identifiers before formatting.
+fn reference(key: &str, uri: &str) -> Result<SecretUri, Error> {
+    validate_id(key)?;
+    let parsed = uri.parse::<SecretUri>()?;
+    let safe = |name: &str| redact::text(name) == name;
+    let valid = match &parsed {
+        SecretUri::Env(name) => safe(name),
+        SecretUri::Secret { server, key } => safe(server) && safe(key),
+    };
+    if !safe(key) || !valid {
+        return Err(Error::InvalidServer);
+    }
+    Ok(parsed)
+}
+
 impl Editor {
     fn validate(&self) -> Result<(), Error> {
         visible_id(&self.id)?;
@@ -82,12 +98,8 @@ impl Editor {
         }
         let mut seen = BTreeSet::new();
         for binding in &self.bindings {
-            validate_id(&binding.key)?;
-            binding.uri.parse::<SecretUri>()?;
-            if !seen.insert(binding.key.to_ascii_lowercase())
-                || redact::text(&binding.key) != binding.key
-                || redact::text(&binding.uri) != binding.uri
-            {
+            reference(&binding.key, &binding.uri)?;
+            if !seen.insert(binding.key.to_ascii_lowercase()) {
                 return Err(Error::InvalidServer);
             }
         }
@@ -170,18 +182,19 @@ fn editable(base: &dyn TableLike) -> bool {
 fn connection(server: &Server) -> Value {
     let http = server.is_http();
     let field = if http { "secret_headers" } else { "secret_env" };
-    let bindings: Vec<_> = server
+    let bindings = server
         .get(field)
         .and_then(Item::as_table_like)
         .into_iter()
         .flat_map(|map| map.iter())
-        .filter_map(|(key, item)| {
-            let uri = item.as_str()?;
-            uri.parse::<SecretUri>().ok()?;
-            validate_id(key).ok()?;
+        .map(|(key, item)| {
+            let uri = reference(key, item.as_str()?).ok()?;
             Some(json!({"key":key,"uri":uri}))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>();
+    let Some(bindings) = bindings else {
+        return Value::Null;
+    };
     let mut output = if http {
         json!({"url":server.get("url").and_then(Item::as_str)})
     } else {
@@ -197,11 +210,12 @@ fn connection(server: &Server) -> Value {
     if !safe_entry(&output) || !http && !safe_entry(&json!({"args":output["args"]})) {
         return Value::Null;
     }
-    output["bindings"] = json!(bindings);
+
     output["transport"] = json!(if http { "http" } else { "stdio" });
     output["auth"] = json!(server.get("auth").and_then(Item::as_str));
     let masked = redact::json(&output);
     if masked == output {
+        output["bindings"] = json!(bindings);
         output
     } else {
         Value::Null
@@ -213,8 +227,12 @@ fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
     let mut servers = vec![];
     let mut plugins = vec![];
     for &adapter in ADAPTERS {
-        let raw = read(&adapter.target_path(paths)?)?;
-        plugins.push(Plugins::discover(paths, adapter.id(), raw.as_deref())?);
+        if files.enabled.contains(&adapter.id()) {
+            let raw = read(&adapter.target_path(paths)?)?;
+            plugins.push(Plugins::discover(paths, adapter.id(), raw.as_deref())?);
+        } else {
+            plugins.push(Plugins::default());
+        }
     }
     for (id, item) in doc
         .get("servers")
@@ -254,13 +272,20 @@ fn inventory(files: &Configs, paths: &HostPaths) -> Result<Value, Error> {
                     "active"
                 }
             };
-            effective.push(json!({"id":h,"state":state,"alias":alias.map(redact::text),"connection":targeted.then(||connection(&server))}));
+            effective.push(json!({
+                "id": h, "state": state, "alias": alias.map(redact::text),
+                "connection": targeted.then(||connection(&server))
+            }));
         }
         let data = connection(&Server {
             base,
             overrides: None,
         });
-        servers.push(json!({"id":redact::text(id),"editable":editable(base)&&!data.is_null()&&visible_id(id).is_ok(),"connection":data,"harnesses":harnesses,"effective":effective}));
+        servers.push(json!({
+            "id": redact::text(id),
+            "editable": editable(base) && !data.is_null() && visible_id(id).is_ok(),
+            "connection": data, "harnesses": harnesses, "effective": effective
+        }));
     }
     Ok(json!({"enabled":files.enabled,"servers":servers}))
 }
@@ -291,6 +316,7 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
         visible_id(&id)?;
         let paths = &app.paths;
         let mut files = Configs::open(paths, !preview)?;
+        paths.check_config_dir()?;
         let existing = files
             .mcp
             .config
