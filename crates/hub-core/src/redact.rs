@@ -60,17 +60,14 @@ static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
 
-fn sensitive_word(input: &str, word: regex::Match<'_>) -> bool {
-    let token = word.as_str();
-    // WORD consumes the separator as possible base64 padding. Only treat
-    // it as a separator when a value actually starts after the option.
-    if token
-        .strip_suffix('=')
-        .is_some_and(|name| LONG_OPTION.is_match(name))
-        && input[word.end()..].starts_with(|c: char| c.is_ascii_alphanumeric())
-    {
-        return false;
-    }
+// Split only at a complete argv boundary. WORD deliberately consumes up
+// to two padding characters, so it cannot identify an assignment by itself.
+fn option_value(arg: &str) -> Option<&str> {
+    let (name, value) = arg.split_once('=')?;
+    (LONG_OPTION.is_match(name) && !value.is_empty() && !value.starts_with('=')).then_some(value)
+}
+
+fn sensitive_word(token: &str) -> bool {
     opaque(token)
         || PREFIXES
             .iter()
@@ -79,7 +76,7 @@ fn sensitive_word(input: &str, word: regex::Match<'_>) -> bool {
 
 fn sensitive_segment(segment: &str) -> bool {
     WORD.find_iter(segment)
-        .any(|word| sensitive_word(segment, word))
+        .any(|word| sensitive_word(word.as_str()))
 }
 
 fn sensitive_path(path: &str) -> bool {
@@ -159,6 +156,12 @@ pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     }) {
         return false;
     }
+    // The original flag has been checked. Scan the entire assigned value
+    // just like a positional operand, including paths and negative numbers.
+    let input = option_value(input).unwrap_or(input);
+    if secret_flag(flag_name(input)) || attached_short(input) {
+        return false;
+    }
     if let Some((scheme, rest)) = input.split_once("://") {
         if sensitive_segment(scheme)
             || input.contains(['@', '?', '#'])
@@ -214,7 +217,7 @@ fn url(input: &str) -> String {
 fn words(input: &str) -> String {
     WORD.replace_all(input, |m: &Captures<'_>| {
         let token = &m[0];
-        if sensitive_word(input, m.get(0).unwrap()) {
+        if sensitive_word(token) {
             MASK.to_owned()
         } else {
             token.to_owned()
@@ -227,7 +230,12 @@ fn scalar(input: &str) -> String {
     if BEARER.is_match(input) || PREFIXES.iter().any(|p| input.starts_with(p)) {
         return MASK.into();
     }
-    let mut output = String::new();
+    let value = option_value(input).unwrap_or(input);
+    if value != input && (secret_flag(flag_name(value)) || attached_short(value)) {
+        return MASK.into();
+    }
+    let mut output = input[..input.len() - value.len()].to_owned();
+    let input = value;
     let mut start = 0;
     for found in URL.find_iter(input) {
         output.push_str(&words(&input[start..found.start()]));
