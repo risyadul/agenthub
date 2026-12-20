@@ -137,6 +137,37 @@ impl Journal {
     }
 }
 
+/// Treat multiline strings as indivisible. Splitting a single argv value
+/// into diff lines before masking it can reveal continuation lines.
+pub(crate) fn redacted_entry(entry: &Value) -> Value {
+    let safe_scalar = |s: &str| {
+        !s.contains(['\r', '\n'])
+            && !(s.contains("://") && (s.contains('@') || s.contains(char::is_whitespace)))
+    };
+    let mut copy = redact::json(entry);
+    let Some(fields) = copy.as_object_mut() else {
+        return redact::MASK.into();
+    };
+    for (key, value) in fields {
+        match key.as_str() {
+            "env" | "headers" | "http_headers" => continue,
+            "args" if value.is_array() => {
+                for arg in value.as_array_mut().unwrap() {
+                    if !arg.as_str().is_some_and(safe_scalar) {
+                        *arg = redact::MASK.into();
+                    }
+                }
+            }
+            "command" | "url" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
+            "type" if matches!(value.as_str(), Some("stdio" | "http" | "sse")) => (),
+            "timeout" if value.is_number() => (),
+            "enabled" | "disabled" if value.is_boolean() => (),
+            _ => *value = redact::MASK.into(),
+        }
+    }
+    copy
+}
+
 /// PR 3 only journals known, non-secret structures. New adapter fields
 /// must be considered explicitly before being copied into runtime data.
 pub fn safe_entry(entry: &Value) -> bool {
@@ -153,7 +184,7 @@ pub fn safe_entry(entry: &Value) -> bool {
         "enabled" | "disabled" => v.is_boolean(),
         "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),
         _ => false,
-    }) && redact::json(entry) == *entry
+    }) && redacted_entry(entry) == *entry
 }
 
 pub fn canonical_hash(entry: &Value, mutable: &[&str]) -> String {

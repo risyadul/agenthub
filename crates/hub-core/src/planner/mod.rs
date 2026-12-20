@@ -125,7 +125,17 @@ impl Target<'_> {
                 return Err(Error::InvalidCollision);
             }
             let mut matches = self.entries.keys().filter(|k| k.eq_ignore_ascii_case(name));
-            let key = matches.next().unwrap_or(name).clone();
+            // Repair a removed takeover using the original on-disk spelling.
+            let key = matches
+                .next()
+                .or_else(|| {
+                    self.ownership
+                        .keys
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(name))
+                })
+                .unwrap_or(name)
+                .clone();
             let live = self.entries.get(&key);
             let owned = self.ownership.keys.get(&key);
             if matches.next().is_some()
@@ -291,40 +301,18 @@ pub fn patched(
 }
 
 pub fn preview(entries: &Entries) -> Value {
-    let mut copy = redact::json(&json!({"mcpServers":entries}));
-    // Do not expose arbitrary vendor-specific credential fields or
-    // non-MCP app state through the diagnostic interface.
-    for entry in copy["mcpServers"].as_object_mut().unwrap().values_mut() {
-        if let Some(obj) = entry.as_object_mut() {
-            for (key, value) in obj {
-                if !matches!(
-                    key.as_str(),
-                    "command"
-                        | "args"
-                        | "type"
-                        | "url"
-                        | "timeout"
-                        | "env"
-                        | "headers"
-                        | "http_headers"
-                        | "enabled"
-                        | "disabled"
-                        | "cwd"
-                ) {
-                    *value = redact::MASK.into();
-                }
-            }
-        } else {
-            *entry = redact::MASK.into();
-        }
-    }
-    copy
+    let entries: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(name, entry)| (redact::text(name), crate::state::redacted_entry(entry)))
+        .collect();
+    json!({"mcpServers":entries})
 }
 
 pub fn json_diff(before: &Entries, after: &Entries, name: &str) -> String {
     let render = |entries| format!("{:#}\n", preview(entries));
     similar::TextDiff::from_lines(&render(before), &render(after))
         .unified_diff()
+        .context_radius(10)
         .header(name, name)
         .to_string()
 }

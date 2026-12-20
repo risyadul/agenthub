@@ -239,6 +239,48 @@ impl<'a> Store<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn pending_intent_recovers_only_if_replacement_landed() {
+        use crate::state::{Edit, HarnessId, Ownership};
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let path = temp.path().join(".claude.json");
+        let new = serde_json::json!({"command":"fixture"});
+        let patch = FilePatch {
+            harness: HarnessId::Claude,
+            path: path.clone(),
+            before: Ownership::default(),
+            after: Ownership::default(),
+            edits: [(
+                "demo".to_string(),
+                Edit {
+                    previous: None,
+                    new: Some(new.clone()),
+                    secret_refs: vec![],
+                },
+            )]
+            .into(),
+        };
+        for applied in [false, true] {
+            Store::open(&paths)
+                .unwrap()
+                .begin("test", false, &patch, &[])
+                .unwrap();
+            let entries = if applied {
+                Entries::from([("demo".into(), new.clone())])
+            } else {
+                Entries::new()
+            };
+            Store::open(&paths)
+                .unwrap()
+                .recover(&path, &entries, &[], true)
+                .unwrap();
+            let store = Store::open(&paths).unwrap();
+            assert!(store.ledger.pending.is_none());
+            assert_eq!(store.ledger.active.len(), usize::from(applied));
+        }
+    }
+
+    #[test]
     fn expires_by_count_and_age() {
         let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
