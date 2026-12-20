@@ -226,7 +226,12 @@ pub fn remove_empty(store: &mut crate::state::Store, path: &Path) -> Result<(), 
     let dir = pinned::Dir::parent(path)?;
     let name = pinned::leaf(path)?;
     let entry = dir.entry(name)?;
-    if entry.kind != pinned::Kind::Directory {
+    let pending = store
+        .ledger
+        .pending_skills
+        .as_ref()
+        .ok_or(Error::InvalidState)?;
+    if pending.identities.get(path) != Some(&entry) || entry.kind != pinned::Kind::Directory {
         return Err(Error::PathChanged);
     }
     if pinned::Dir::new(path)?.names()?.is_empty() {

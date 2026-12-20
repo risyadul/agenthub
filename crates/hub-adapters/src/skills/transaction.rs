@@ -190,22 +190,30 @@ impl Step<'_> {
         let parent = path.parent().ok_or(Error::InvalidSkill)?;
         if output.is_none() {
             skills::remove_generated(store, path, &raw.ok_or(Error::ConcurrentWrite)?)?;
-            if let Self::Policy(name, 1, _) = self {
-                if policy(from, name, 1).remove_agents() {
-                    skills::remove_empty(store, parent)?
-                }
-            }
         } else {
             if matches!(self, Self::Manifest(..)) {
                 paths.create_harness_parent(path)?
             } else if !parent.try_exists()? {
-                skills::make_dir(parent)?
+                skills::make_dir(parent)?;
+                remember_parent(store, parent)?;
+                store.save()?;
             }
             CasFileWriter::default()
                 .update(path, |raw| patch(raw)?.ok_or(Error::ConcurrentWrite))?;
         }
         Ok(())
     }
+}
+
+fn remember_parent(store: &mut Store, path: &Path) -> Result<(), Error> {
+    store
+        .ledger
+        .pending_skills
+        .as_mut()
+        .ok_or(Error::InvalidState)?
+        .identities
+        .insert(path.into(), artifact::identity(path)?);
+    Ok(())
 }
 
 struct Run<'a> {
@@ -373,6 +381,11 @@ impl Run<'_> {
             let uncertain = Some(i) == inflight;
             if !uncertain {
                 step.verify(from, &self.files, 1 - side)?;
+                if let Step::Policy(name, 1, path) = step {
+                    if policy(from, name, 1).remove_agents() {
+                        remember_parent(store, path.parent().ok_or(Error::InvalidSkill)?)?;
+                    }
+                }
                 store
                     .ledger
                     .pending_skills
@@ -393,6 +406,16 @@ impl Run<'_> {
                 }
             }
             step.verify(to, &self.files, side)?;
+            // File isolation may have finished on restart. Complete the
+            // directory half independently before publishing a copy.
+            if let Step::Policy(name, 1, path) = step {
+                if policy(from, name, 1).remove_agents() && self.files[path][side].is_none() {
+                    let parent = path.parent().ok_or(Error::InvalidSkill)?;
+                    if parent.try_exists()? {
+                        skills::remove_empty(store, parent)?;
+                    }
+                }
+            }
             if let Step::Link(_, _, path) = step {
                 artifact::check_claim(store, path)?;
             }
