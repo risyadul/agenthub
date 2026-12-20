@@ -7,14 +7,21 @@ use hub_core::{
 };
 use serde_json::{json, Value};
 
-const LEGACY: &[u8] = include_bytes!("fixtures/antigravity/legacy.jsonc");
-
 #[test]
 fn golden_jsonc_to_strict_json_preserves_siblings_and_order() {
+    let lf = include_str!("fixtures/antigravity/legacy.jsonc").replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let expected = include_str!("fixtures/antigravity/expected.json").replace("\r\n", "\n");
+    for input in [lf, crlf] {
+        assert_strict_golden(input.as_bytes(), expected.as_bytes());
+    }
+}
+
+fn assert_strict_golden(input: &[u8], expected: &[u8]) {
     let config = Config::parse(Kind::Mcp, include_str!("fixtures/antigravity/mcp.toml")).unwrap();
     let mut notices = Vec::new();
     let entries = Adapter
-        .read_with_notices(Some(LEGACY), &mut notices)
+        .read_with_notices(Some(input), &mut notices)
         .unwrap();
     assert_eq!(notices.len(), 1);
     let desired = Adapter.desired(&config).unwrap();
@@ -28,15 +35,14 @@ fn golden_jsonc_to_strict_json_preserves_siblings_and_order() {
         )
         .unwrap();
     assert!(matches!(plan.reload, ReloadRequirement::RestartPanel));
-    let output =
-        String::from_utf8(Adapter.render_patch(Some(LEGACY), &plan.patch).unwrap()).unwrap();
-    let root: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(output, include_str!("fixtures/antigravity/expected.json"));
+    let output = Adapter.render_patch(Some(input), &plan.patch).unwrap();
+    assert_eq!(output, expected);
+    let root: Value = serde_json::from_str(std::str::from_utf8(&output).unwrap()).unwrap();
     for (id, value) in entries {
         assert_eq!(root["mcpServers"][id], value);
     }
     Adapter
-        .read_with_notices(Some(output.as_bytes()), &mut notices)
+        .read_with_notices(Some(&output), &mut notices)
         .unwrap();
     assert_eq!(notices.len(), 1);
 }
