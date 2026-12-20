@@ -16,8 +16,9 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+            NtCreateFile, NtSetSecurityObject, FILE_CREATE, FILE_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
@@ -170,7 +171,7 @@ fn relative(
         Request::Temp => (
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
-            GENERIC_READ | GENERIC_WRITE,
+            GENERIC_READ | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER,
         ),
     };
     let mut handle = null_mut();
@@ -314,7 +315,7 @@ pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
     verify(&file, Kind::File)
 }
 
-pub(crate) fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
+fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
     const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
     // SAFETY: request the size first, then read into an aligned buffer
@@ -439,8 +440,8 @@ pub(super) fn guard_config(source: &Path, resolved: &Path) -> Result<Vec<File>, 
     Ok(pins)
 }
 
-// SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.
-unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> Result<(), Error> {
+// SAFETY: caller keeps the descriptor and token SID valid.
+unsafe fn require_owner(sd: PSECURITY_DESCRIPTOR, sid: PSID) -> Result<(), Error> {
     let mut owner = null_mut();
     let mut owner_defaulted = 0;
     succeeded(GetSecurityDescriptorOwner(
@@ -451,6 +452,12 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
     if owner.is_null() || EqualSid(owner, sid) == 0 {
         return Err(Error::InsecurePermissions);
     }
+    Ok(())
+}
+
+// SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.
+unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> Result<(), Error> {
+    require_owner(sd, sid)?;
     let (mut control, mut revision) = (0, 0);
     succeeded(GetSecurityDescriptorControl(
         sd,
@@ -503,6 +510,8 @@ pub(crate) fn lock_file(parent: &File) -> Result<File, Error> {
     Ok(file)
 }
 
+mod access;
+pub(crate) use access::Access;
 mod parent;
 pub(crate) use parent::{FileId, Parent};
 
@@ -524,17 +533,10 @@ pub(crate) fn restrict(file: &File) -> Result<(), Error> {
     }
     let mut current = security_descriptor(file)?;
     with_descriptor(0, |sd, sid| {
-        let (mut owner, mut defaulted) = (null_mut(), 0);
+        // Accept loose or inherited grants only on a current-user-owned file.
         // SAFETY: both descriptors and the handle stay live through the call.
         unsafe {
-            succeeded(GetSecurityDescriptorOwner(
-                current.as_mut_ptr().cast(),
-                &mut owner,
-                &mut defaulted,
-            ))?;
-            if owner.is_null() || EqualSid(owner, sid) == 0 {
-                return Err(Error::InsecurePermissions);
-            }
+            require_owner(current.as_mut_ptr().cast(), sid)?;
             let code = SetSecurityInfo(
                 file.as_raw_handle(),
                 SE_FILE_OBJECT,
@@ -549,6 +551,36 @@ pub(crate) fn restrict(file: &File) -> Result<(), Error> {
             }
         }
         verify_private(file)
+    })
+}
+
+// Elevated tokens may default to a group owner. Exercise the inherited-DACL
+// case on a genuinely user-owned file without relaxing restrict's SID check.
+#[cfg(test)]
+pub(crate) fn create_inherited_fixture(path: &Path) -> Result<(), Error> {
+    use std::io::Write;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    let dir = Parent::pin(path.parent().unwrap())?;
+    let mut file = dir.new_temp(path.file_name().unwrap())?;
+    verify_private(&file)?;
+    file.write_all(b"example")?;
+    with_descriptor(0, |sd, _| {
+        // SAFETY: the handle and explicit user ACE stay live through this call.
+        let code = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                sd.Dacl,
+                null(),
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32).into());
+        }
+        Ok(())
     })
 }
 
@@ -607,6 +639,10 @@ mod tests {
                     &mut len,
                 ))?;
                 succeeded(SetSecurityDescriptorOwner(sd, foreign, 0))?;
+                assert!(matches!(
+                    require_owner(sd, sid),
+                    Err(Error::InsecurePermissions)
+                ));
                 assert!(matches!(
                     verify_descriptor(sd, sid, Kind::Directory),
                     Err(Error::InsecurePermissions)

@@ -33,12 +33,14 @@ fn new_and_rewritten_files_are_private() {
 fn enforce_before_patch_and_after_rename() {
     let dir = crate::private_tempdir();
     let path = dir.path().join("mcp.json");
-    fs::write(&path, "example").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::write(&path, "example").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     }
+    #[cfg(windows)]
+    platform::create_inherited_fixture(&path).unwrap();
     assert!(assert_private_file(&path).is_err());
     CasFileWriter::new(PermissionMode::EnforceRestricted)
         .update(&path, |_| {
@@ -237,7 +239,13 @@ fn r1_block_003_lock_is_reserved() {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(&lock, &state).unwrap();
         check("state.json");
-        assert_eq!(fs::read_link(&state).unwrap(), lock);
+        // read_link may omit the Windows verbatim prefix. Require the link
+        // itself to survive and compare its resolved target in canonical form.
+        let link = fs::read_link(&state).unwrap();
+        assert_eq!(
+            fs::canonicalize(state.parent().unwrap().join(link)).unwrap(),
+            fs::canonicalize(&lock).unwrap()
+        );
         fs::remove_file(&state).unwrap();
     }
     #[cfg(unix)]
@@ -482,25 +490,49 @@ fn r1_block_005_acl_only_change_rebases() {
 fn windows_preserves_dacl_and_restricts_plaintext() {
     let dir = crate::private_tempdir();
     let path = dir.path().join("target");
-    fs::write(&path, "old").unwrap();
-    // The self-relative descriptor includes both the owner and DACL.
-    let descriptor = || platform::security_descriptor(&File::open(&path).unwrap()).unwrap();
-    let initial = descriptor();
+    platform::create_inherited_fixture(&path).unwrap();
+    let snapshot = || platform::Access::snapshot(&File::open(&path).unwrap()).unwrap();
+    let inherited = snapshot();
+    assert!(!inherited.protected());
+    assert!(inherited.has_inherited_ace());
     CasFileWriter::default()
         .update(&path, |_| Ok(b"ordinary".to_vec()))
         .unwrap();
-    assert_eq!(descriptor(), initial);
+    assert!(snapshot() == inherited, "inherited owner or DACL changed");
+
     let mut before_write = None;
     CasFileWriter::new(PermissionMode::EnforceRestricted)
         .update(&path, |_| {
             assert_private_file(&path)?;
-            before_write = Some(descriptor());
+            before_write = Some(snapshot());
             Ok(b"synthetic".to_vec())
         })
         .unwrap();
     assert_private_file(&path).unwrap();
-    assert_ne!(descriptor(), initial);
-    assert_eq!(descriptor(), before_write.unwrap());
+    let protected = before_write.unwrap();
+    assert!(protected.protected());
+    assert!(!protected.has_inherited_ace());
+    assert!(snapshot() == protected, "restricted owner or DACL changed");
+    CasFileWriter::default()
+        .update(&path, |_| Ok(b"ordinary".to_vec()))
+        .unwrap();
+    assert_private_file(&path).unwrap();
+    assert!(snapshot() == protected, "protected owner or DACL changed");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_preserves_default_owner_and_legacy_dacl() {
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    // Elevated runners may assign the Administrators group as default owner.
+    fs::write(&path, "old").unwrap();
+    let original = platform::Access::snapshot(&File::open(&path).unwrap()).unwrap();
+    CasFileWriter::default()
+        .update(&path, |_| Ok(b"new".to_vec()))
+        .unwrap();
+    assert!(original.still_matches(&File::open(&path).unwrap()).unwrap());
+    assert_eq!(fs::read(&path).unwrap(), b"new");
 }
 
 #[cfg(windows)]
@@ -762,4 +794,18 @@ fn r4_block_010_rebases_in_place_save_during_metadata_sync() {
     );
     assert!(access.still_matches(&File::open(&path).unwrap()).unwrap());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unprotected_write_refuses_to_discard_named_stream() {
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    platform::create_inherited_fixture(&path).unwrap();
+    let stream = dir.path().join("target:extra");
+    fs::write(&stream, "keep").unwrap();
+    assert!(CasFileWriter::default()
+        .update(&path, |_| Ok(b"new".to_vec()))
+        .is_err());
+    assert_eq!(fs::read(stream).unwrap(), b"keep");
 }

@@ -61,11 +61,11 @@ impl Parent {
         temp: &OsStr,
         name: &OsStr,
         exists: bool,
-        restricted: bool,
+        direct_rename: bool,
     ) -> io::Result<()> {
         let (from, to) = (self.path.join(temp), self.path.join(name));
         if exists {
-            if restricted {
+            if direct_rename {
                 return std::fs::rename(from, to);
             }
             return replace_existing(&to, &from);

@@ -103,7 +103,6 @@ impl CasFileWriter {
                     platform::restrict(file)?;
                 }
             }
-            #[cfg(unix)]
             let access = match original
                 .as_ref()
                 .filter(|_| !restricted)
@@ -118,7 +117,6 @@ impl CasFileWriter {
             let bytes = original.as_ref().map(read).transpose()?;
             // The read may have picked up bytes written under tighter access.
             // Never pass those bytes to a patch based on the older snapshot.
-            #[cfg(unix)]
             if let (Some(snapshot), Some(source)) = (&access, &original) {
                 if !snapshot.still_matches(source)?
                     || !parent.matches(name, platform::file_identity(source)?)?
@@ -129,7 +127,6 @@ impl CasFileWriter {
             let expected = bytes.as_deref().map(Sha256::digest);
             let output = patch(bytes.as_deref())?;
             recheck()?;
-            #[cfg(unix)]
             if let (Some(snapshot), Some(source)) = (&access, &original) {
                 if !snapshot.still_matches(source)?
                     || !parent.matches(name, platform::file_identity(source)?)?
@@ -168,6 +165,12 @@ impl CasFileWriter {
                 armed: true,
             };
             platform::verify_private(&file)?;
+            #[cfg(windows)]
+            if restricted && original.is_some() {
+                // Apply the same protected-DACL operation as on the live file
+                // so their inheritance control flags also agree.
+                platform::restrict(&file)?;
+            }
             file.write_all(&output)?;
             file.sync_all()?;
 
@@ -200,7 +203,6 @@ impl CasFileWriter {
                 if restricted {
                     platform::verify_private(live)?;
                 }
-                #[cfg(unix)]
                 if let Some(snapshot) = &access {
                     // Keep the sibling private through sync and hashing. Grant
                     // access only at install time, bracketing the change with
@@ -233,7 +235,14 @@ impl CasFileWriter {
             drop(file);
             #[cfg(all(unix, test))]
             tests::inspect_sibling(&temp, false);
-            match parent.install(&sibling, name, original.is_some(), restricted) {
+            // ReplaceFileW can append parent ACEs to an unprotected DACL.
+            // Install the verified sibling directly in that case.
+            #[cfg(windows)]
+            let direct_rename =
+                restricted || access.as_ref().is_some_and(platform::Access::direct_rename);
+            #[cfg(unix)]
+            let direct_rename = restricted;
+            match parent.install(&sibling, name, original.is_some(), direct_rename) {
                 Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
                     continue
                 }
@@ -246,7 +255,6 @@ impl CasFileWriter {
             if restricted || original.is_none() {
                 platform::verify_private(&installed)?;
             }
-            #[cfg(unix)]
             if let Some(snapshot) = access {
                 if platform::Access::snapshot(&installed)? != snapshot {
                     return Err(Error::VerificationFailed);
@@ -266,13 +274,12 @@ impl CasFileWriter {
 
 // The initial sync covers the private sibling's bytes. Flush restored
 // permissions, ACLs and xattrs before the final live-entry checks.
-#[cfg(unix)]
 fn sync_restored_metadata(file: &File) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     if tests::FAIL_METADATA_SYNC.take() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     tests::during_metadata_sync();
     file.sync_all()
 }
