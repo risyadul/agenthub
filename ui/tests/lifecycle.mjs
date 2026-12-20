@@ -31,15 +31,27 @@ async function check(browser, scenario) {
     const page = await ctx.newPage()
     page.setDefaultTimeout(6000)
     const beats = new Set(),
-      closes = new Set(),
       statuses = []
     ctx.on('request', (req) => {
       if (req.url().endsWith('/heartbeat')) beats.add(req.postDataJSON().tab_id)
-      if (req.url().endsWith('/close')) closes.add(req.postDataJSON().tab_id)
     })
     page.on('response', (r) => {
       if (r.url().endsWith('/overview')) statuses.push(r.status())
     })
+    // Chromium can detach the outgoing frame before Playwright observes
+    // keepalive requests. Record the close ID synchronously at dispatch.
+    await page.addInitScript(() => {
+      const send = window.fetch
+      window.fetch = (path, init) => {
+        if (path === '/api/v1/auth/close') {
+          sessionStorage.setItem('closed-tab', JSON.parse(init.body).tab_id)
+        }
+        return send(path, init)
+      }
+    })
+    await page.route(url + 'closed', (route) =>
+      route.fulfill({ contentType: 'text/html', body: '<title>Closed</title>' }),
+    )
     await page.goto(url)
     await page.getByLabel('One-time code').fill(code)
     await page.getByRole('button', { name: 'Connect', exact: true }).click()
@@ -73,7 +85,8 @@ with open(sys.argv[1], 'r+') as f:
     await sleep(150)
     const start = Date.now()
     const timer = setTimeout(() => server.kill('SIGKILL'), 35500)
-    await page.goto('about:blank')
+    await page.goto(url + 'closed')
+    const closed = await page.evaluate(() => sessionStorage.getItem('closed-tab'))
     const [status] = await exited
     clearTimeout(timer)
     const ms = Date.now() - start
@@ -85,7 +98,7 @@ with open(sys.argv[1], 'r+') as f:
       'tab IDs',
       beats.size,
       'close IDs',
-      closes.size,
+      Number(!!closed),
       'exit',
       status,
       'elapsed ms',
@@ -97,10 +110,7 @@ with open(sys.argv[1], 'r+') as f:
       { initial: [409], retry: [200, 409, 200], busy: [200, 503] }[scenario],
     )
     assert.equal(beats.size, 1)
-    assert.deepEqual(
-      [...beats].map((id) => closes.has(id)),
-      [true],
-    )
+    assert.ok(beats.has(closed))
     assert.equal(status, 0)
     assert(ms >= 29800 && ms < 35500)
   } finally {
