@@ -359,7 +359,11 @@ pub fn patched(
         return Err(Error::ConcurrentWrite);
     }
     for (key, edit) in &patch.edits {
-        let hash = |v: &Value| canonical_hash(v, mutable);
+        // Updates merge the live toggles below. Deletion has no surviving
+        // object, so its journal must match even mutable fields. A changed
+        // or removed toggle requires a fresh plan and inverse.
+        let ignored = if edit.new.is_some() { mutable } else { &[] };
+        let hash = |v: &Value| canonical_hash(v, ignored);
         if entries.get(key).map(hash) != edit.previous.as_ref().map(hash)
             || entries.keys().any(|name| {
                 name != key && name.eq_ignore_ascii_case(key) && !patch.edits.contains_key(name)

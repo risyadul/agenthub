@@ -193,6 +193,18 @@ impl HostPaths {
         Ok(target)
     }
 
+    /// A dangling link may become an alias on the first harness write.
+    /// Compare its missing suffix against the resolved destination using
+    /// the nearest existing directory's identity and lookup rules.
+    pub fn missing_harness_alias(
+        &self,
+        link_target: &Path,
+        destination: &Path,
+    ) -> Result<bool, Error> {
+        let missing = self.harness_destination(link_target)?;
+        permissions::overlaps(&missing, destination)
+    }
+
     /// Create a missing harness directory only at apply time. An existing
     /// harness home has its own permission policy and is left unchanged.
     pub fn create_harness_parent(&self, target: &Path) -> Result<(), Error> {

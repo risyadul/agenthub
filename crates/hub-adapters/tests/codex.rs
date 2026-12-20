@@ -132,3 +132,86 @@ fn r1_warn_002_cas_forgets_removed_toggle() {
         .unwrap();
     assert!(!String::from_utf8(updated).unwrap().contains("enabled"));
 }
+
+fn deletion_after_journal(previous: &str, toggle: &str) {
+    use hub_core::state::{Journal, Store};
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
+    let path = CodexAdapter.target_path(&paths).unwrap();
+    let store = Store::open(&paths).unwrap();
+    let base = "[mcp_servers.github]\ncommand = \"fixture\"\n";
+    let original = format!("{base}{previous}");
+    let entries = CodexAdapter
+        .read_entries(Some(original.as_bytes()))
+        .unwrap();
+    let owner = CodexAdapter
+        .plan(
+            path.clone(),
+            &entries,
+            &Default::default(),
+            entries.clone(),
+            &BTreeMap::from([("github".into(), Resolution::Takeover)]),
+        )
+        .unwrap()
+        .patch
+        .after;
+    let prepare = |raw: &str| {
+        let snapshot = Some(raw.as_bytes());
+        let entries = CodexAdapter.read_entries(snapshot).unwrap();
+        let mut patch = CodexAdapter
+            .plan(
+                path.clone(),
+                &entries,
+                &owner,
+                Entries::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .patch;
+        CodexAdapter.prepare_patch(snapshot, &mut patch).unwrap();
+        let journal = Journal::new(vec![patch]).unwrap();
+        store.record(&journal).unwrap();
+        store.journal(&journal.tx_id).unwrap().files.remove(0)
+    };
+    let first = prepare(&original);
+    let live = format!("{base}{toggle}");
+    assert!(matches!(
+        CodexAdapter.render_patch(Some(live.as_bytes()), &first),
+        Err(Error::ConcurrentWrite)
+    ));
+    let retry = prepare(&live);
+    let deleted = CodexAdapter
+        .render_patch(Some(live.as_bytes()), &retry)
+        .unwrap();
+    assert!(deleted.is_empty());
+    let inverse = CodexAdapter
+        .target(path, &Entries::new(), &retry.after)
+        .rollback(&retry)
+        .unwrap();
+    assert_eq!(
+        CodexAdapter
+            .render_patch(Some(&deleted), &inverse.patch)
+            .unwrap(),
+        live.as_bytes()
+    );
+}
+
+#[test]
+fn r2_block_002_toggle_changed_since_journal() {
+    deletion_after_journal("enabled = true\n", "enabled = false\n");
+}
+
+#[test]
+fn r2_block_002_toggle_removed_since_journal() {
+    deletion_after_journal("enabled = true\n", "");
+}
+
+#[test]
+fn r2_block_002_toggle_added_since_journal() {
+    deletion_after_journal("", "enabled = false\n");
+}

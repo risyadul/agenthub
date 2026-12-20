@@ -318,9 +318,7 @@ fn aliases_target(
                     .join(link)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(paths
-                    .harness_destination(&profile)
-                    .is_ok_and(|p| p == target));
+                return paths.missing_harness_alias(&profile, target);
             }
             Err(e) => return Err(e.into()),
         }
