@@ -33,6 +33,7 @@ fn vocabulary(file: &FilePatch, prior: &Entries) -> Result<Vec<String>, Error> {
     .into_iter()
     .map(String::from)
     .collect();
+    let mut nested = Vec::new();
     for id in file.edits.keys() {
         words.push(id.clone());
         let Some(entry) = prior.get(id) else { continue };
@@ -41,6 +42,20 @@ fn vocabulary(file: &FilePatch, prior: &Entries) -> Result<Vec<String>, Error> {
                 continue;
             }
             words.push(key.clone());
+            if let Some(map) = value.as_object().filter(|map| {
+                !map.is_empty()
+                    && map
+                        .values()
+                        .all(|v| v == hub_core::state::applied_snapshot::PLACEHOLDER)
+            }) {
+                for key in map.keys() {
+                    nested.extend([key.clone(), format!("\"{key}\""), format!("'{key}'")]);
+                }
+                nested.push(
+                    patch::encode(&Value::from(hub_core::state::applied_snapshot::PLACEHOLDER))?
+                        .to_string(),
+                );
+            }
             let values = value
                 .as_array()
                 .map_or(std::slice::from_ref(value), Vec::as_slice);
@@ -56,6 +71,10 @@ fn vocabulary(file: &FilePatch, prior: &Entries) -> Result<Vec<String>, Error> {
     }
     words.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     words.dedup();
+    // Keep all pre-import token indices stable for older rollback journals.
+    nested.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    nested.dedup();
+    words.extend(nested);
     Ok(words)
 }
 
@@ -80,7 +99,8 @@ fn describe(
             let (index, word) = words
                 .iter()
                 .enumerate()
-                .find(|(_, word)| !word.is_empty() && original.starts_with(word.as_str()))
+                .filter(|(_, word)| !word.is_empty() && original.starts_with(word.as_str()))
+                .max_by_key(|(_, word)| word.len())
                 .ok_or(Error::UnsupportedTargetShape)?;
             pieces.push(LayoutPiece::Token(index));
             original = &original[word.len()..];

@@ -154,9 +154,13 @@ impl HarnessAdapter for AntigravityAdapter {
         Ok(value)
     }
     fn render_patch(&self, raw: Option<&[u8]>, patch: &FilePatch) -> Result<Vec<u8>, Error> {
+        let mut strict = raw.map(<[u8]>::to_vec);
+        if let Some(bytes) = &mut strict {
+            strip_comments(bytes)?;
+        }
         json::render_patch(
             document(raw)?.0,
-            raw,
+            strict.as_deref(),
             patch,
             self.capabilities().app_mutable_subfields,
         )

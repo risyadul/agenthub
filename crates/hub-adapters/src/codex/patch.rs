@@ -217,7 +217,35 @@ pub(super) fn changes_at(
                 continue;
             }
             if !old.is_value() {
-                return Err(Error::UnsupportedTargetShape);
+                // A takeover may replace a native credential subtable with
+                // a helper. During inverse preparation, mask its leaf spans
+                // in situ so the layout vocabulary only sees placeholders.
+                let map = table(old)?;
+                let replay = patch.codex_layout.as_ref().is_some_and(|l| l.restoring)
+                    && map.iter().all(|(_, item)| {
+                        item.as_str() == Some(hub_core::state::applied_snapshot::PLACEHOLDER)
+                    });
+                if !matches!(key, "env" | "headers" | "http_headers")
+                    || (!replay && patch.edits[id].secret_refs.is_empty())
+                {
+                    return Err(Error::UnsupportedTargetShape);
+                }
+                for (name, field) in map.iter() {
+                    if !field.is_str() {
+                        return Err(Error::UnsupportedTargetShape);
+                    }
+                    let range = field.span().ok_or(Error::UnsupportedTargetShape)?;
+                    if let Some(next) = new {
+                        let replacement = next.get(name).ok_or(Error::UnsupportedTargetShape)?;
+                        changes.push((range, encode(replacement)?.to_string()));
+                    } else {
+                        remove(text, range, &mut changes);
+                    }
+                }
+                if new.is_none() && !map.is_dotted() {
+                    remove(text, span, &mut changes);
+                }
+                continue;
             }
             if let Some(array) = old.as_array() {
                 let args = new.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);

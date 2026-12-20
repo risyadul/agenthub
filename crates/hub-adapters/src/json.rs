@@ -227,6 +227,19 @@ pub fn render_patch(
     patch: &FilePatch,
     mutable: &[&str],
 ) -> Result<Vec<u8>, Error> {
+    // Import only takes over existing keys. Splice the validated value
+    // spans so even escape spelling and whitespace of unmanaged neighbors
+    // survive. Recompute against every fresh CAS snapshot.
+    if let Some(raw) = raw.filter(|_| {
+        !patch.edits.is_empty()
+            && patch
+                .edits
+                .values()
+                .all(|e| e.previous.is_some() && e.new.is_some())
+    }) {
+        let after = planner::patched(entries(&root)?, patch, mutable)?;
+        return replace_values(raw, patch, &after);
+    }
     edit_servers(&mut root, patch, mutable)?;
     let mut bytes = vec![];
     let formatter = PrettyFormatter::with_indent(indent(raw.unwrap_or_default()));
@@ -238,4 +251,32 @@ pub fn render_patch(
     // Removing a server can promote a reserved marker to first position.
     document(&bytes, false)?;
     Ok(bytes)
+}
+
+fn replace_values(raw: &[u8], patch: &FilePatch, after: &Entries) -> Result<Vec<u8>, Error> {
+    use std::collections::BTreeMap;
+    type Object<'a> = BTreeMap<String, &'a RawValue>;
+    let root: Object = serde_json::from_slice(raw).map_err(|_| Error::UnsupportedTargetShape)?;
+    let servers: Object =
+        serde_json::from_str(root.get("mcpServers").ok_or(Error::ConcurrentWrite)?.get())
+            .map_err(|_| Error::UnsupportedTargetShape)?;
+    let mut spans = vec![];
+    for key in patch.edits.keys() {
+        let body = servers.get(key).ok_or(Error::ConcurrentWrite)?.get();
+        let offset = body.as_ptr() as usize - raw.as_ptr() as usize;
+        spans.push((offset, offset + body.len(), key));
+    }
+    spans.sort_unstable();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (begin, end, key) in spans {
+        out.extend_from_slice(&raw[start..begin]);
+        serde_json::to_writer(&mut out, &after[key]).map_err(|_| Error::InvalidServer)?;
+        start = end;
+    }
+    out.extend_from_slice(&raw[start..]);
+    if entries(&document(&out, false)?)? != *after {
+        return Err(Error::VerificationFailed);
+    }
+    Ok(out)
 }
