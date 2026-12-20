@@ -79,7 +79,7 @@ impl Version {
         paths: &HostPaths,
         store: &Store<'_>,
         server: Option<&str>,
-        copy: bool,
+        skills: Option<&hub_core::skills::Change>,
         policy: Policy,
     ) -> Result<(), Error> {
         for (path, owner) in &store.ledger.targets {
@@ -92,9 +92,18 @@ impl Version {
             }
             self.file(path)?;
         }
-        if copy && !store.ledger.skills.empty() {
-            let change = hub_adapters::skills::detach(paths, &store.ledger.skills)?;
-            self.skills(&change.after)?;
+        if let Some(change) = skills {
+            // The frozen postimage contains the digest of each linked
+            // source to be copied. Hash the very change that will be journaled.
+            self.add(&serde_json::to_vec(change).map_err(|_| Error::InvalidState)?);
+            for path in change
+                .after
+                .codex_config
+                .iter()
+                .chain(&change.after.gemini_config)
+            {
+                self.file(path)?;
+            }
         }
         if policy == Policy::Plaintext {
             // Replacements of the private store invalidate prior consent.

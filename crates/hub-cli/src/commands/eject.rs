@@ -96,6 +96,7 @@ fn detach(
     let mut store = Store::open(paths)?;
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
+    let skills = prepare_skills(paths, &store, copy)?;
     execute(
         paths,
         store,
@@ -103,18 +104,29 @@ fn detach(
             server,
             policy,
             inherit,
-            copy,
+            skills,
             dry: false,
         },
         &mut Default::default(),
     )
 }
 
+pub(super) fn prepare_skills(
+    paths: &HostPaths,
+    store: &Store<'_>,
+    copy: bool,
+) -> Result<Option<hub_core::skills::Change>, Error> {
+    if !copy || store.ledger.skills.empty() {
+        return Ok(None);
+    }
+    hub_adapters::skills::detach(paths, &store.ledger.skills).map(Some)
+}
+
 pub(super) struct Options<'a> {
     pub server: Option<&'a str>,
     pub policy: Policy,
     pub inherit: bool,
-    pub copy: bool,
+    pub skills: Option<hub_core::skills::Change>,
     pub dry: bool,
 }
 
@@ -128,7 +140,7 @@ pub(super) fn execute(
         server,
         policy,
         inherit,
-        copy,
+        skills,
         dry,
     } = options;
     let mut snapshot = store.applied_snapshot()?;
@@ -264,9 +276,14 @@ pub(super) fn execute(
     if actions.is_empty() && server.is_some() {
         return Err(Error::NotSynced);
     }
-    let skills = if copy && !store.ledger.skills.empty() {
+    let skills = if let Some(change) = skills {
+        // All version probes have finished. Check the reviewed source
+        // digests before publishing any MCP or skill transaction.
+        if !dry {
+            hub_adapters::skills::verify_detach(paths, &change)?;
+        }
         let mut journal = Journal::new(vec![])?;
-        journal.skills = Some(hub_adapters::skills::detach(paths, &store.ledger.skills)?);
+        journal.skills = Some(change);
         journal.detached_skills = true;
         Some(journal.prepare()?)
     } else {

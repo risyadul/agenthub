@@ -322,6 +322,34 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
     change(old.clone(), after, None)
 }
 
+/// External editors do not hold the hub lock. A version probe can take long
+/// enough for a link or its contents to change after the revision check.
+/// Never replace the approved digest with a fresh one.
+pub fn verify_detach(paths: &HostPaths, change: &skills::Change) -> Result<(), Error> {
+    use skills::linker::Tier;
+    validate(paths, &change.before)?;
+    for (id, links) in &change.before.links {
+        let root = change.before.roots.get(id).ok_or(Error::InvalidState)?;
+        let after = change.after.links.get(id).ok_or(Error::InvalidState)?;
+        for (name, link) in links {
+            link.verify(&root.join(name))?;
+            if matches!(link.tier, Tier::ManagedCopy { .. }) {
+                continue;
+            }
+            let frozen = after.get(name).ok_or(Error::InvalidState)?;
+            let Tier::ManagedCopy { hash } = &frozen.tier else {
+                return Err(Error::InvalidState);
+            };
+            direct(&link.source)?;
+            if frozen.source != link.source || skills::tree_hash::tree_hash(&link.source)? != *hash
+            {
+                return Err(Error::ConcurrentWrite);
+            }
+        }
+    }
+    Ok(())
+}
+
 mod transaction;
 pub use transaction::{change, commit, recover};
 

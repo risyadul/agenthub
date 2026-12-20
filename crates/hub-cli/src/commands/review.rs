@@ -212,7 +212,8 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                     .transpose()?;
                 // Keep the complete ledger and applied snapshot in the
                 // revision, but only bind live files in the selected scope.
-                version.eject(paths, &store, server.as_deref(), copy, policy)?;
+                let skills = eject::prepare_skills(paths, &store, copy)?;
+                version.eject(paths, &store, server.as_deref(), skills.as_ref(), policy)?;
                 report.revision = version.finish(revision, dry)?;
                 let result = eject::execute(
                     paths,
@@ -220,7 +221,7 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                     eject::Options {
                         server: server.as_deref(),
                         policy,
-                        copy,
+                        skills,
                         // Matching env:// keys must remain inherited on
                         // Antigravity. Never read the dashboard environment.
                         inherit: policy == hub_core::eject::Policy::Plaintext,
