@@ -228,3 +228,6 @@ fn refuses_old_agy_and_redirects_into_protected_storage() {
     }
     assert!(!f.paths.data_dir().join("backups").exists());
 }
+
+#[path = "antigravity/review.rs"]
+mod review;
