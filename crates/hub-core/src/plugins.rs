@@ -1,8 +1,9 @@
 //! Read-only plugin inventory. Never run a plugin or expand environment
 //! variables to compare endpoints. Names, credentials and timeouts are not keys.
 use crate::{state::HarnessId, Error, HostPaths};
+use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, sync::LazyLock};
 use toml_edit::DocumentMut;
 mod files;
 use files::Files;
@@ -14,7 +15,10 @@ enum Endpoint {
     Stdio(String, Vec<String>),
 }
 
-pub(crate) fn http(url: &str) -> Option<String> {
+fn http(url: &str) -> Option<String> {
+    static USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?:[A-Za-z0-9._~!$&'()*+,;=:-]|%[0-9A-Fa-f]{2})*@\z").unwrap()
+    });
     // Avoid URL serializers that collapse dot segments or rewrite escapes.
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
@@ -25,13 +29,18 @@ pub(crate) fn http(url: &str) -> Option<String> {
     };
     let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let (user, host) = authority.split_at(authority.rfind('@').map_or(0, |n| n + 1));
+    // Validate the entire host and optional port before stripping anything.
+    // Reuse the managed endpoint grammar only for this part, preserving the
+    // plugin's userinfo, path, and query verbatim.
+    if (!user.is_empty() && !USERINFO.is_match(user))
+        || !crate::redact::public_endpoint(&format!("{scheme}://{host}"))
+    {
+        return None;
+    }
     let host = host
         .strip_suffix(default)
         .unwrap_or(host)
         .to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
     let (path, query) = suffix.split_at(suffix.find(['?', '#']).unwrap_or(suffix.len()));
     let path = path.strip_suffix('/').unwrap_or(path);
     Some(format!("{scheme}://{user}{host}{path}{query}"))
@@ -370,6 +379,40 @@ mod tests {
         ] {
             assert_ne!(base, http(&format!("https://{other}")));
         }
+    }
+
+    #[test]
+    fn r2_block_004_validate_authority_before_folding_ports() {
+        for authority in [
+            "example.invalid:8443:443",
+            "example.invalid:",
+            "example.invalid:+443",
+            "example.invalid:65536",
+            "example.invalid:port",
+            "example.invalid:443:443",
+            "[::1]:8443:443",
+            "[::1]:",
+            "[::1]extra",
+            "[:::1]",
+            "::1",
+            "[::1",
+            "one@two@example.invalid",
+            "bad%zz@example.invalid",
+            "name@:443",
+        ] {
+            assert!(
+                http(&format!("https://{authority}/tools")).is_none(),
+                "{authority}"
+            );
+        }
+        assert_eq!(
+            http("HTTPS://Team%40A@[2001:DB8::1]:443/Tools/?q=A%2F:443"),
+            Some("https://Team%40A@[2001:db8::1]/Tools?q=A%2F:443".into())
+        );
+        assert_eq!(
+            http("https://EXAMPLE.invalid:8443/tools/"),
+            Some("https://example.invalid:8443/tools".into())
+        );
     }
 
     #[test]

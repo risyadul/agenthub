@@ -15,7 +15,12 @@ fn path(value: &str) -> bool {
 /// A stale command must never receive the credentials of a replacement
 /// endpoint, even when its ID and installation directory are unchanged.
 pub fn binding(harness: HarnessId, id: &str, url: &str) -> Result<String, Error> {
-    let url = crate::plugins::http(url).ok_or(Error::InvalidServer)?;
+    // Plugin deduplication folds a trailing slash, but the server can
+    // authorize those routes independently. Hash the exact validated URL.
+    validate_id(id)?;
+    if !crate::redact::public_endpoint(url) {
+        return Err(Error::InvalidServer);
+    }
     let key = format!("{}\0{id}\0{url}", harness.name());
     Ok(format!("{:x}", Sha256::digest(key.as_bytes())))
 }
