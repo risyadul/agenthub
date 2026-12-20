@@ -187,29 +187,69 @@ pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
     Ok(())
 }
 
-// macOS ACL entries can grant access independently of mode bits. Refuse
-// extended ACLs on private objects rather than guessing at effective access.
+// macOS ACLs are separate from xattrs. Serialize an OS-owned ACL so
+// applying a snapshot never consults a subsequently modified source handle.
 #[cfg(target_os = "macos")]
-fn reject_extended_acl(file: &File) -> Result<(), Error> {
-    unsafe extern "C" {
-        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
-        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
-    }
-    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
-    // SAFETY: borrow a live fd; release the returned ACL exactly once.
+unsafe extern "C" {
+    fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, kind: libc::c_int) -> libc::c_int;
+    fn acl_size(acl: *mut libc::c_void) -> isize;
+    fn acl_copy_ext(buf: *mut libc::c_void, acl: *mut libc::c_void, len: isize) -> isize;
+    fn acl_copy_int(buf: *const libc::c_void) -> *mut libc::c_void;
+    fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+}
+#[cfg(target_os = "macos")]
+const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+
+#[cfg(target_os = "macos")]
+fn acl_bytes(file: &File) -> Result<Option<Vec<u8>>, Error> {
+    // SAFETY: the live fd is borrowed. The OS supplies the exact buffer
+    // size, and every non-null ACL is freed once after the copy.
     unsafe {
         let acl = acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED);
-        if !acl.is_null() {
-            acl_free(acl);
+        if acl.is_null() {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENOENT) {
+                Ok(None)
+            } else {
+                Err(e.into())
+            };
+        }
+        let len = acl_size(acl);
+        let mut bytes = vec![0u8; len.max(0) as usize];
+        let ok = len > 0 && acl_copy_ext(bytes.as_mut_ptr().cast(), acl, len) == len;
+        acl_free(acl);
+        if !ok {
+            return Err(Error::InsecurePermissions);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_acl(file: &File, bytes: &[u8]) -> Result<(), Error> {
+    // SAFETY: only called with the complete unmodified acl_copy_ext result
+    // held by Access. The fd and storage outlive both ACL operations.
+    unsafe {
+        let acl = acl_copy_int(bytes.as_ptr().cast());
+        if acl.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let result = acl_set_fd_np(file.as_raw_fd(), acl, ACL_TYPE_EXTENDED);
+        acl_free(acl);
+        if result != 0 {
             return Err(Error::InsecurePermissions);
         }
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ENOENT) {
-        Ok(())
-    } else {
-        Err(error.into())
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(file: &File) -> Result<(), Error> {
+    if acl_bytes(file)?.is_some() {
+        return Err(Error::InsecurePermissions);
     }
+    Ok(())
 }
 
 pub(crate) fn restrict(file: &File) -> Result<(), Error> {
@@ -231,47 +271,79 @@ pub(crate) fn open_target(path: &Path, _restricted: bool) -> Result<File, Error>
     Ok(file)
 }
 
-pub(crate) fn new_temp(path: &Path) -> Result<File, Error> {
-    use std::os::unix::fs::OpenOptionsExt;
-    Ok(File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?)
+mod parent;
+pub(crate) use parent::{FileId, Parent};
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Access {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    attrs: std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    acl: Option<Vec<u8>>,
 }
 
-pub(crate) fn preserve(source: &File, temp: &File) -> Result<(), Error> {
-    use xattr::FileExt;
-    // A Linux default directory ACL may create named grants that are
-    // initially masked by 0600 but would take effect after restoring mode.
-    #[cfg(target_os = "linux")]
-    if temp.get_xattr("system.posix_acl_access")?.is_some() {
-        temp.remove_xattr("system.posix_acl_access")?;
+impl Access {
+    pub(crate) fn snapshot(file: &File) -> Result<Self, Error> {
+        use xattr::FileExt;
+        let meta = file.metadata()?;
+        let mut attrs = std::collections::BTreeMap::new();
+        for key in file.list_xattr()? {
+            let value = file.get_xattr(&key)?.ok_or(Error::ConcurrentWrite)?;
+            attrs.insert(key, value);
+        }
+        Ok(Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+            attrs,
+            #[cfg(target_os = "macos")]
+            acl: acl_bytes(file)?,
+        })
     }
-    for key in source.list_xattr()? {
-        let value = source.get_xattr(&key)?.ok_or(Error::ConcurrentWrite)?;
-        temp.set_xattr(key, &value)?;
+
+    pub(crate) fn apply(&self, temp: &File) -> Result<(), Error> {
+        use std::os::unix::fs::PermissionsExt;
+        use xattr::FileExt;
+        let meta = temp.metadata()?;
+        // Fail closed before granting access via ACL or mode to another group.
+        if self.uid != meta.uid() || self.gid != meta.gid() {
+            return Err(Error::InsecurePermissions);
+        }
+        #[cfg(target_os = "linux")]
+        if temp.get_xattr("system.posix_acl_access")?.is_some() {
+            temp.remove_xattr("system.posix_acl_access")?;
+        }
+        for (key, value) in &self.attrs {
+            temp.set_xattr(key, value)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(bytes) = &self.acl {
+            restore_acl(temp, bytes)?
+        }
+        temp.set_permissions(std::fs::Permissions::from_mode(self.mode))?;
+        if &Self::snapshot(temp)? != self {
+            return Err(Error::InsecurePermissions);
+        }
+        Ok(())
     }
-    #[cfg(target_os = "macos")]
-    // SAFETY: both descriptors are live; copy only the ACL, never file bytes.
-    if unsafe {
-        libc::fcopyfile(
-            source.as_raw_fd(),
-            temp.as_raw_fd(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    let meta = source.metadata()?;
-    temp.set_permissions(meta.permissions())?;
-    if temp.metadata()?.mode() & 0o7777 != meta.mode() & 0o7777 {
-        return Err(Error::InsecurePermissions);
-    }
-    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn r1_block_005_reject_group_mismatch_before_widening() {
+    let dir = crate::private_tempdir();
+    let temp = File::create(dir.path().join("temp")).unwrap();
+    restrict(&temp).unwrap();
+    let mut access = Access::snapshot(&temp).unwrap();
+    access.gid = access.gid.wrapping_add(1);
+    access.mode = 0o640;
+    assert!(matches!(
+        access.apply(&temp),
+        Err(Error::InsecurePermissions)
+    ));
+    verify_private(&temp).unwrap();
 }
 
 pub(crate) fn dead(pid: u32) -> bool {

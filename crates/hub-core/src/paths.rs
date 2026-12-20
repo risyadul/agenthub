@@ -214,6 +214,37 @@ impl HostPaths {
         Ok(file)
     }
 
+    /// Runtime writes must name a distinct entry. Harness link resolution
+    /// is deliberately not available for data files.
+    pub(crate) fn runtime_destination(&self, relative: &Path) -> Result<PathBuf, Error> {
+        let path = self.destination(relative)?;
+        if path != self.data.join(relative)
+            || relative
+                .file_name()
+                .is_none_or(|n| n.eq_ignore_ascii_case("process.lock"))
+        {
+            return Err(Error::InvalidDestination);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Err(Error::InvalidDestination),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn reject_lock_alias(&self, file: &fs::File) -> Result<(), Error> {
+        use permissions::platform::{file_identity, open_target};
+        match open_target(&self.data.join("process.lock"), false) {
+            Ok(lock) if file_identity(&lock)? == file_identity(file)? => {
+                Err(Error::InvalidDestination)
+            }
+            Ok(_) => Ok(()),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Validate before creating a lock, temporary file or final file. Before
     /// replacement, resolve again and require the same returned path.
     pub fn destination(&self, relative: &Path) -> Result<PathBuf, Error> {

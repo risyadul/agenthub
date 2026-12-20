@@ -67,6 +67,9 @@ fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 
 pub(crate) fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
     let data = info(file)?;
+    if data.nFileIndexHigh == 0 && data.nFileIndexLow == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     Ok((
         data.dwVolumeSerialNumber,
         data.nFileIndexHigh,
@@ -115,6 +118,7 @@ enum Request {
     Directory,
     Lock,
     Temp,
+    Remove,
 }
 
 // Use a single relative NT name. Opening never follows a reparse point,
@@ -157,6 +161,11 @@ fn relative(
             FILE_OPEN_IF,
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
             GENERIC_READ | GENERIC_WRITE,
+        ),
+        Request::Remove => (
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
+            DELETE,
         ),
         Request::Temp => (
             FILE_CREATE,
@@ -305,7 +314,7 @@ pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
     verify(&file, Kind::File)
 }
 
-fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
+pub(crate) fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
     const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
     // SAFETY: request the size first, then read into an aligned buffer
@@ -494,13 +503,8 @@ pub(crate) fn lock_file(parent: &File) -> Result<File, Error> {
     Ok(file)
 }
 
-pub(crate) fn new_temp(path: &Path) -> Result<File, Error> {
-    let parent = open(path.parent().ok_or(Error::InvalidDestination)?)?;
-    let name = path.file_name().ok_or(Error::InvalidDestination)?;
-    with_descriptor(0, |sd, _| {
-        relative(&parent, name, Request::Temp, Some(sd), || Ok(Vec::new()))
-    })
-}
+mod parent;
+pub(crate) use parent::{FileId, Parent};
 
 pub(crate) fn open_target(path: &Path, restricted: bool) -> Result<File, Error> {
     let file = OpenOptions::new()

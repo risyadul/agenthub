@@ -1,11 +1,13 @@
 //! Optimistic read/patch/replace for files shared with other applications.
-//! The last hash check and rename are separate syscalls. Cooperating Hub
+//! For an existing file the final entry check and rename are separate syscalls.
+//! A non-cooperating writer can still race in that interval. Cooperating Hub
 //! writers must also hold ProcessLock. Verification reports a lost write
 //! without replaying an edit that may already have taken effect.
 use crate::{permissions::platform, Error, HostPaths};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -45,7 +47,7 @@ impl CasFileWriter {
         };
         self.apply(
             || crate::paths::resolved(&absolute, None),
-            |_| Ok(()),
+            None,
             patch,
             || {},
         )
@@ -60,16 +62,8 @@ impl CasFileWriter {
     ) -> Result<(), Error> {
         paths.create_data_dir()?;
         Self::new(PermissionMode::EnforceRestricted).apply(
-            || paths.destination(relative),
-            |temp| {
-                let name = temp
-                    .strip_prefix(paths.data_dir())
-                    .map_err(|_| Error::InvalidDestination)?;
-                if paths.destination(name)? != temp {
-                    return Err(Error::PathChanged);
-                }
-                Ok(())
-            },
+            || paths.runtime_destination(relative),
+            Some(paths),
             patch,
             || {},
         )
@@ -78,33 +72,48 @@ impl CasFileWriter {
     fn apply(
         &self,
         resolve: impl Fn() -> Result<PathBuf, Error>,
-        check_temp: impl Fn(&Path) -> Result<(), Error>,
+        runtime: Option<&HostPaths>,
         mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
         after_replace: impl FnOnce(),
     ) -> Result<(), Error> {
         let path = resolve()?;
-        let parent = path.parent().ok_or(Error::InvalidDestination)?;
+        let directory = path.parent().ok_or(Error::InvalidDestination)?;
+        let name = path.file_name().ok_or(Error::InvalidDestination)?;
+        let parent = platform::Parent::pin(directory)?;
         let restricted = self.mode == PermissionMode::EnforceRestricted;
-        for _ in 0..=RETRIES {
+        let recheck = || {
             if resolve()? != path {
                 return Err(Error::PathChanged);
             }
-            let original = open(&path, restricted)?;
+            parent.verify(directory)
+        };
+        for _ in 0..=RETRIES {
+            recheck()?;
+            let original = open(&parent, name, restricted)?;
             if let Some(file) = &original {
+                if let Some(paths) = runtime {
+                    paths.reject_lock_alias(file)?;
+                }
                 if restricted {
                     platform::restrict(file)?;
                 }
             }
+            #[cfg(unix)]
+            let access = match original
+                .as_ref()
+                .filter(|_| !restricted)
+                .map(platform::Access::snapshot)
+                .transpose()
+            {
+                Err(Error::ConcurrentWrite) => continue,
+                result => result?,
+            };
             let bytes = original.as_ref().map(read).transpose()?;
             let expected = bytes.as_deref().map(Sha256::digest);
             let output = patch(bytes.as_deref())?;
-            if resolve()? != path {
-                return Err(Error::PathChanged);
-            }
+            recheck()?;
             if restricted {
-                // The patch may have taken a long time. Recheck the actual
-                // destination before allowing plaintext into a temporary file.
-                let current = open(&path, false)?;
+                let current = open(&parent, name, false)?;
                 if !same_snapshot(&original, &current)? {
                     continue;
                 }
@@ -114,43 +123,39 @@ impl CasFileWriter {
             }
             let random =
                 getrandom::u64().map_err(|_| io::Error::other("cannot generate temporary name"))?;
-            let temp_path = parent.join(format!("{PREFIX}{}-{random:016x}", std::process::id()));
-            check_temp(&temp_path)?;
-            // Declare cleanup first so Windows closes the handle before unlink.
-            let mut temp = Temp(None);
-            let mut file = platform::new_temp(&temp_path)?;
-            temp.0 = Some(temp_path.clone());
-            platform::verify_private(&file)?;
-            file.write_all(&output)?;
-            #[cfg(unix)]
-            if let Some(source) = &original {
-                if !restricted {
-                    platform::preserve(source, &file)?
-                }
-            }
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let meta = fs::symlink_metadata(&temp_path)?;
-                if (meta.dev(), meta.ino()) != platform::identity(&file)? {
+            let sibling = OsString::from(format!("{PREFIX}{}-{random:016x}", std::process::id()));
+            if let Some(paths) = runtime {
+                let temp = directory.join(&sibling);
+                let relative = temp
+                    .strip_prefix(paths.data_dir())
+                    .map_err(|_| Error::InvalidDestination)?;
+                if paths.runtime_destination(relative)? != temp {
                     return Err(Error::PathChanged);
                 }
             }
-
-            check_temp(&temp_path)?;
-            if resolve()? != path {
-                return Err(Error::PathChanged);
+            // The guard outlives the writable handle, including on error.
+            let mut temp;
+            let mut file = parent.new_temp(&sibling)?;
+            temp = Temp {
+                parent: &parent,
+                name: &sibling,
+                id: platform::file_identity(&file)?,
+                armed: true,
+            };
+            platform::verify_private(&file)?;
+            file.write_all(&output)?;
+            #[cfg(unix)]
+            if let Some(snapshot) = &access {
+                snapshot.apply(&file)?;
             }
-            let current = open(&path, false)?;
+            file.sync_all()?;
+
+            let current = open(&parent, name, false)?;
             if !same_snapshot(&original, &current)? {
                 continue;
             }
-            if let Some(file) = &current {
-                if restricted {
-                    platform::verify_private(file)?
-                }
-            }
+            #[cfg(test)]
+            tests::during_hash();
             if current
                 .as_ref()
                 .map(read)
@@ -161,27 +166,61 @@ impl CasFileWriter {
             {
                 continue;
             }
-            drop(current);
-            drop(file);
-            #[cfg(windows)]
-            if original.is_some() && !restricted {
-                platform::replace_existing(&path, &temp_path)?;
-            } else {
-                // Do not merge any old ACL back onto a restricted replacement.
-                fs::rename(&temp_path, &path)?;
+
+            // A hash of an open descriptor says nothing about whether the
+            // live directory entry still selects that descriptor.
+            recheck()?;
+            if restricted || original.is_none() {
+                platform::verify_private(&file)?;
             }
-            #[cfg(unix)]
-            fs::rename(&temp_path, &path)?;
-            temp.0 = None;
-            after_replace();
-            if resolve()? != path {
+            if let Some(live) = &current {
+                if restricted {
+                    platform::verify_private(live)?;
+                }
+                #[cfg(unix)]
+                if let Some(snapshot) = &access {
+                    if platform::Access::snapshot(&file)? != *snapshot {
+                        return Err(Error::InsecurePermissions);
+                    }
+                    match platform::Access::snapshot(live) {
+                        Err(Error::ConcurrentWrite) => continue,
+                        Ok(now) if now != *snapshot => continue,
+                        result => {
+                            result?;
+                        }
+                    }
+                }
+                if !parent.matches(name, platform::file_identity(live)?)? {
+                    continue;
+                }
+            }
+            if !parent.matches(&sibling, temp.id)? {
                 return Err(Error::PathChanged);
             }
-            let installed = open(&path, false)?.ok_or(Error::VerificationFailed)?;
-            if restricted || original.is_none() {
-                platform::verify_private(&installed)?
+            drop(current);
+            drop(file);
+            match parent.install(&sibling, name, original.is_some(), restricted) {
+                Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
+                    continue
+                }
+                result => result?,
             }
-            return if read(&installed)? == output {
+            temp.armed = false;
+            after_replace();
+            recheck()?;
+            let installed = open(&parent, name, false)?.ok_or(Error::VerificationFailed)?;
+            if restricted || original.is_none() {
+                platform::verify_private(&installed)?;
+            }
+            #[cfg(unix)]
+            if let Some(snapshot) = access {
+                if platform::Access::snapshot(&installed)? != snapshot {
+                    return Err(Error::VerificationFailed);
+                }
+            }
+            return if read(&installed)? == output
+                && parent.matches(name, platform::file_identity(&installed)?)?
+            {
                 Ok(())
             } else {
                 Err(Error::VerificationFailed)
@@ -191,7 +230,6 @@ impl CasFileWriter {
     }
 }
 
-// A replacement inode can have the same contents but different permissions.
 fn same_snapshot(original: &Option<File>, current: &Option<File>) -> Result<bool, Error> {
     match (original, current) {
         (Some(a), Some(b)) => Ok(platform::file_identity(a)? == platform::file_identity(b)?),
@@ -200,8 +238,8 @@ fn same_snapshot(original: &Option<File>, current: &Option<File>) -> Result<bool
     }
 }
 
-fn open(path: &Path, restricted: bool) -> Result<Option<File>, Error> {
-    match platform::open_target(path, restricted) {
+fn open(parent: &platform::Parent, name: &OsStr, restricted: bool) -> Result<Option<File>, Error> {
+    match parent.target(name, restricted) {
         Ok(file) => Ok(Some(file)),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -214,53 +252,58 @@ fn read(mut file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct Temp(Option<PathBuf>);
-impl Drop for Temp {
+struct Temp<'a> {
+    parent: &'a platform::Parent,
+    name: &'a OsStr,
+    id: platform::FileId,
+    armed: bool,
+}
+impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
+        if self.armed {
+            let _ = self.parent.remove(self.name, self.id);
         }
     }
 }
 
-/// Called explicitly by sync/doctor. Unknown PID status counts as live.
+fn writer_pid(name: &OsStr) -> Option<u32> {
+    let (pid, random) = name.to_str()?.strip_prefix(PREFIX)?.split_once('-')?;
+    let value = pid.parse::<u32>().ok()?;
+    (value > 0
+        && pid == value.to_string()
+        && random.len() == 16
+        && random.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')))
+    .then_some(value)
+}
+
+/// Sweep only canonical, trusted directories. Unknown PID status counts as live.
 pub fn sweep_stale(directory: &Path) -> io::Result<usize> {
-    if !fs::symlink_metadata(directory)?.is_dir() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    sweep(directory, || {}).map_err(io::Error::other)
+}
+
+fn sweep(directory: &Path, before_remove: impl Fn()) -> Result<usize, Error> {
+    let parent = platform::Parent::pin(directory)?;
     let mut removed = 0;
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((pid, random)) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix(PREFIX))
-            .and_then(|s| s.split_once('-'))
-        else {
+    for name in parent.names()? {
+        let Some(pid) = writer_pid(&name) else {
             continue;
         };
-        let Ok(pid) = pid.parse::<u32>() else {
+        // Skip links, non-files and active Windows handles. Only the handle
+        // obtained here supplies metadata for the age and identity checks.
+        let Ok(file) = parent.target(&name, false) else {
             continue;
         };
-        if pid == 0 || random.is_empty() || !random.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            continue;
-        }
-        let meta = match fs::symlink_metadata(entry.path()) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            other => other?,
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let old = meta
+        let old = file
+            .metadata()?
             .modified()?
             .elapsed()
             .is_ok_and(|age| age > Duration::from_secs(3600));
         if old || platform::dead(pid) {
-            match fs::remove_file(entry.path()) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+            let id = platform::file_identity(&file)?;
+            before_remove();
+            parent.verify(directory)?;
+            if parent.remove(&name, id)? {
+                removed += 1
             }
         }
     }

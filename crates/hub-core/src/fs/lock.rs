@@ -90,4 +90,33 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn cross_process_contention() {
+        const FIXTURE: &str = "AGENTHUB_LOCK_TEST_FIXTURE";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let paths =
+                HostPaths::resolve(&HostEnv::isolated(std::path::Path::new(&path))).unwrap();
+            assert!(matches!(
+                ProcessLock::try_lock(&paths),
+                Err(Error::LockBusy)
+            ));
+            return;
+        }
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
+        let guard = ProcessLock::lock(&paths).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fs::lock::tests::cross_process_contention"])
+            .env(FIXTURE, temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        drop(guard);
+        ProcessLock::try_lock(&paths).unwrap();
+    }
 }
