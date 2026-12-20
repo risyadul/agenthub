@@ -625,6 +625,8 @@ async fn r2_block_004_assignment_boundaries_across_preview_post_and_inventory() 
     for (arg, allowed) in [
         ("--abc2_defghijkl_mnopqs=", false),
         ("--abc2_defghijkl_mnopqs==", false),
+        ("--diagnostic_output_directory=-pfixture", false),
+        ("--diagnostic_threshold_offset=--token", false),
         (
             "--diagnostic_output_directory=abcd_EFGH_12345678901234",
             false,

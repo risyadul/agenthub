@@ -343,6 +343,8 @@ fn r2_block_004_assignment_values_are_checked_independently() {
         "--abc2_defghijkl_mnopqs=",
         "--abc2_defghijkl_mnopqs==",
         "--diagnostic_output_directory=abcd_EFGH_12345678901234",
+        "--diagnostic_output_directory=-pfixture",
+        "--diagnostic_threshold_offset=--token",
     ] {
         assert!(!safe_inline(arg, true));
         assert!(text(arg) != arg);

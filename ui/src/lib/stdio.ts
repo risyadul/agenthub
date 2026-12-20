@@ -1,7 +1,7 @@
 export const identifier = /^[a-zA-Z0-9_-]{1,64}$/
 
-export function sensitiveArgument(text: string) {
-  if (
+function credential(text: string) {
+  return (
     /^-H|^-[pu]|^--[^=]*(key|token|secret|pass|auth|header|credential|cookie|bearer|pwd|signature)/i.test(
       text,
     ) ||
@@ -9,10 +9,13 @@ export function sensitiveArgument(text: string) {
       text,
     )
   )
-    return true
+}
+
+export function sensitiveArgument(text: string) {
   // Only strip a long-option name when a real value follows. The final
   // one or two '=' characters may belong to a padded positional token.
   const assignment = /^--[a-z][a-z0-9_-]*=([^=].*)$/i.exec(text)
+  if (credential(text) || (assignment && credential(assignment[1]))) return true
   const value = assignment?.[1] ?? text
   return (
     text !== '--http2-max-session-memory' &&

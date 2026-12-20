@@ -47,6 +47,8 @@ test('R2 BLOCK-004 permits path and negative values and rejects opaque values an
     '--abc2_defghijkl_mnopqs=',
     '--abc2_defghijkl_mnopqs==',
     '--diagnostic_output_directory=abcd_EFGH_12345678901234',
+    '--diagnostic_output_directory=-pfixture',
+    '--diagnostic_threshold_offset=--token',
   ])
     assert.ok(sensitiveArgument(arg))
 })
