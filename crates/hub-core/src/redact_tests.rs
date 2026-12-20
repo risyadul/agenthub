@@ -336,3 +336,25 @@ fn r1_block_004_long_option_separator_needs_a_value() {
     assert!(super::safe_inline(assigned, true));
     assert_eq!(text(assigned), assigned);
 }
+
+#[test]
+fn r2_block_004_assignment_values_are_checked_independently() {
+    for arg in [
+        "--abc2_defghijkl_mnopqs=",
+        "--abc2_defghijkl_mnopqs==",
+        "--diagnostic_output_directory=abcd_EFGH_12345678901234",
+    ] {
+        assert!(!safe_inline(arg, true));
+        assert!(text(arg) != arg);
+        assert!(!json(&json!({"args":[arg]})).to_string().contains(arg));
+    }
+    for arg in [
+        "--max_old_space_size=4096",
+        "--diagnostic_output_directory=/tmp",
+        "--diagnostic_threshold_offset=-1",
+    ] {
+        assert!(safe_inline(arg, true));
+        assert_eq!(text(arg), arg);
+        assert_eq!(json(&json!({"args":[arg]})), json!({"args":[arg]}));
+    }
+}

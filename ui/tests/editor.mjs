@@ -9,6 +9,7 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
+  readdirSync,
   symlinkSync,
   existsSync,
   lstatSync,
@@ -60,11 +61,11 @@ async function fixture(run) {
       await button('Connect').click()
       await page.locator('nav button').filter({ hasText: view }).click()
     }
-    const api = async (route, body) =>
+    const api = async (route, body, method = body ? 'POST' : 'GET') =>
       page.evaluate(
-        async ({ route, body }) => {
+        async ({ route, body, method }) => {
           const res = await fetch('/api/v1/' + route, {
-            method: body ? 'POST' : 'GET',
+            method,
             headers: {
               Authorization: 'Bearer ' + sessionStorage.getItem('agenthub.session'),
               'Content-Type': 'application/json',
@@ -74,7 +75,7 @@ async function fixture(run) {
           })
           return { status: res.status, body: res.ok ? await res.json() : null }
         },
-        { route, body },
+        { route, body, method },
       )
     await run({ open, cli, api, read, write, path, page, button })
   } finally {
@@ -226,25 +227,45 @@ scenario(
 scenario('WARN-002 delayed response locks draft switching', async (f) => {
   seed(f)
   await edit(f)
-  const gate = Promise.withResolvers()
-  const started = Promise.withResolvers()
+  const put = Promise.withResolvers()
+  const refresh = Promise.withResolvers()
+  const held = Promise.withResolvers()
+  const reloading = Promise.withResolvers()
   await f.page.route('**/api/v1/mcp', async (route) => {
     if (route.request().method() === 'PUT') {
-      started.resolve()
-      await gate.promise
+      held.resolve()
+      await put.promise
     }
     await route.continue()
   })
+  await f.page.route('**/api/v1/overview', async (route) => {
+    const response = await route.fetch()
+    reloading.resolve()
+    await refresh.promise
+    await route.fulfill({ response })
+  })
+  const locked = async () => {
+    assert.ok(await f.page.locator('.choice select').first().isDisabled())
+    assert.ok(await f.button('New server').isDisabled())
+    assert.ok(
+      await f.page
+        .getByLabel('Endpoint URL')
+        .evaluate((el) => el.disabled || !!el.closest('[inert]')),
+    )
+  }
   await f.button('Save changes').click()
-  await started.promise
-  const blocked =
-    (await f.page.locator('.choice select').first().isDisabled()) &&
-    (await f.button('New server').isDisabled())
-  gate.resolve()
+  try {
+    await held.promise
+    await locked()
+    put.resolve()
+    await reloading.promise
+    await locked()
+    assert.equal(await f.page.getByText('Server saved for the next sync.').count(), 0)
+  } finally {
+    put.resolve()
+    refresh.resolve()
+  }
   await f.page.getByText('Server saved for the next sync.').waitFor()
-  assert.ok(blocked)
-  // Wait for the overview refresh as well as the MCP response. A real
-  // click auto-waits for the control to be actionable after the save.
   await f.button('New server').click()
   assert.equal(await f.page.getByLabel('Server ID').inputValue(), '')
 })
@@ -330,6 +351,127 @@ scenario('BLOCK-005 chosen copy changed during version probe', async (f) => {
   const result = await f.api('adopt', await preview())
   assert.ok(result.status === 409 && !f.read(secrets) && !f.read(mcp) && !f.read(hub))
 })
+for (const editKind of ['retarget', 'rotate']) {
+  scenario(
+    'R2 BLOCK-006 two tabs preserve a newer ' + editKind + ' on URL-only save',
+    async (f) => {
+      f.write(hub, header + "enabled_harnesses=['claude','codex']\n")
+      f.write(
+        mcp,
+        header +
+          "[defaults]\nharnesses=['claude','codex'] # inherited\n[servers.demo]\nurl='https://a.invalid/mcp' # address\nsecret_headers={Authorization='secret://demo/API'}\n",
+      )
+      await f.open('MCP')
+      await f.page.locator('.choice select').first().selectOption('demo')
+      const second = await browser.newPage()
+      second.setDefaultTimeout(5000)
+      try {
+        const launch = f.cli('ui', '--no-open')
+        assert.equal(launch.status, 0)
+        const [url, line] = launch.stdout.split(/\r?\n/)
+        await second.goto(url)
+        await second.getByLabel('One-time code').fill(line.split(' ').at(-1))
+        await second.getByRole('button', { name: 'Connect', exact: true }).click()
+        await second.locator('nav button').filter({ hasText: 'MCP' }).click()
+        await second.locator('.choice select').first().selectOption('demo')
+        await second.getByLabel('Endpoint URL').fill('https://b.invalid/mcp')
+        if (editKind === 'retarget') await f.page.getByRole('checkbox', { name: /Codex/ }).click()
+        else await f.page.getByLabel('New value').fill(randomUUID())
+        await f.button('Save changes').click()
+        await f.page.getByText('Server saved for the next sync.').waitFor()
+        const saved = [f.read(mcp), f.read(hub), f.read(secrets)]
+        assert.ok(
+          editKind === 'retarget'
+            ? saved[0].includes('[servers.demo]') &&
+                saved[0].split('[servers.demo]')[1].includes('harnesses')
+            : !saved[0].includes('secret://demo/API'),
+        )
+        const response = second.waitForResponse(
+          (r) => r.url().endsWith('/mcp?preview') && r.request().method() === 'PUT',
+        )
+        await second.getByRole('button', { name: 'Save changes' }).click()
+        const checked = await response
+        await second
+          .getByText(/configuration changed|Server saved for the next sync/)
+          .first()
+          .waitFor()
+        assert.equal(checked.status(), 409)
+        assert.ok(saved.every((bytes, index) => bytes === f.read([mcp, hub, secrets][index])))
+        assert.deepEqual(Object.keys(checked.request().postDataJSON()).sort(), [
+          'id',
+          'revision',
+          'url',
+        ])
+      } finally {
+        await second.close()
+      }
+    },
+  )
+}
+
+for (const mode of ['rename', 'removed', 'exclude']) {
+  for (const cleanupOnly of [false, true]) {
+    scenario(
+      'R2 BLOCK-001 persisted ' + mode + (cleanupOnly ? ' cleanup only' : ' unrelated adoption'),
+      async (f) => {
+        f.write(hub, header + "enabled_harnesses=['claude']\n")
+        f.write(mcp, header + "[servers.demo]\ncommand='demo-tool'\n")
+        const native = { ready: { command: 'unrelated-tool' } }
+        if (mode !== 'removed') native.demo = { command: 'other-tool' }
+        f.write('.claude.json', JSON.stringify({ mcpServers: native }))
+        const choice =
+          mode === 'removed'
+            ? []
+            : ['--collision', 'demo=' + (mode === 'rename' ? 'rename:alternate' : 'exclude')]
+        assert.equal(f.cli('sync', ...choice).status, 0)
+        await f.open('Overview')
+        if (mode !== 'rename') {
+          const item = (await f.api('mcp')).body.servers[0]
+          assert.equal(
+            (await f.api('mcp', { id: item.id, revision: item.revision }, 'DELETE')).status,
+            200,
+          )
+        }
+        mkdirSync(f.path('.claude/skills'), { recursive: true, mode: 0o700 })
+        const link = f.path('.claude/skills/stale')
+        symlinkSync(f.path('missing'), link)
+        function snapshot() {
+          return readdirSync(f.path(''), { recursive: true })
+            .filter((n) => !n.startsWith('data/run'))
+            .sort()
+            .map((n) => {
+              const stat = lstatSync(f.path(n))
+              return [n, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]
+            })
+        }
+        const before = snapshot()
+        const { body, status } = await f.api('adopt')
+        assert.equal(status, 200)
+        assert.ok(JSON.stringify(snapshot()) === JSON.stringify(before))
+        assert.equal(body.servers.ready[0].status, 'adopt')
+        assert.equal(body.dangling.length, 1)
+        const priorNative = f.read('.claude.json')
+        const priorToml = f.read(mcp)
+        const applied = await f.api('adopt', {
+          confirmed: true,
+          preview_id: body.preview_id,
+          servers: cleanupOnly ? [] : ['ready'],
+          skills: [],
+          cleanup: cleanupOnly ? body.dangling : [],
+        })
+        assert.equal(applied.status, 200)
+        assert.deepEqual(Object.keys(body.servers), ['ready'])
+        if (cleanupOnly)
+          assert.ok(
+            !lstatSync(link, { throwIfNoEntry: false }) &&
+              f.read(mcp) === priorToml &&
+              f.read('.claude.json') === priorNative,
+          )
+        else assert.ok(lstatSync(link).isSymbolicLink() && f.read(mcp).includes('servers.ready'))
+      },
+    )
+  }
+}
 let failed = 0
 for (const { title, run } of cases) {
   try {

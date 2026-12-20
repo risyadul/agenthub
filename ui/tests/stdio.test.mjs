@@ -35,3 +35,18 @@ test('BLOCK-004 rejects single and double trailing padding on option-shaped toke
     assert.ok(sensitiveArgument(arg))
   assert.equal(sensitiveArgument('--max_old_space_size=4096'), false)
 })
+
+test('R2 BLOCK-004 permits path and negative values and rejects opaque values and padding', () => {
+  for (const arg of [
+    '--max_old_space_size=4096',
+    '--diagnostic_output_directory=/tmp',
+    '--diagnostic_threshold_offset=-1',
+  ])
+    assert.ok(!sensitiveArgument(arg))
+  for (const arg of [
+    '--abc2_defghijkl_mnopqs=',
+    '--abc2_defghijkl_mnopqs==',
+    '--diagnostic_output_directory=abcd_EFGH_12345678901234',
+  ])
+    assert.ok(sensitiveArgument(arg))
+})
