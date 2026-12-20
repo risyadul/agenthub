@@ -76,7 +76,7 @@ agenthub/
     │   └── feature_request.yml
     └── workflows/
         ├── ci.yml                         # macOS + Linux + Windows Beta + Playwright + gitleaks + pnpm audit
-        ├── nightly-harness-contract.yml   # Runs real claude, codex, and agy CLIs against generated configs
+        ├── nightly-harness-contract.yml   # Runs claude and codex against generated configs, plus agy if verified headless in CI
         └── release.yml                    # Reproducible UI + 6-target unsigned v0.1 Rust builds, SHA256SUMS, attestations, Homebrew tap (+ optional post-v0.1 signing hooks)
 ```
 
