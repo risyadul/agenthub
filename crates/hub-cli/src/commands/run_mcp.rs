@@ -40,10 +40,9 @@ pub(super) fn launch(spec: RuntimeSpec, values: Values) -> Result<u8, Error> {
     }
     #[cfg(windows)]
     {
-        let status = hub_core::win_job::supervise(&mut command)?;
-        Ok(status
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .unwrap_or(1))
+        // ExitCode::from(u8) would narrow a native DWORD. Supervise has
+        // already dropped the job and all process handles before returning.
+        let status = hub_core::win_job::supervise(command)?;
+        std::process::exit(status)
     }
 }
