@@ -90,11 +90,15 @@ fn sensitive_assignment(input: &str) -> bool {
     ASSIGNMENT.is_match(input)
 }
 
-// Admission examines the original scalar. A scoped npm argument can look
-// opaque as a whole, but both components must be ordinary package names.
-pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
+// The slash joins two independently checked npm names. The complete
+// argument can be long enough to trip the generic opaque-token rule.
+fn safe_package(input: &str) -> bool {
     static PACKAGE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$").unwrap());
+    PACKAGE.is_match(input) && !input[1..].split('/').any(sensitive_segment)
+}
+
+pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     if input.contains(['\r', '\n'])
         || MAP.is_match(input)
         || BEARER.is_match(input)
@@ -102,8 +106,8 @@ pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     {
         return false;
     }
-    if argument && PACKAGE.is_match(input) {
-        return !input[1..].split('/').any(sensitive_segment);
+    if argument && input.starts_with('@') && input.contains('/') {
+        return safe_package(input);
     }
     if input.split_ascii_whitespace().any(|part| {
         let part = part.trim_matches(['\'', '"']);
@@ -277,7 +281,13 @@ fn json_item(value: &mut Json, field: &str) {
             let mut args = Arguments::default();
             for v in array {
                 if let Json::String(s) = v {
-                    *s = args.structured(s)
+                    if field == "args" && s.starts_with('@') && s.contains('/') {
+                        if std::mem::take(&mut args.hide_next) || !safe_package(s) {
+                            *s = MASK.into();
+                        }
+                    } else {
+                        *s = args.structured(s)
+                    }
                 } else if std::mem::take(&mut args.hide_next) {
                     *v = MASK.into()
                 } else {
