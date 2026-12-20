@@ -384,7 +384,7 @@ impl Skills {
             if entry.kind != Kind::Link {
                 return Err(Error::SkillConflict);
             }
-            let dest = root.join(parent.read_link(leaf)?);
+            let dest = skills::canonical_direct(&root.join(parent.read_link(leaf)?))?;
             if self.broken.get(&(id, name.clone())) != Some(&(entry, dest.clone())) {
                 return Err(Error::SkillConflict);
             }
