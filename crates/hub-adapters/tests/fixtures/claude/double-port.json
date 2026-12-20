@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "other": {"url": "https://example.invalid/info"},
+    "blueberry": {"url": "https://example.invalid:8443:443/tools"}
+  }
+}

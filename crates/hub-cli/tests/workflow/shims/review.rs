@@ -40,7 +40,7 @@ fn invoke(f: &Fixture, mut command: Command, expected: Option<&str>, http: bool)
     }
 }
 
-fn change(f: &Fixture) {
+fn change(f: &Fixture, route: &str) {
     FileSecretStore::open(&f.paths)
         .unwrap()
         .set("secret://demo/two", SecretValue::new("meadow").unwrap())
@@ -48,7 +48,7 @@ fn change(f: &Fixture) {
     let path = f.paths.config_dir().join("mcp.toml");
     let next = fs::read_to_string(&path)
         .unwrap()
-        .replace("/tools", "/other")
+        .replace("/tools", route)
         .replace("demo/one", "demo/two");
     fs::write(path, next).unwrap();
     f.run(&["sync"], 0);
@@ -56,6 +56,15 @@ fn change(f: &Fixture) {
 
 #[test]
 fn block_001_header_binding_across_publication_and_rollback() {
+    check_publication("/other");
+}
+
+#[test]
+fn r2_block_001_slash_only_publication_and_rollback() {
+    check_publication("/tools/");
+}
+
+fn check_publication(route: &str) {
     let f = Fixture::new();
     let data = prepare(&f, false, "orchard");
     let snapshot = data.join("applied-mcp.json");
@@ -67,7 +76,7 @@ fn block_001_header_binding_across_publication_and_rollback() {
             .to_owned()
     };
     let a = helper();
-    change(&f);
+    change(&f, route);
     let b = helper();
     let after = fs::read(&snapshot).unwrap();
     // Model a landed native patch before the pending snapshot is published.
@@ -81,6 +90,22 @@ fn block_001_header_binding_across_publication_and_rollback() {
     assert_eq!(helper(), a);
     invoke(&f, shell(&b), None, true);
     invoke(&f, shell(&a), Some("orchard"), true);
+}
+
+#[test]
+fn r2_block_001_journal_rejects_slash_only_substitution() {
+    use hub_core::{state::Journal, Error};
+    let f = Fixture::new();
+    let data = prepare(&f, false, "orchard");
+    let tx = ledger(&f)["active"][0].as_str().unwrap().to_owned();
+    let file = data.join("backups").join(format!("{tx}.journal.json"));
+    let mut journal: Journal = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    journal.validate().unwrap();
+    let edit = journal.files[0].edits.get_mut("remote").unwrap();
+    let entry = edit.new.as_mut().unwrap();
+    assert_eq!(entry["url"], "https://example.invalid/tools");
+    entry["url"] = "https://example.invalid/tools/".into();
+    assert!(matches!(journal.validate(), Err(Error::UnsafeJournal)));
 }
 
 #[test]
@@ -102,7 +127,7 @@ fn block_002_switch_sole_harness_and_rollback_independently() {
         f.paths.config_dir().join("hub.toml"),
         "schema_version=1\nenabled_harnesses=['codex']",
     );
-    change(&f);
+    change(&f, "/other");
     let codex = CodexAdapter
         .read_entries(Some(
             &fs::read(f.home.path().join("custom/config.toml")).unwrap(),
@@ -173,7 +198,7 @@ fn inventory() -> Fixture {
     f
 }
 
-fn refuses(f: &Fixture) {
+fn refuses(f: &Fixture) -> String {
     let root = f.home.path();
     let paths = [
         f.target.clone(),
@@ -191,6 +216,36 @@ fn refuses(f: &Fixture) {
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains("blueberry"));
     assert!(read() == before);
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn r2_block_004_double_port_cannot_remove_a_managed_endpoint() {
+    let f = Fixture::new();
+    f.configure("url='https://example.invalid:8443/tools'");
+    all(&f);
+    f.run(&["sync"], 0);
+    assert_eq!(
+        f.document()["mcpServers"]["demo"]["url"],
+        "https://example.invalid:8443/tools"
+    );
+    write(f.home.path().join(".claude/settings.json"), SETTINGS);
+    write(
+        f.home.path().join(CACHE).join(".mcp.json"),
+        include_str!("../../../../hub-adapters/tests/fixtures/claude/double-port.json"),
+    );
+    let diagnostic = refuses(&f);
+    assert!(diagnostic.contains("UnsupportedTargetShape"));
+    assert!(!diagnostic.contains("example.invalid"));
+}
+
+#[test]
+fn r2_warn_005_help_explains_windows_native_arguments() {
+    let f = Fixture::new();
+    let help = f.run(&["run-mcp", "--help"], 0);
+    for word in ["Windows", ".cmd", ".bat", "node.exe", "separate argument"] {
+        assert!(help.contains(word), "missing help for {word}");
+    }
 }
 
 #[test]
@@ -388,7 +443,87 @@ mod windows {
         }
     }
 
+    #[test]
+    fn r2_warn_005_batch_only_path_and_explicit_names_are_refused() {
+        for extension in ["cmd", "bat"] {
+            let f = Fixture::new();
+            let wrapper = format!("orchard-run.{extension}");
+            write(
+                f.home.path().join("bin").join(&wrapper),
+                "@echo off\r\necho yes > launched\r\n",
+            );
+            for name in ["orchard-run", &wrapper] {
+                f.configure(&format!(
+                    "command='{name}'\nsecret_env={{FIRST='env://INPUT'}}"
+                ));
+                f.run(&["sync"], 0);
+                let result = f
+                    .command(&[
+                        "run-mcp",
+                        "demo",
+                        "--data-dir",
+                        f.paths.data_dir().to_str().unwrap(),
+                    ])
+                    .env("INPUT", "river")
+                    .output()
+                    .unwrap();
+                assert!(!result.status.success() && result.stdout.is_empty());
+                assert!(!f.home.path().join("launched").exists());
+                let diagnostic = String::from_utf8(result.stderr).unwrap();
+                assert!(
+                    diagnostic.contains("node.exe") && diagnostic.contains("separate argument")
+                );
+                assert!(!diagnostic.contains("river"));
+            }
+        }
+    }
+
+    #[test]
+    fn r2_warn_005_native_path_wins_and_receives_literal_argv() {
+        let f = Fixture::new();
+        let root = f.home.path();
+        write(
+            root.join("bin/fruit-run.cmd"),
+            "@echo off\r\necho yes > launched\r\n",
+        );
+        let native = root.join("native tools");
+        fs::create_dir(&native).unwrap();
+        fs::copy(
+            std::env::current_exe().unwrap(),
+            native.join("fruit-run.exe"),
+        )
+        .unwrap();
+        let literal = r#"script name & (test) | %INPUT% ! ^ < > "words"\"#;
+        f.configure(&format!(
+            r#"command='fruit-run'
+args=['--exact','shims::probe','--skip','{literal}']
+env={{IS_SHIM_PROBE='yes',TEST_ACTION='argv'}}
+secret_env={{FIRST='env://INPUT'}}"#
+        ));
+        f.run(&["sync"], 0);
+        let result = stdio(&f.document()["mcpServers"]["demo"])
+            .current_dir(root)
+            .env_clear()
+            .env("INPUT", "river")
+            .env(
+                "PATH",
+                std::env::join_paths([root.join("bin"), native]).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(!root.join("launched").exists());
+        let actual: Vec<String> =
+            serde_json::from_slice(&fs::read(root.join("arguments")).unwrap()).unwrap();
+        assert_eq!(actual, ["--exact", "shims::probe", "--skip", literal]);
+    }
+
     pub(crate) fn action(mode: &str) {
+        if mode == "argv" {
+            let args = std::env::args().skip(1).collect::<Vec<_>>();
+            fs::write("arguments", serde_json::to_vec(&args).unwrap()).unwrap();
+            return;
+        }
         if let Ok(code) = mode.parse::<i32>() {
             std::process::exit(code);
         }
