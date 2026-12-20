@@ -517,3 +517,178 @@ fn windows_harness_link_is_preserved() {
     assert!(link.is_symlink());
     assert_eq!(fs::read(target).unwrap(), b"new");
 }
+
+#[cfg(unix)]
+#[test]
+fn r2_block_003_harness_alias_cannot_replace_process_lock() {
+    use crate::fs::ProcessLock;
+    let dir = crate::private_tempdir();
+    let paths = HostPaths::resolve(&HostEnv::isolated(dir.path())).unwrap();
+    let held = ProcessLock::lock(&paths).unwrap();
+    let lock = paths.data_dir().join("process.lock");
+    let original = File::open(&lock).unwrap();
+    let alias = dir.path().join("mcp.json");
+    std::os::unix::fs::symlink(&lock, &alias).unwrap();
+    let mut calls = 0;
+    let result = CasFileWriter::default().update(&alias, |_| {
+        calls += 1;
+        Ok(b"canary".to_vec())
+    });
+    let unchanged = platform::file_identity(&original).unwrap()
+        == platform::file_identity(&File::open(&lock).unwrap()).unwrap();
+    let busy = matches!(ProcessLock::try_lock(&paths), Err(Error::LockBusy));
+    assert_eq!(
+        (
+            result.is_err(),
+            calls,
+            unchanged,
+            fs::metadata(&lock).unwrap().len(),
+            busy
+        ),
+        (true, 0, true, 0, true)
+    );
+    assert_eq!(fs::read_link(&alias).unwrap(), lock);
+    // Exercise the identity guard with no reserved spelling in the path.
+    let other = dir.path().join("other.json");
+    fs::hard_link(&lock, &other).unwrap();
+    assert!(matches!(
+        CasFileWriter::default().update(&other, |_| panic!("lock alias reached callback")),
+        Err(Error::InvalidDestination)
+    ));
+    fs::remove_file(other).unwrap();
+    assert!(matches!(
+        ProcessLock::try_lock(&paths),
+        Err(Error::LockBusy)
+    ));
+    drop(held);
+    ProcessLock::try_lock(&paths).unwrap();
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    discarded: bool,
+    mode: u32,
+    contains_canary: bool,
+}
+
+#[cfg(unix)]
+thread_local! {
+    static BEFORE_READ:std::cell::RefCell<Option<Box<dyn FnOnce()+Send>>>=const{std::cell::RefCell::new(None)};
+    static OBSERVATIONS:std::cell::RefCell<Option<Vec<Observation>>>=const{std::cell::RefCell::new(None)};
+}
+
+#[cfg(unix)]
+pub(super) fn before_read() {
+    if let Some(action) = BEFORE_READ.take() {
+        thread::spawn(action).join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn inspect_sibling(temp: &Temp<'_>, discarded: bool) {
+    use std::os::unix::fs::MetadataExt;
+    OBSERVATIONS.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            let file = temp.parent.target(temp.name, false).unwrap();
+            log.push(Observation {
+                discarded,
+                mode: file.metadata().unwrap().mode() & 0o7777,
+                contains_canary: read(&file).unwrap().starts_with(b"private-canary"),
+            });
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_005_tightening_before_read_never_exposes_private_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::private_tempdir();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = dir.path().join("target");
+    fs::write(&path, "public").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let target = path.clone();
+    BEFORE_READ.set(Some(Box::new(move || {
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(target, "private-canary").unwrap();
+    })));
+    // Force a discarded sibling too, even if the first stale snapshot was
+    // detected before the patch callback and before creating any sibling.
+    let target = path.clone();
+    on_hash(move || fs::write(target, "private-canary-new").unwrap());
+    OBSERVATIONS.set(Some(Vec::new()));
+    CasFileWriter::default()
+        .update(&path, |input| {
+            let mut output = input.unwrap().to_vec();
+            output.extend(b"-patched");
+            Ok(output)
+        })
+        .unwrap();
+    let observed = OBSERVATIONS.take().unwrap();
+    assert_eq!(
+        observed,
+        [
+            Observation {
+                discarded: true,
+                mode: 0o600,
+                contains_canary: true
+            },
+            Observation {
+                discarded: false,
+                mode: 0o600,
+                contains_canary: true
+            }
+        ]
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"private-canary-new-patched");
+    assert_private_file(&path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_005_private_sibling_through_hash() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    fs::write(&path, "example").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let parent = dir.path().to_owned();
+    on_hash(move || {
+        let temp = fs::read_dir(parent)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| writer_pid(&e.file_name()).is_some())
+            .unwrap();
+        assert_private_file(&temp.path()).unwrap();
+    });
+    CasFileWriter::default()
+        .update(&path, |_| Ok(b"updated".to_vec()))
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_block_005_access_change_before_read_skips_stale_callback() {
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    fs::write(&path, b"base").unwrap();
+    let target = path.clone();
+    BEFORE_READ.set(Some(Box::new(move || {
+        xattr::set(target, "user.agenthub", b"changed").unwrap();
+    })));
+    let mut calls = 0;
+    CasFileWriter::default()
+        .update(&path, |_| {
+            calls += 1;
+            Ok(b"updated".to_vec())
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        xattr::get(path, "user.agenthub").unwrap().unwrap(),
+        b"changed"
+    );
+}

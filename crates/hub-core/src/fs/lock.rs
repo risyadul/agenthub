@@ -1,18 +1,48 @@
-use crate::{Error, HostPaths};
+use crate::{permissions::platform, Error, HostPaths};
 use std::fs::{File, TryLockError};
+use std::sync::Mutex;
+
+pub(crate) const LOCK_NAME: &str = "process.lock";
+
+// The canonical name is reserved even when no lock is held locally. Track
+// handles as well, so another spelling (including a hard link outside the
+// data root) cannot bypass that check while we hold the lock.
+static HELD: Mutex<Vec<platform::FileId>> = Mutex::new(Vec::new());
+
+pub(super) fn reject_held(file: &File) -> Result<(), Error> {
+    let id = platform::file_identity(file)?;
+    if HELD.lock().unwrap().contains(&id) {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(())
+}
 
 /// The handle owns the exclusive flock (Unix) or LockFileEx (Windows).
 /// Closing the last handle releases it. Never unlink a contended lock.
 #[derive(Debug)]
 pub struct ProcessLock {
     _file: File,
+    id: platform::FileId,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // Release the registration while this guard still owns the OS lock.
+        HELD.lock().unwrap().retain(|id| *id != self.id);
+    }
 }
 
 impl ProcessLock {
+    fn register(file: File) -> Result<Self, Error> {
+        let id = platform::file_identity(&file)?;
+        HELD.lock().unwrap().push(id);
+        Ok(Self { _file: file, id })
+    }
+
     pub fn lock(paths: &HostPaths) -> Result<Self, Error> {
         let file = paths.open_lock()?;
         file.lock()?;
-        Ok(Self { _file: file })
+        Self::register(file)
     }
     pub fn try_lock(paths: &HostPaths) -> Result<Self, Error> {
         let file = paths.open_lock()?;
@@ -20,7 +50,7 @@ impl ProcessLock {
             TryLockError::WouldBlock => Error::LockBusy,
             TryLockError::Error(e) => Error::Io(e),
         })?;
-        Ok(Self { _file: file })
+        Self::register(file)
     }
 }
 

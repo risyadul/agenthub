@@ -79,6 +79,10 @@ impl CasFileWriter {
         let path = resolve()?;
         let directory = path.parent().ok_or(Error::InvalidDestination)?;
         let name = path.file_name().ok_or(Error::InvalidDestination)?;
+        // Check the resolved leaf for both harness links and runtime files.
+        if name.eq_ignore_ascii_case(super::lock::LOCK_NAME) {
+            return Err(Error::InvalidDestination);
+        }
         let parent = platform::Parent::pin(directory)?;
         let restricted = self.mode == PermissionMode::EnforceRestricted;
         let recheck = || {
@@ -91,6 +95,7 @@ impl CasFileWriter {
             recheck()?;
             let original = open(&parent, name, restricted)?;
             if let Some(file) = &original {
+                super::lock::reject_held(file)?;
                 if let Some(paths) = runtime {
                     paths.reject_lock_alias(file)?;
                 }
@@ -108,10 +113,30 @@ impl CasFileWriter {
                 Err(Error::ConcurrentWrite) => continue,
                 result => result?,
             };
+            #[cfg(all(unix, test))]
+            tests::before_read();
             let bytes = original.as_ref().map(read).transpose()?;
+            // The read may have picked up bytes written under tighter access.
+            // Never pass those bytes to a patch based on the older snapshot.
+            #[cfg(unix)]
+            if let (Some(snapshot), Some(source)) = (&access, &original) {
+                if !snapshot.still_matches(source)?
+                    || !parent.matches(name, platform::file_identity(source)?)?
+                {
+                    continue;
+                }
+            }
             let expected = bytes.as_deref().map(Sha256::digest);
             let output = patch(bytes.as_deref())?;
             recheck()?;
+            #[cfg(unix)]
+            if let (Some(snapshot), Some(source)) = (&access, &original) {
+                if !snapshot.still_matches(source)?
+                    || !parent.matches(name, platform::file_identity(source)?)?
+                {
+                    continue;
+                }
+            }
             if restricted {
                 let current = open(&parent, name, false)?;
                 if !same_snapshot(&original, &current)? {
@@ -144,10 +169,6 @@ impl CasFileWriter {
             };
             platform::verify_private(&file)?;
             file.write_all(&output)?;
-            #[cfg(unix)]
-            if let Some(snapshot) = &access {
-                snapshot.apply(&file)?;
-            }
             file.sync_all()?;
 
             let current = open(&parent, name, false)?;
@@ -170,35 +191,39 @@ impl CasFileWriter {
             // A hash of an open descriptor says nothing about whether the
             // live directory entry still selects that descriptor.
             recheck()?;
-            if restricted || original.is_none() {
-                platform::verify_private(&file)?;
+            platform::verify_private(&file)?;
+            if !parent.matches(&sibling, temp.id)? {
+                return Err(Error::PathChanged);
             }
             if let Some(live) = &current {
+                let id = platform::file_identity(live)?;
                 if restricted {
                     platform::verify_private(live)?;
                 }
                 #[cfg(unix)]
                 if let Some(snapshot) = &access {
-                    if platform::Access::snapshot(&file)? != *snapshot {
-                        return Err(Error::InsecurePermissions);
+                    // Keep the sibling private through sync and hashing. Grant
+                    // access only at install time, bracketing the change with
+                    // checks of both the live entry and its access metadata.
+                    if !parent.matches(name, id)? || !snapshot.still_matches(live)? {
+                        continue;
                     }
-                    match platform::Access::snapshot(live) {
-                        Err(Error::ConcurrentWrite) => continue,
-                        Ok(now) if now != *snapshot => continue,
-                        result => {
-                            result?;
-                        }
+                    snapshot.apply(&file)?;
+                    if !snapshot.still_matches(live)? {
+                        continue;
+                    }
+                    if !parent.matches(&sibling, temp.id)? {
+                        return Err(Error::PathChanged);
                     }
                 }
-                if !parent.matches(name, platform::file_identity(live)?)? {
+                if !parent.matches(name, id)? {
                     continue;
                 }
             }
-            if !parent.matches(&sibling, temp.id)? {
-                return Err(Error::PathChanged);
-            }
             drop(current);
             drop(file);
+            #[cfg(all(unix, test))]
+            tests::inspect_sibling(&temp, false);
             match parent.install(&sibling, name, original.is_some(), restricted) {
                 Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
                     continue
@@ -261,6 +286,8 @@ struct Temp<'a> {
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
         if self.armed {
+            #[cfg(all(unix, test))]
+            tests::inspect_sibling(self, true);
             let _ = self.parent.remove(self.name, self.id);
         }
     }

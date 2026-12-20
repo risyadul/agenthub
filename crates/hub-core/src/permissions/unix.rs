@@ -303,6 +303,15 @@ impl Access {
         })
     }
 
+    /// A disappearing xattr during enumeration is also a snapshot mismatch.
+    pub(crate) fn still_matches(&self, file: &File) -> Result<bool, Error> {
+        match Self::snapshot(file) {
+            Ok(current) => Ok(*self == current),
+            Err(Error::ConcurrentWrite) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn apply(&self, temp: &File) -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         use xattr::FileExt;

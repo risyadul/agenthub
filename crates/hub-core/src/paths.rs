@@ -197,7 +197,7 @@ impl HostPaths {
     }
 
     pub(crate) fn open_lock(&self) -> Result<fs::File, Error> {
-        let name = Path::new("process.lock");
+        let name = Path::new(crate::fs::lock::LOCK_NAME);
         let expected = self.data.join(name);
         let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
         if self.destination(name)? != expected {
@@ -221,7 +221,7 @@ impl HostPaths {
         if path != self.data.join(relative)
             || relative
                 .file_name()
-                .is_none_or(|n| n.eq_ignore_ascii_case("process.lock"))
+                .is_none_or(|n| n.eq_ignore_ascii_case(crate::fs::lock::LOCK_NAME))
         {
             return Err(Error::InvalidDestination);
         }
@@ -235,7 +235,7 @@ impl HostPaths {
 
     pub(crate) fn reject_lock_alias(&self, file: &fs::File) -> Result<(), Error> {
         use permissions::platform::{file_identity, open_target};
-        match open_target(&self.data.join("process.lock"), false) {
+        match open_target(&self.data.join(crate::fs::lock::LOCK_NAME), false) {
             Ok(lock) if file_identity(&lock)? == file_identity(file)? => {
                 Err(Error::InvalidDestination)
             }
