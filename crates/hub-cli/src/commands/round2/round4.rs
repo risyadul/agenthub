@@ -102,6 +102,21 @@ fn direct(codex: bool, interrupt: bool) {
         assert!(rollback::run(&c.paths, Some(tx.clone()), false, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), unrelated);
         assert_eq!(c.pending(), tx);
+        let pending = Store::open(&c.paths)
+            .unwrap()
+            .ledger
+            .pending_skills
+            .unwrap();
+        let undo = serde_json::to_string(&pending.rollback_undo).unwrap();
+        assert_eq!(pending.rollback_undo.len(), 1);
+        assert!(!undo.contains("custom") && !undo.contains("mcp_servers"));
+        // Compensation must still reject edits made after the checkpoint.
+        let edited = format!("{unrelated}  ");
+        fs::write(&path, &edited).unwrap();
+        assert!(c.recover(false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert_eq!(c.pending(), tx);
+        fs::write(&path, &unrelated).unwrap();
         c.recover(false).unwrap();
         assert_eq!(fs::read(&path).unwrap(), live);
         let state = Store::open(&c.paths).unwrap().ledger;

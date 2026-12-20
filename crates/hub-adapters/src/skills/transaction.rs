@@ -37,6 +37,7 @@ fn steps<'a>(
     before: &'a State,
     after: &'a State,
     journal: &'a Journal,
+    compensation: Option<&'a BTreeMap<HarnessId, ManifestUndo>>,
 ) -> Result<Vec<Step<'a>>, Error> {
     validate(paths, before)?;
     validate(paths, after)?;
@@ -46,10 +47,9 @@ fn steps<'a>(
             id,
             path,
             render,
-            journal
-                .skills
-                .as_ref()
-                .and_then(|change| change.undo.get(&id)),
+            compensation
+                .and_then(|map| map.get(&id))
+                .or_else(|| journal.skills.as_ref()?.undo.get(&id)),
         ));
     }
     for name in before
@@ -523,6 +523,29 @@ fn restore_manifest(
     Ok(restored)
 }
 
+// Capture only the owned syntax and offsets from the exact input to this
+// operation. A rollback may be editing a newer document than the sync did.
+fn capture_manifest(
+    id: HarnessId,
+    raw: Option<&[u8]>,
+    before: &State,
+    projected: &mut State,
+) -> Result<(Option<Vec<u8>>, ManifestUndo), Error> {
+    let render = match id {
+        Codex => codex::disables_with_undo,
+        Antigravity => antigravity::exclusions_with_undo,
+        _ => return Err(Error::InvalidState),
+    };
+    let mut layout = ManifestUndo::default();
+    let result = render(raw, before, projected, &mut layout)?;
+    layout.before = fingerprint(raw);
+    layout.after = fingerprint(result.as_deref());
+    if restore_manifest(id, result.as_deref(), &layout)?.as_deref() != raw {
+        return Err(Error::SkillConflict);
+    }
+    Ok((result, layout))
+}
+
 /// Capture the removal-time positions, which can differ from the original
 /// installation if a user has since inserted comments or spaced the array.
 pub fn change(before: State, mut after: State, codex: Option<&[u8]>) -> Result<Change, Error> {
@@ -536,14 +559,8 @@ pub fn change(before: State, mut after: State, codex: Option<&[u8]>) -> Result<C
             (Codex, Some(projected)) => Some(projected.to_vec()),
             _ => read(path)?,
         };
-        let mut layout = ManifestUndo::default();
         let mut projected = after.clone();
-        let render = match id {
-            Codex => codex::disables_with_undo,
-            Antigravity => antigravity::exclusions_with_undo,
-            _ => return Err(Error::InvalidState),
-        };
-        let output = render(raw.as_deref(), &before, &mut projected, &mut layout)?;
+        let (output, layout) = capture_manifest(id, raw.as_deref(), &before, &mut projected)?;
         if id == Codex && codex.is_some() {
             after.codex_separator = projected.codex_separator;
         }
@@ -551,11 +568,6 @@ pub fn change(before: State, mut after: State, codex: Option<&[u8]>) -> Result<C
             return Err(Error::ConcurrentWrite);
         }
         if output != raw {
-            layout.before = fingerprint(raw.as_deref());
-            layout.after = fingerprint(output.as_deref());
-            if restore_manifest(id, output.as_deref(), &layout)? != raw {
-                return Err(Error::SkillConflict);
-            }
             undo.insert(id, layout);
         }
     }
@@ -583,19 +595,36 @@ pub fn commit(
 ) -> Result<(), Error> {
     guard_mounts(paths)?;
     let [old, next] = endpoints(journal, rollback)?;
-    let actions = steps(paths, old, next, journal)?;
+    let actions = steps(paths, old, next, journal, None)?;
     check_exclusions(paths, old, next)?;
     let mut files = Images::new();
+    let mut rollback_undo = BTreeMap::new();
     for action in &actions {
         if matches!(action, Step::Link(..)) {
             continue;
         }
         let raw = read(action.path())?;
         let expected = action.render(paths, old, next, raw.as_deref())?;
-        if matches!(action, Step::Manifest(..))
-            && action.render(paths, next, old, expected.as_deref())? != raw
-        {
-            return Err(Error::SkillConflict);
+        if let Step::Manifest(id, path, render, journal_undo) = action {
+            if rollback && expected != raw {
+                let mut projected = next.clone();
+                let (semantic, layout) =
+                    capture_manifest(*id, raw.as_deref(), old, &mut projected)?;
+                if projected != *next {
+                    return Err(Error::SkillConflict);
+                }
+                if semantic == expected {
+                    rollback_undo.insert(*id, layout);
+                }
+            }
+            // A byte-exact journal inverse can differ from the semantic
+            // edit. In that case its validated original forward transform
+            // must reproduce the live input without any extra layout.
+            let inverse =
+                Step::Manifest(*id, path, *render, rollback_undo.get(id).or(*journal_undo));
+            if inverse.render(paths, next, old, expected.as_deref())? != raw {
+                return Err(Error::SkillConflict);
+            }
         }
         files.insert(
             action.path().to_owned(),
@@ -605,7 +634,13 @@ pub fn commit(
             ],
         );
     }
-    store.begin_skills(journal, rollback, files.clone(), actions.len())?;
+    store.begin_skills(
+        journal,
+        rollback,
+        files.clone(),
+        rollback_undo,
+        actions.len(),
+    )?;
     Run {
         paths,
         tx: &journal.tx_id,
@@ -636,7 +671,8 @@ pub fn recover(
     {
         return Err(Error::InvalidState);
     }
-    let actions = steps(paths, states[0], states[1], &journal)?;
+    let compensation = (pending.rollback && !applied).then(|| pending.rollback_undo.clone());
+    let actions = steps(paths, states[0], states[1], &journal, compensation.as_ref())?;
     Run {
         paths,
         tx,

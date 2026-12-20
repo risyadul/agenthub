@@ -101,7 +101,7 @@ impl State {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ManifestUndo {
     pub before: Option<String>,
     pub after: Option<String>,
@@ -122,6 +122,9 @@ pub struct Change {
 
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
+    // Only the live rollback's inverse. The sync journal remains immutable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollback_undo: BTreeMap<HarnessId, ManifestUndo>,
     #[serde(default)]
     pub identities: BTreeMap<PathBuf, pinned::Entry>,
     /// Steps are derived deterministically from the validated journal.

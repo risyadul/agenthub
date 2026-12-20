@@ -126,12 +126,13 @@ impl Write for JournalBuffer {
 
 fn encode_journal(journal: &Journal) -> Result<Vec<u8>, Error> {
     journal.validate()?;
+    encode_bounded(journal)
+}
+fn encode_bounded(value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
     let mut output = JournalBuffer(Vec::new());
-    serde_json::to_writer_pretty(&mut output, journal).map_err(|err| {
-        match err.io_error_kind() {
-            Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
-            _ => Error::InvalidState,
-        }
+    serde_json::to_writer_pretty(&mut output, value).map_err(|err| match err.io_error_kind() {
+        Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
+        _ => Error::InvalidState,
     })?;
     Ok(output.0)
 }
@@ -570,6 +571,7 @@ impl<'a> Store<'a> {
         journal: &Journal,
         rollback: bool,
         files: BTreeMap<PathBuf, [Option<String>; 2]>,
+        rollback_undo: BTreeMap<HarnessId, crate::skills::ManifestUndo>,
         total: usize,
     ) -> Result<(), Error> {
         if self.ledger.pending.is_some()
@@ -622,7 +624,15 @@ impl<'a> Store<'a> {
                 identities.insert(parent.clone(), crate::skills::artifact::identity(&parent)?);
             }
         }
+        if !rollback_undo.is_empty() {
+            if !rollback {
+                return Err(Error::InvalidState);
+            }
+            // Rollback compensation must obey the same allocation ceiling.
+            encode_bounded(&rollback_undo)?;
+        }
         self.ledger.pending_skills = Some(crate::skills::Pending {
+            rollback_undo,
             identities,
             tx_id: journal.tx_id.clone(),
             files,
