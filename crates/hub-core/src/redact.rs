@@ -120,21 +120,27 @@ pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     }
     if input.split_ascii_whitespace().any(|part| {
         let part = part.trim_matches(['\'', '"']);
-        secret_flag(flag_name(part)) || attached_short(part)
+        let flag = flag_name(part);
+        secret_flag(flag)
+            || attached_short(part)
+            || (flag != "--path"
+                && !LONG_OPTION.is_match(flag)
+                && part
+                    .strip_prefix(['+', '-'])
+                    .is_some_and(|s| attached_short(s) || secret_flag(flag_name(s))))
     }) {
         return false;
     }
-    if input.contains("://") {
-        if input.contains(['@', '?', '#'])
+    if let Some((scheme, rest)) = input.split_once("://") {
+        if sensitive_segment(scheme)
+            || input.contains(['@', '?', '#'])
             || input.contains(char::is_whitespace)
             || input.matches("://").count() != 1
         {
             return false;
         }
-        let (_, rest) = input.split_once("://").unwrap();
-        return !rest
-            .split_once('/')
-            .is_some_and(|(_, path)| sensitive_path(path));
+        let end = rest.find('/').unwrap_or(rest.len());
+        return !sensitive_path(&rest[end..]);
     }
     !sensitive_segment(input)
 }

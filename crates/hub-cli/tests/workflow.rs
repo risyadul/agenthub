@@ -352,7 +352,7 @@ fn symlinks_into_agenthub_storage_are_refused() {
 #[test]
 fn r1_sensitive_assignments_and_url_segments_are_never_exported() {
     for (key, prefix) in [
-        ("args", "API_KEY="),
+        ("args", concat!("API_", "KEY=")),
         ("url", concat!("https://example.invalid/a/", "sk", "-")),
     ] {
         let entry = |label: &str| {
@@ -401,14 +401,13 @@ fn r1_sensitive_assignments_and_url_segments_are_never_exported() {
 fn r1_url_segment_and_assignment_mask_the_entire_value() {
     for arg in [
         concat!("https://example.invalid/", "sk", "-example.1"),
-        "API_TOKEN=example.2",
+        concat!("API_", "TOKEN=example.2"),
     ] {
         let entry = json!({"args":[arg]});
         assert!(!hub_core::state::safe_entry(&entry));
-        assert!(
-            !hub_core::redact::json(&entry).to_string().contains(".1")
-                && !hub_core::redact::json(&entry).to_string().contains(".2")
-        );
+        let masked = hub_core::redact::json(&entry).to_string();
+        assert!(!masked.contains("example.1") && !masked.contains("example.2"));
+        assert!(!masked.contains(".1") && !masked.contains(".2"));
     }
 }
 
@@ -422,6 +421,8 @@ fn r1_scoped_packages_are_allowed_but_opaque_arguments_are_refused() {
     let before = fs::read(&f.target).unwrap();
     for arg in [
         "SYNTHETIC_opaque_argument_123",
+        "--pSYNTHETIC_6",
+        "@scope/SYNTHETIC_opaque_argument_123",
         concat!("sk", "-SYNTHETIC_5"),
     ] {
         f.configure(&format!("command='npx'\nargs=['{package}','{arg}']"));
