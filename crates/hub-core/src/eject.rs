@@ -1,15 +1,14 @@
 //! Standalone credentials are a one-way projection of the applied runtime.
 //! No environment lookup, editable configuration or credential serialization.
 use crate::{
-    config::SecretUri,
+    config::{valid_env_name, SecretUri},
     state::{
-        applied_snapshot::PLACEHOLDER, canonical_hash, helper, Choice, Entries, HarnessId, Journal,
-        Ownership, RuntimeSpec,
+        applied_snapshot::PLACEHOLDER, canonical_hash, helper, Choice, Entries, FilePatch,
+        HarnessId, Journal, Ownership, RuntimeSpec,
     },
     Error,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
@@ -32,7 +31,7 @@ pub fn native(
     policy: Policy,
     inherit: bool,
     mut read_store: impl FnMut(&str) -> Result<String, Error>,
-) -> Result<Value, Error> {
+) -> Result<Option<Value>, Error> {
     let mut entry = live.clone();
     let fields = entry.as_object_mut().ok_or(Error::InvalidState)?;
     if !spec.secret_env.is_empty() {
@@ -73,8 +72,8 @@ pub fn native(
     {
         return Err(Error::InvalidState);
     }
-    if policy == Policy::Omit {
-        return Ok(entry);
+    if policy == Policy::Omit && spec.has_secrets() {
+        return Ok(None);
     }
     for (headers, refs) in [(false, &spec.secret_env), (true, &spec.secret_headers)] {
         for (key, uri) in refs {
@@ -83,6 +82,7 @@ pub fn native(
                 (true, HarnessId::Codex) => "http_headers",
                 (true, _) => "headers",
             };
+            let synthesized;
             let name = match uri {
                 SecretUri::Secret {
                     server,
@@ -92,7 +92,14 @@ pub fn native(
                     literal(&mut entry, field, key, value)?;
                     continue;
                 }
-                SecretUri::Secret { key: store_key, .. } if headers => store_key,
+                // Templates may reference a different name. Inherited STDIO
+                // variables must keep the exact key the child expects.
+                SecretUri::Secret { key: store_key, .. }
+                    if headers || (harness == HarnessId::Claude && !valid_env_name(key)) =>
+                {
+                    synthesized = placeholder_name(store_key);
+                    &synthesized
+                }
                 SecretUri::Secret { .. } => key,
                 SecretUri::Env(name) => name,
             };
@@ -103,7 +110,15 @@ pub fn native(
             }
         }
     }
-    Ok(entry)
+    Ok(Some(entry))
+}
+
+fn placeholder_name(store_key: &str) -> String {
+    let mut name = store_key.replace('-', "_");
+    if name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        name.insert(0, '_');
+    }
+    name
 }
 
 fn literal(entry: &mut Value, field: &str, key: &str, text: String) -> Result<(), Error> {
@@ -122,9 +137,9 @@ fn environment(
     name: &str,
     inherit: bool,
 ) -> Result<(), Error> {
-    format!("env://{name}")
-        .parse::<SecretUri>()
-        .map_err(|_| Error::UnsupportedBinding)?;
+    if !valid_env_name(name) {
+        return Err(Error::UnsupportedBinding);
+    }
     match harness {
         HarnessId::Claude => entry[field][key] = format!("${{{name}}}").into(),
         HarnessId::Codex if field != "env" => entry["env_http_headers"][key] = name.into(),
@@ -188,22 +203,32 @@ pub fn restore_backup(
 
 /// Only fingerprints of the standalone postimages belong in history.
 /// A rollback must prove it still has the same live bytes before claiming them.
-pub fn verified_postimages(
-    journal: &Journal,
-    entries: &Entries,
-) -> Result<BTreeMap<String, Value>, Error> {
+pub fn verified_postimages(journal: &Journal, entries: &Entries) -> Result<FilePatch, Error> {
     let [file] = journal.files.as_slice() else {
         return Err(Error::InvalidState);
     };
-    journal
-        .detached
-        .iter()
-        .map(|(id, expected)| {
-            let live = entries.get(id).ok_or(Error::StaleTransaction)?;
-            if canonical_hash(live, file.harness.mutable_fields()) != *expected {
-                return Err(Error::StaleTransaction);
-            }
-            Ok((id.clone(), live.clone()))
-        })
-        .collect()
+    let mut forward = file.clone();
+    for (id, expected) in &journal.detached {
+        let live = entries.get(id).ok_or(Error::StaleTransaction)?;
+        if canonical_hash(live, file.harness.mutable_fields()) != *expected {
+            return Err(Error::StaleTransaction);
+        }
+        forward.edits.get_mut(id).ok_or(Error::InvalidState)?.new = Some(live.clone());
+    }
+    // Omitted entries keep new = None. Target::rollback requires absence,
+    // including case variants, and the harness CAS rechecks it at install.
+    Ok(forward)
+}
+
+#[test]
+fn inherited_stdio_never_renames_or_normalizes_a_binding() {
+    for harness in [HarnessId::Codex, HarnessId::Antigravity] {
+        for (key, name) in [("FIELD", "OTHER"), ("bad-name", "bad-name"), ("2nd", "2nd")] {
+            let mut entry = json!({"command":"runner"});
+            assert!(matches!(
+                environment(&mut entry, harness, "env", key, name, true),
+                Err(Error::UnsupportedBinding)
+            ));
+        }
+    }
 }

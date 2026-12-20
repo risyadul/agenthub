@@ -35,7 +35,7 @@ pub fn command() -> Command {
         .arg(Arg::new("all").long("all").action(ArgAction::SetTrue))
         .arg(Arg::new("secrets").long("secrets").default_value("env-placeholders")
             .value_parser(["env-placeholders","omit","materialize-plaintext"])
-            .help("Use native placeholders, omit secret bindings, or write stored values after confirmation"))
+            .help("Use native placeholders, remove servers that require secrets (omit), or write stored values after confirmation"))
         .arg(confirmation()).arg(inherit())
         .arg(Arg::new("copy-skills").long("copy-skills").action(ArgAction::SetTrue)
              .help("Detach all managed skills as local copies"))
@@ -105,7 +105,11 @@ fn detach(
     // staged mcp.toml, infer a target from a shim, or follow a moved alias.
     let targets = store.ledger.targets.clone();
     for (path, owner) in targets {
-        if !owner.keys.keys().any(|k| selected(&owner, k, server)) {
+        let has_choice = match server {
+            Some(name) => owner.choices.contains_key(&name.to_ascii_lowercase()),
+            None => !owner.choices.is_empty(),
+        };
+        if !has_choice && !owner.keys.keys().any(|k| selected(&owner, k, server)) {
             continue;
         }
         let adapter = match owner.harness {
@@ -153,23 +157,35 @@ fn detach(
             })?;
             session.runtime_before.insert(key.clone(), spec);
             patch.after.keys.remove(key);
-            patch.after.choices.retain(|_,choice| !matches!(choice,Choice::Rename(alias) if alias.eq_ignore_ascii_case(key)));
+            patch.after.choices.retain(|_, choice| {
+                !matches!(choice, Choice::Rename(alias) if alias.eq_ignore_ascii_case(key))
+            });
             patch.edits.insert(
                 key.clone(),
                 Edit {
                     previous: Some(live.clone()),
-                    new: Some(entry),
+                    new: entry,
                     secret_refs: vec![],
                 },
             );
+        }
+        if let Some(name) = server {
+            patch.after.choices.remove(&name.to_ascii_lowercase());
+        } else {
+            patch.after.choices.clear();
         }
         if patch.after.keys.is_empty() && patch.after.choices.is_empty() {
             patch.after.harness = None;
         }
         applied.replace_runtime(id, runtime);
         session.snapshot = Some(applied.clone());
-        for notice in &session.notices {
-            eprintln!("{notice}");
+        if patch.edits.is_empty() {
+            // Exclusion cleanup owns no harness bytes, even in legacy JSONC.
+            session.rewrite = false;
+        } else {
+            for notice in &session.notices {
+                eprintln!("{notice}");
+            }
         }
         adapter.check_managed(&patch)?;
         session.check_version(&patch, &mut versions)?;
@@ -181,19 +197,21 @@ fn detach(
             patch.codex_layout.clone_from(&masked.codex_layout);
             install.placeholders = Some(masked);
             install.render(&session, session.raw.as_deref(), &patch)?;
-        } else {
+        } else if !patch.edits.is_empty() {
             adapter.prepare_patch(session.raw.as_deref(), &mut patch)?;
         }
         let mut history = patch.clone();
         let mut hashes = BTreeMap::new();
         for (key, edit) in &mut history.edits {
-            let post = edit.new.take().ok_or(Error::InvalidState)?;
-            hashes.insert(key.clone(), canonical_hash(&post, id.mutable_fields()));
+            if let Some(post) = edit.new.take() {
+                hashes.insert(key.clone(), canonical_hash(&post, id.mutable_fields()));
+            }
         }
         let mut journal = Journal::new(vec![history])?;
+        journal.omitted_secrets = policy == Policy::Omit && hashes.len() < patch.edits.len();
         journal.detached = hashes;
         journal.runtime_before = std::mem::take(&mut session.runtime_before);
-        session.native_install = Some(install);
+        session.native_install = (!patch.edits.is_empty()).then_some(install);
         actions.push((session, patch, journal.prepare()?));
     }
     if actions.is_empty() && server.is_some() {
@@ -234,12 +252,20 @@ fn detach(
             &patch,
             session.adapter.capabilities().reload_requirement,
         )?;
-        println!(
-            "Detached {} server(s) from {} in transaction {}.",
-            patch.edits.len(),
-            session.adapter.id().name(),
-            journal.tx_id
-        );
+        if patch.edits.is_empty() {
+            println!(
+                "Cleared collision choices for {} in transaction {}.",
+                patch.harness.name(),
+                journal.tx_id
+            );
+        } else {
+            println!(
+                "Detached {} server(s) from {} in transaction {}.",
+                patch.edits.len(),
+                patch.harness.name(),
+                journal.tx_id
+            );
+        }
     }
     if let Some(prepared) = skills {
         let journal = store.record_prepared(prepared)?;
@@ -258,7 +284,10 @@ fn mask_codex(
 ) -> Result<bool, Error> {
     let mut changed = false;
     for (key, edit) in &mut patch.edits {
-        let native = edit.new.as_mut().ok_or(Error::InvalidState)?;
+        let Some(native) = edit.new.as_mut() else {
+            // No literal slot exists for a server removed by --secrets omit.
+            continue;
+        };
         let spec = runtime.get(key).ok_or(Error::InvalidState)?;
         for (field, refs) in [
             ("env", &spec.secret_env),

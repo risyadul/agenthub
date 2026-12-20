@@ -104,45 +104,37 @@ fn execute(
     let [file] = journal.files.as_slice() else {
         return Err(Error::InvalidState);
     };
+    if materialize.is_some() && !file.edits.values().any(|e| !e.secret_refs.is_empty()) {
+        eprintln!("No plaintext takeover to restore in this transaction.");
+        return Ok(2);
+    }
     store.check_rollback_history(&tx, file)?;
     let mut session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
-    for notice in &session.notices {
-        eprintln!("{notice}");
+    if file.edits.is_empty() {
+        session.rewrite = false;
+    } else {
+        for notice in &session.notices {
+            eprintln!("{notice}");
+        }
     }
-    let mut forward = file.clone();
-    let detached = !journal.detached.is_empty();
-    for (key, entry) in hub_core::eject::verified_postimages(&journal, &session.entries)? {
-        forward.edits.get_mut(&key).ok_or(Error::InvalidState)?.new = Some(entry);
-    }
+    let forward = hub_core::eject::verified_postimages(&journal, &session.entries)?;
     let mut plan = session
         .adapter
         .target(session.path.clone(), &session.entries, &session.ownership)
         .rollback(&forward)?;
     session.adapter.check_managed(&plan.patch)?;
-    if detached {
+    if journal.is_detach() {
         // Only the verified preimage may contain live credentials. The
         // managed inverse has already passed strict journal validation.
         session.native_install = Some(eject::Install::inverse(
             &plan.patch,
             &journal.runtime_before,
         )?);
-    } else {
-        print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
-        if plan.unsafe_for_backup() {
-            return Err(Error::UnsafeJournal);
-        }
-    }
-    session.check_version(&plan.patch, &mut Default::default())?;
-    if let Some(install) = &session.native_install {
-        install.render(&session, session.raw.as_deref(), &plan.patch)?;
-    } else {
-        session.validate_patch(&plan.patch)?;
+    } else if plan.unsafe_for_backup() {
+        // Validate the placeholder inverse before resolving any stored values.
+        return Err(Error::UnsafeJournal);
     }
     if let Some(inherit) = materialize {
-        if !file.edits.values().any(|e| !e.secret_refs.is_empty()) {
-            eprintln!("No plaintext takeover to restore in this transaction.");
-            return Ok(2);
-        }
         let mut install = eject::Install::new(true);
         install.placeholders = Some(plan.patch.clone());
         let files = FileSecretStore::under_lock(paths, store.lock());
@@ -159,8 +151,16 @@ fn execute(
             )?;
         }
         eject::environment_warning();
-        install.render(&session, session.raw.as_deref(), &plan.patch)?;
         session.native_install = Some(install);
+    }
+    if !journal.is_detach() {
+        print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
+    }
+    session.check_version(&plan.patch, &mut Default::default())?;
+    if let Some(install) = &session.native_install {
+        install.render(&session, session.raw.as_deref(), &plan.patch)?;
+    } else {
+        session.validate_patch(&plan.patch)?;
     }
     let mut snapshot = match AppliedSnapshot::load(paths, store.lock())? {
         Some(snapshot) => snapshot,

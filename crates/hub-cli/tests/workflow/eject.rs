@@ -198,7 +198,7 @@ fn all_harnesses_preserve_native_fields_and_copy_skills() {
 }
 
 #[test]
-fn single_server_uses_applied_assignment_and_omit_keeps_public_fields() {
+fn single_server_uses_applied_assignment_and_inherits_antigravity_environment() {
     let f = synced(false);
     f.run(&["eject", "staged"], 1);
     f.run(&["eject", "demo", "--antigravity-inherit-env"], 0);
@@ -212,14 +212,231 @@ fn single_server_uses_applied_assignment_and_omit_keeps_public_fields() {
         .targets
         .values()
         .all(|o| !o.keys.contains_key("demo") && o.keys.contains_key("direct")));
-    f.run(&["eject", "--all", "--secrets", "omit"], 0);
-    let [claude, codex, _] = native(&f);
-    assert_eq!(
-        claude["remote"]["headers"],
-        json!({"Accept":"application/json"})
-    );
-    assert!(codex["remote"].get("env_http_headers").is_none());
     clean_tree(f.home.path(), &[]);
+}
+
+#[test]
+fn r1_block_001_omit_removes_secret_servers_and_rolls_back_mixed_targets() {
+    let f = synced(false);
+    let paths = targets(&f);
+    let before = paths.each_ref().map(|p| fs::read(p).unwrap());
+    f.run(&["eject", "--all", "--secrets", "omit"], 0);
+    for (path, adapter) in paths.iter().zip(hub_adapters::ADAPTERS) {
+        let raw = fs::read(path).unwrap();
+        let entries = adapter.read_entries(Some(&raw)).unwrap();
+        assert!(!entries.contains_key("demo") && !entries.contains_key("remote"));
+        assert_eq!(entries["direct"]["command"], "direct");
+        if adapter.id() == hub_adapters::HarnessId::Codex {
+            assert_eq!(entries["node_repl"]["command"], "keep");
+            assert!(String::from_utf8(raw).unwrap().contains("# comment"));
+        } else {
+            assert_eq!(entries["foreign"]["command"], "other");
+        }
+    }
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.ledger.targets.values().all(|o| o.keys.is_empty()));
+        let snapshot = store.applied_snapshot().unwrap().unwrap();
+        assert!(snapshot.servers.is_empty() && snapshot.harnesses.values().all(|m| m.is_empty()));
+        for tx in store.ledger.active.iter().rev().take(3) {
+            let journal = store.journal(tx).unwrap();
+            assert!(journal.detached.keys().eq(["direct"]));
+            assert!(journal.runtime_before["demo"].has_secrets());
+        }
+    }
+    clean_tree(f.home.path(), &[]);
+    for _ in 0..3 {
+        f.run(&["rollback"], 0);
+    }
+    for ((path, original), adapter) in paths.iter().zip(before).zip(hub_adapters::ADAPTERS) {
+        let restored = fs::read(path).unwrap();
+        assert_eq!(
+            adapter.read_entries(Some(&restored)).unwrap(),
+            adapter.read_entries(Some(&original)).unwrap()
+        );
+        if adapter.id() == hub_adapters::HarnessId::Codex {
+            assert_eq!(restored, original);
+        }
+    }
+    assert!(Store::open(&f.paths)
+        .unwrap()
+        .applied_snapshot()
+        .unwrap()
+        .unwrap()
+        .servers["demo"]
+        .has_secrets());
+}
+
+#[test]
+fn r1_block_001_single_omission_requires_absence_before_rollback() {
+    let f = Fixture::new();
+    f.configure("command='runner'\nsecret_env={FIRST='env://FIRST'}");
+    f.run(&["sync"], 0);
+    let wrapped = f.document();
+    f.run(&["eject", "demo", "--secrets", "omit"], 0);
+    let omitted = f.document();
+    assert!(omitted["mcpServers"].get("demo").is_none());
+    for name in ["demo", "Demo"] {
+        let external = json!({"mcpServers":{(name):{"command":"external"}}});
+        f.seed(&external);
+        f.run(&["rollback"], 1);
+        assert_eq!(f.document(), external);
+    }
+    f.seed(&omitted);
+    f.run(&["rollback"], 0);
+    assert_eq!(f.document(), wrapped);
+}
+
+#[test]
+fn r1_block_002_normalizes_only_synthesized_names_and_restores_helpers() {
+    let f = Fixture::new();
+    f.configure("url='https://example.invalid/mcp'\nsecret_headers={X-First='secret://demo/first-name',Other='secret://demo/2nd-name',Explicit='env://EXPLICIT'}");
+    fs::write(f.paths.config_dir().join("hub.toml"), ALL).unwrap();
+    f.run(&["sync"], 0);
+    let codex = targets(&f)[1].clone();
+    let before = fs::read(&codex).unwrap();
+    let original = f.document();
+    f.run(&["eject", "--all", "--secrets", "env-placeholders"], 0);
+    let entries = CodexAdapter
+        .read_entries(Some(&fs::read(&codex).unwrap()))
+        .unwrap();
+    assert_eq!(
+        entries["demo"]["env_http_headers"],
+        json!({"X-First":"first_name","Other":"_2nd_name","Explicit":"EXPLICIT"})
+    );
+    assert_eq!(
+        f.document()["mcpServers"]["demo"]["headers"],
+        json!({"X-First":"${first_name}","Other":"${_2nd_name}","Explicit":"${EXPLICIT}"})
+    );
+    for _ in 0..2 {
+        f.run(&["rollback"], 0);
+    }
+    assert_eq!(fs::read(codex).unwrap(), before);
+    assert_eq!(f.document(), original);
+}
+
+#[test]
+fn r1_block_002_claude_can_template_a_nonportable_stdio_key() {
+    let f = Fixture::new();
+    f.configure("command='runner'\nsecret_env={'9-key'='secret://demo/1-source'}");
+    f.run(&["sync"], 0);
+    f.run(&["eject", "demo"], 0);
+    assert_eq!(
+        f.document()["mcpServers"]["demo"]["env"]["9-key"],
+        "${_1_source}"
+    );
+}
+
+#[test]
+fn r1_warn_001_exclusions_detach_and_rollback_without_harness_writes() {
+    let f = Fixture::new();
+    f.configure("command='runner'\n[servers.other]\ncommand='second'");
+    f.seed(&json!({"mcpServers":{"demo":{"command":"external"},"other":{"command":"another"}}}));
+    f.run(
+        &[
+            "sync",
+            "--collision",
+            "demo=exclude",
+            "--collision",
+            "other=exclude",
+        ],
+        0,
+    );
+    let choices = || {
+        Store::open(&f.paths).unwrap().ledger.targets[&f.target]
+            .choices
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let original = choices();
+    assert_eq!(original, ["demo", "other"]);
+    let raw = br#"{"mcpServers":  {"demo":{"command":"external"}, "other":{"command":"another"}}}"#;
+    fs::write(&f.target, raw).unwrap();
+    f.run(&["eject", "DeMo"], 0);
+    assert_eq!(choices(), ["other"]);
+    assert_eq!(fs::read(&f.target).unwrap(), raw);
+    f.run(&["rollback"], 0);
+    assert_eq!(choices(), original);
+    assert_eq!(fs::read(&f.target).unwrap(), raw);
+    fs::remove_file(&f.target).unwrap();
+    f.run(&["eject", "--all"], 0);
+    assert!(choices().is_empty() && !f.target.exists());
+    f.run(&["rollback"], 0);
+    assert_eq!(choices(), original);
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn r1_warn_001_clear_exclusions_alongside_synced_entries() {
+    let f = Fixture::new();
+    f.configure("command='runner'\n[servers.other]\ncommand='second'");
+    f.seed(&json!({"mcpServers":{"demo":{"command":"external"}}}));
+    f.run(&["sync", "--collision", "demo=exclude"], 0);
+    let ownership = || Store::open(&f.paths).unwrap().ledger.targets[&f.target].clone();
+    let before = ownership();
+    f.run(&["eject", "--all"], 0);
+    assert!(ownership() == Default::default());
+    assert_eq!(f.document()["mcpServers"]["demo"]["command"], "external");
+    f.run(&["rollback"], 0);
+    assert!(ownership() == before);
+}
+
+#[test]
+fn r1_warn_002_codex_can_reclaim_native_environment_references() {
+    let f = Fixture::new();
+    f.configure("command='runner'\nsecret_env={FIRST='secret://demo/first'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nsecret_headers={Other='env://SECOND'}");
+    fs::write(
+        f.paths.config_dir().join("hub.toml"),
+        "schema_version=1\nenabled_harnesses=['codex']",
+    )
+    .unwrap();
+    let codex = targets(&f)[1].clone();
+    f.run(&["sync"], 0);
+    f.run(&["eject", "--all", "--secrets", "env-placeholders"], 0);
+    let native = fs::read(&codex).unwrap();
+    let entries = CodexAdapter.read_entries(Some(&native)).unwrap();
+    assert_eq!(entries["demo"]["env_vars"], json!(["FIRST"]));
+    assert_eq!(
+        entries["remote"]["env_http_headers"],
+        json!({"Other":"SECOND"})
+    );
+    f.run(
+        &[
+            "sync",
+            "--collision",
+            "demo=takeover",
+            "--collision",
+            "remote=takeover",
+        ],
+        0,
+    );
+    let managed = fs::read_to_string(&codex).unwrap();
+    assert!(managed.contains("run-mcp") && managed.contains("mcp-headers"));
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read(codex).unwrap(), native);
+    clean_tree(f.home.path(), &[]);
+}
+
+#[test]
+fn r1_info_001_non_takeover_plaintext_rollback_has_empty_stdout() {
+    let f = Fixture::new();
+    f.configure("command='runner'");
+    f.run(&["sync"], 0);
+    let before = f.document();
+    let out = f
+        .command(&[
+            "rollback",
+            "--secrets",
+            "materialize-plaintext",
+            "--confirm-plaintext",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No plaintext takeover"));
+    assert!(out.stdout.is_empty());
+    assert_eq!(f.document(), before);
 }
 
 fn broaden(path: &Path) {
@@ -239,7 +456,7 @@ fn broaden(path: &Path) {
     assert!(assert_private_file(path).is_err());
 }
 
-fn confirmed(f: &Fixture, command: &[&str], code: i32) {
+fn confirmed(f: &Fixture, command: &[&str], code: i32) -> String {
     let out = f
         .command(command)
         .env("SECOND", canary("ambient"))
@@ -253,6 +470,7 @@ fn confirmed(f: &Fixture, command: &[&str], code: i32) {
     assert!(!text.contains("SYNTHETIC"));
     assert!(text.contains("backups"));
     assert_eq!(out.status.code(), Some(code), "{text}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
@@ -326,7 +544,7 @@ fn takeover_requires_confirmation_private_replacement_and_bound_backup() {
 }
 
 #[test]
-fn codex_takeover_replays_placeholder_layout_before_filling_headers() {
+fn r1_info_001_codex_takeover_previews_final_fields_and_replays_placeholder_layout() {
     let f = Fixture::new();
     f.configure("url='https://example.invalid/mcp'\n[servers.second]\ncommand='new'");
     fs::write(
@@ -352,7 +570,7 @@ fn codex_takeover_replays_placeholder_layout_before_filling_headers() {
         0,
     );
     broaden(&path);
-    confirmed(
+    let diff = confirmed(
         &f,
         &[
             "rollback",
@@ -363,6 +581,7 @@ fn codex_takeover_replays_placeholder_layout_before_filling_headers() {
         0,
     );
     let restored = fs::read_to_string(&path).unwrap();
+    assert!(diff.contains("env_http_headers"));
     assert!(restored.ends_with(second));
     let entries = CodexAdapter
         .read_entries(Some(restored.as_bytes()))
