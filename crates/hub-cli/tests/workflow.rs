@@ -885,3 +885,6 @@ fn reserved_number_objects_are_never_rewritten_as_numbers() {
         assert!(!f.paths.data_dir().join("state.json").exists());
     }
 }
+
+#[path = "workflow/r2.rs"]
+mod round_two;
