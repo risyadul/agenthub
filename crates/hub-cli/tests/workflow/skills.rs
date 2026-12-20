@@ -335,3 +335,176 @@ fn old_antigravity_blocks_shared_skill_exclusions_before_writes() {
     assert!(!src.join("agents").exists());
     assert!(!f.home.path().join(ROOTS[1]).exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r1_block_005_rejects_policy_inverse_in_another_config_root() {
+    let f = Fixture::new();
+    let home = f.home.path();
+    let run = |root: &str, cmd: &str| {
+        Command::new(env!("CARGO_BIN_EXE_agenthub"))
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(root))
+            .env("PATH", home.join("bin"))
+            .current_dir(home)
+            .arg(cmd)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    for root in ["a", "b"] {
+        assert!(run(root, "init"));
+        let cfg = home.join(root).join("agenthub");
+        fs::write(cfg.join("hub.toml"), format!("schema_version=1\n{BOTH}")).unwrap();
+        skill(&cfg.join("skills"), "demo");
+    }
+    assert!(run("a", "sync"));
+    let file = "agenthub/skills/demo/SKILL.md";
+    fs::copy(home.join("a").join(file), home.join("b").join(file)).unwrap();
+    let link = home.join(ROOTS[0]).join("demo");
+    let ledger = f.paths.data_dir().join("state.json");
+    let capture = || {
+        (
+            snapshot(&home.join("a")),
+            snapshot(&home.join("b")),
+            fs::read_link(&link).unwrap(),
+            fs::read(&ledger).unwrap(),
+        )
+    };
+    let before = capture();
+    assert!(!run("b", "rollback"));
+    assert_eq!(before, capture());
+}
+
+const CLAUDE_ONLY: &str = "[skills.overrides.demo]\nharnesses=['claude']\nmanual_only=true\n";
+const CODEX_ONLY: &str = "[skills.overrides.demo]\nharnesses=['codex']\nmanual_only=true\n";
+
+fn excluded_collision(root: usize, settings: &str) {
+    for name in ["demo", "DEMO"] {
+        let (f, src) = setup();
+        configure(&f, ALL, settings);
+        let live = skill(&f.home.path().join(ROOTS[root]), name);
+        let before = (snapshot(&src), snapshot(&live));
+        f.run(&["sync"], 1);
+        assert_eq!(before, (snapshot(&src), snapshot(&live)));
+        for path in ["custom/config.toml", ".gemini/config/skills.json"] {
+            assert!(!f.home.path().join(path).exists())
+        }
+    }
+}
+#[test]
+fn r1_block_002_excluded_codex() {
+    excluded_collision(1, CLAUDE_ONLY)
+}
+#[test]
+fn r1_block_002_excluded_antigravity() {
+    excluded_collision(2, CODEX_ONLY)
+}
+
+#[cfg(unix)]
+#[test]
+fn r1_block_003_preflight_both_policy_parents() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, src) = setup();
+    configure(&f, ALL, BOTH);
+    let dir = src.join("agents");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("openai.yaml"), AGENTS).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+    let before = snapshot(&src);
+    f.run(&["sync"], 1);
+    assert_eq!(before, snapshot(&src));
+    assert!(!f.paths.data_dir().join("state.json").exists());
+}
+
+#[test]
+fn r1_block_004_codex_provenance() {
+    let (f, _) = setup();
+    configure(&f, ALL, CLAUDE_ONLY);
+    f.run(&["sync"], 0);
+    let path = f.home.path().join("custom/config.toml");
+    fs::write(
+        f.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.sample]\ncommand='fixture'\nharnesses=['codex']\n",
+    )
+    .unwrap();
+    configure(&f, ALL, "");
+    f.run(&["sync"], 0);
+    f.run(&["rollback"], 0);
+    let both = fs::read_to_string(&path).unwrap();
+    assert!(both.contains("sample") && both.contains("[[skills.config]]"));
+    f.run(&["rollback"], 0);
+    assert!(!fs::read_to_string(&path).unwrap().contains("sample"));
+    f.run(&["rollback"], 0);
+    assert!(!path.exists());
+}
+
+#[test]
+fn r1_block_004_gemini_provenance() {
+    let (f, _) = setup();
+    configure(&f, ALL, CODEX_ONLY);
+    f.run(&["sync"], 0);
+    let path = f.home.path().join(".gemini/config/skills.json");
+    fs::write(&path, r#"{"entries":{"custom":true},"exclude":["demo"]}"#).unwrap();
+    configure(&f, ALL, "");
+    f.run(&["sync"], 0);
+    f.run(&["rollback"], 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()["exclude"],
+        json!(["demo"])
+    );
+    f.run(&["rollback"], 0);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        r#"{"entries":{"custom":true}}"#
+    );
+}
+
+#[test]
+fn r1_warn_001_typo_keeps_links_policies_and_ledger() {
+    let (f, src) = setup();
+    configure(&f, "'claude'", BOTH);
+    f.run(&["sync"], 0);
+    let capture = || {
+        (
+            snapshot(&src),
+            fs::canonicalize(f.home.path().join(ROOTS[0]).join("demo")).unwrap(),
+            fs::read(f.paths.data_dir().join("state.json")).unwrap(),
+        )
+    };
+    let before = capture();
+    configure(&f, "'cluade'", BOTH);
+    f.run(&["sync"], 1);
+    assert_eq!(capture(), before);
+}
+
+#[test]
+fn r1_warn_002_json_array_preserves_trivia() {
+    let (f, _) = setup();
+    configure(&f, ALL, CODEX_ONLY);
+    let path = f.home.path().join(".gemini/config/skills.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let raw = "{\"exclude\":[\n   \"m\\u0069ne\" ,  \"other\"\n  ]}";
+    fs::write(&path, raw).unwrap();
+    f.run(&["sync"], 0);
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), raw);
+}
+
+#[test]
+fn r1_warn_003_commented_policy_at_eof() {
+    let (f, src) = setup();
+    configure(&f, ALL, BOTH);
+    fs::create_dir(src.join("agents")).unwrap();
+    let path = src.join("agents/openai.yaml");
+    let raw = "interface:\n  display_name: Demo\npolicy: # keep";
+    fs::write(&path, raw).unwrap();
+    f.run(&["sync"], 0);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("# keep\n  allow_implicit_invocation: false"));
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), raw);
+}

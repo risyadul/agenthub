@@ -368,7 +368,9 @@ impl Plan {
         rollback: bool,
     ) -> Result<(), Error> {
         for edit in &self.edits {
-            edit.apply()?
+            edit.apply()?;
+            #[cfg(feature = "cas-test-hooks")]
+            skills::interrupt()?;
         }
         for (&id, links) in &before.links {
             let root = &before.roots[&id];
@@ -401,6 +403,8 @@ impl Plan {
                     }
                 }
                 link.install(&path)?;
+                #[cfg(feature = "cas-test-hooks")]
+                skills::interrupt()?;
             }
         }
         Ok(())

@@ -166,3 +166,20 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod swaps;
+#[cfg(feature = "cas-test-hooks")]
+thread_local! {
+    pub static INTERRUPT_AFTER:std::cell::Cell<Option<usize>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(feature = "cas-test-hooks")]
+pub fn interrupt() -> Result<(), Error> {
+    if let Some(count) = INTERRUPT_AFTER.take() {
+        if count == 1 {
+            return Err(Error::ConcurrentWrite);
+        }
+        INTERRUPT_AFTER.set(Some(count - 1));
+    }
+    Ok(())
+}

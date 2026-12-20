@@ -354,3 +354,66 @@ mod tests {
         assert_eq!(fs::read(target).unwrap(), EXTERNAL);
     }
 }
+
+#[cfg(test)]
+mod skill_recovery {
+    use super::*;
+    fn partial(count: usize, applied: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = HostPaths::resolve(&hub_core::HostEnv::isolated(temp.path())).unwrap();
+        init::run(&paths).unwrap();
+        let src = paths.config_dir().join("skills/demo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "body").unwrap();
+        fs::write(paths.config_dir().join("hub.toml"),"schema_version=1\nenabled_harnesses=['claude','codex']\n[skills.demo]\nmanual_only=true\n").unwrap();
+        hub_core::skills::INTERRUPT_AFTER.set(Some(count));
+        assert!(sync::run(&paths, false, vec![]).is_err());
+        let tx = Store::open(&paths)
+            .unwrap()
+            .ledger
+            .pending_skills
+            .unwrap()
+            .tx_id;
+        let first = temp.path().join(".claude/skills/demo");
+        let second = temp.path().join(".agents/skills/demo");
+        assert_eq!(first.exists(), count == 3);
+        assert!(!second.exists());
+        assert!(fs::read_to_string(src.join("SKILL.md"))
+            .unwrap()
+            .contains("disable-model-invocation"));
+        rollback::run(&paths, Some(tx), false, Some(applied)).unwrap();
+        assert_eq!(first.exists(), applied);
+        assert_eq!(second.exists(), applied);
+        assert_eq!(src.join("agents/openai.yaml").exists(), applied);
+        if !applied {
+            assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
+            sync::run(&paths, false, vec![]).unwrap();
+        }
+        rollback::run(&paths, None, false, None).unwrap();
+        assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
+        assert!(!first.exists() && !second.exists() && !src.join("agents").exists());
+        let state = Store::open(&paths).unwrap().ledger;
+        assert!(state.skills.empty() && state.active.is_empty() && state.pending_skills.is_none());
+    }
+    #[test]
+    fn r1_block_003_policy_apply() {
+        partial(1, true)
+    }
+    #[test]
+    fn r1_block_003_policy_abort() {
+        partial(1, false)
+    }
+    #[test]
+    fn r1_block_003_link_apply() {
+        partial(3, true)
+    }
+    #[test]
+    fn r1_block_003_link_abort() {
+        partial(3, false)
+    }
+}

@@ -84,6 +84,8 @@ fn probe_with(
         ".agenthub-probe-{:016x}",
         getrandom::u64().map_err(|_| Error::InvalidState)?
     ));
+    #[cfg(all(test, unix))]
+    super::swaps::hit("probe", root);
     let tier = match symlink(source, &path) {
         Ok(()) => Tier::Symlink,
         #[cfg(windows)]
@@ -120,12 +122,18 @@ pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
         return Err(Error::SkillConflict);
     }
     absent(target)?;
+    #[cfg(all(test, unix))]
+    super::swaps::hit("install", target);
     fs::create_dir(target)?;
     for (key, content) in tree {
         let path = native(target, &key);
         parent(&path)?;
         if let Some(bytes) = content {
             let mut file = fs::File::create_new(&path)?;
+            #[cfg(all(test, unix))]
+            if super::swaps::hit("write", &path) {
+                return Err(Error::ConcurrentWrite);
+            }
             file.write_all(&bytes)?;
             #[cfg(unix)]
             {
@@ -153,6 +161,8 @@ pub fn remove_copy(path: &Path, expected: &str) -> Result<(), Error> {
     for (key, content) in tree.into_iter().rev() {
         let file = native(path, &key);
         direct(&file)?;
+        #[cfg(all(test, unix))]
+        super::swaps::hit("prune", path);
         if content.is_some() {
             fs::remove_file(file)?
         } else {
@@ -228,6 +238,8 @@ impl Link {
         if let Tier::ManagedCopy { hash } = &self.tier {
             return remove_copy(path, hash);
         }
+        #[cfg(all(test, unix))]
+        super::swaps::hit("unlink", path);
         Ok(unlink(path)?)
     }
 }

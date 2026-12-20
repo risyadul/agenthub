@@ -37,6 +37,8 @@ pub(crate) fn read(root: &Path) -> Result<Tree, Error> {
                 tree.insert(key.clone(), None);
                 visit(&path, &format!("{key}/"), tree)?;
             } else if meta.is_file() {
+                #[cfg(all(test, unix))]
+                super::swaps::hit("read", &path);
                 tree.insert(key, Some(fs::read(path)?));
             } else {
                 return Err(Error::InvalidSkill);
