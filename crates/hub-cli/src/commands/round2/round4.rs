@@ -192,3 +192,89 @@ fn replacement_at(point: &'static str) {
         .pending_skills
         .is_none());
 }
+
+fn policy_intent(c: &Case) -> skills::Pending {
+    c.config("enabled_harnesses=['codex']\n[skills.a]\nmanual_only=true");
+    skills::FAIL_AT.set(Some("intent"));
+    assert!(sync::run(&c.paths, false, vec![]).is_err());
+    let pending = Store::open(&c.paths)
+        .unwrap()
+        .ledger
+        .pending_skills
+        .unwrap();
+    assert_eq!(pending.in_flight, Some(0));
+    assert!(!pending.identities.contains_key(&c.src.join("agents")));
+    pending
+}
+
+fn independent_policy(applied: bool) {
+    let c = Case::new();
+    let parent = c.src.join("agents");
+    let file = parent.join("openai.yaml");
+    let link = c.paths.home().unwrap().join(".agents/skills/a");
+    let ledger = c.paths.data_dir().join("state.json");
+    let pending = policy_intent(&c);
+    assert!(!parent.exists());
+    let evidence = fs::read(&ledger).unwrap();
+    let bytes = b"policy:\n  allow_implicit_invocation: false\n";
+    assert_eq!(
+        pending.files[&file],
+        [None, skills::fingerprint(Some(bytes))]
+    );
+    fs::create_dir(&parent).unwrap();
+    fs::write(&file, bytes).unwrap();
+    let identity = skills::artifact::identity(&parent).unwrap();
+    let stamp = file.metadata().unwrap().modified().unwrap();
+    let parent_stamp = parent.metadata().unwrap().modified().unwrap();
+
+    let result = c.recover(applied);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), stamp);
+    assert_eq!(skills::artifact::identity(&parent).unwrap(), identity);
+    assert_eq!(parent.metadata().unwrap().modified().unwrap(), parent_stamp);
+    assert!(result.is_err());
+    assert_eq!(
+        fs::symlink_metadata(&link).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), evidence);
+
+    let moved = c.src.join("independent");
+    fs::rename(&parent, &moved).unwrap();
+    c.recover(applied).unwrap();
+    let state = Store::open(&c.paths).unwrap().ledger;
+    assert!(state.pending_skills.is_none());
+    assert_eq!(state.active.contains(&pending.tx_id), applied);
+    assert_eq!(link.exists(), applied);
+    if applied {
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        rollback::run(&c.paths, None, false, None).unwrap();
+    }
+    assert!(!parent.exists());
+    assert_eq!(skills::artifact::identity(&moved).unwrap(), identity);
+    assert_eq!(fs::read(moved.join("openai.yaml")).unwrap(), bytes);
+}
+
+#[test]
+fn r5_block_013_apply_refuses_unclaimed_parent() {
+    independent_policy(true)
+}
+
+#[test]
+fn r5_block_013_abort_refuses_unclaimed_parent() {
+    independent_policy(false)
+}
+
+#[test]
+fn r5_block_013_preexisting_parent_remains_user_owned() {
+    let c = Case::new();
+    let parent = c.src.join("agents");
+    fs::create_dir(&parent).unwrap();
+    let identity = skills::artifact::identity(&parent).unwrap();
+    policy_intent(&c);
+    c.recover(true).unwrap();
+    assert!(parent.join("openai.yaml").is_file());
+    rollback::run(&c.paths, None, false, None).unwrap();
+    assert_eq!(skills::artifact::identity(&parent).unwrap(), identity);
+    assert!(fs::read_dir(parent).unwrap().next().is_none());
+}

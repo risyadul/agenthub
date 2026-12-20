@@ -90,14 +90,24 @@ fn steps<'a>(
     Ok(result)
 }
 impl Step<'_> {
-    fn check_binding(&self, store: &Store) -> Result<(), Error> {
-        match self {
-            Self::Link(_, _, path) => artifact::check_claim(store, path),
-            Self::Policy(_, 1, path) => {
-                check_parent(store, path.parent().ok_or(Error::InvalidSkill)?)
-            }
-            _ => Ok(()),
-        }
+    fn check_binding(&self, store: &Store, states: [&State; 2]) -> Result<(), Error> {
+        // Either endpoint can own the generated directory. Compensation
+        // reverses the same step, including its ownership requirements.
+        let generated = match self {
+            Self::Link(_, _, path) => return artifact::check_claim(store, path),
+            Self::Policy(name, 1, _) => states.iter().any(|state| {
+                state
+                    .policies
+                    .get(*name)
+                    .is_some_and(|pair| pair[1].remove_agents())
+            }),
+            _ => false,
+        };
+        check_parent(
+            store,
+            self.path().parent().ok_or(Error::InvalidSkill)?,
+            generated,
+        )
     }
 
     fn path(&self) -> &Path {
@@ -183,7 +193,7 @@ impl Step<'_> {
         let path = self.path();
         let pair = images.get(path).ok_or(Error::InvalidState)?;
         let parent = path.parent().ok_or(Error::InvalidSkill)?;
-        check_parent(store, parent)?;
+        self.check_binding(store, [from, to])?;
         let patch = |raw: Option<&[u8]>| {
             if fingerprint(raw) != pair[1 - side] {
                 return Err(Error::ConcurrentWrite);
@@ -200,6 +210,7 @@ impl Step<'_> {
             return Ok(());
         }
         if output.is_none() {
+            self.check_binding(store, [from, to])?;
             skills::remove_generated(store, path, &raw.ok_or(Error::ConcurrentWrite)?)?;
         } else {
             if matches!(self, Self::Manifest(..)) {
@@ -209,21 +220,8 @@ impl Step<'_> {
                 remember_parent(store, parent)?;
                 store.save()?;
             }
-            if let Step::Policy(name, 1, _) = self {
-                if policy(to, name, 1).remove_agents()
-                    && !store
-                        .ledger
-                        .pending_skills
-                        .as_ref()
-                        .ok_or(Error::InvalidState)?
-                        .identities
-                        .contains_key(parent)
-                {
-                    return Err(Error::PathChanged);
-                }
-            }
             CasFileWriter::default().update(path, |raw| {
-                check_parent(store, parent)?;
+                self.check_binding(store, [from, to])?;
                 patch(raw)?.ok_or(Error::ConcurrentWrite)
             })?;
         }
@@ -231,7 +229,7 @@ impl Step<'_> {
     }
 }
 
-fn check_parent(store: &Store, path: &Path) -> Result<(), Error> {
+fn check_parent(store: &Store, path: &Path, generated: bool) -> Result<(), Error> {
     let pending = store
         .ledger
         .pending_skills
@@ -252,6 +250,10 @@ fn check_parent(store: &Store, path: &Path) -> Result<(), Error> {
         if artifact::identity(path)? != *expected {
             return Err(Error::PathChanged);
         }
+    } else if generated {
+        // Only absence permits an unclaimed parent. A matching YAML file
+        // cannot substitute for the durable identity saved after mkdir.
+        artifact::check_claim(store, path)?;
     }
     Ok(())
 }
@@ -366,7 +368,7 @@ impl Run<'_> {
         // The only admissible public identity was pinned before removal or
         // durably recorded at the private staging name before publication.
         for step in steps {
-            step.check_binding(store)?;
+            step.check_binding(store, self.states)?;
         }
         if let Some(work) = &store.ledger.skill_artifact {
             let step = steps
@@ -442,7 +444,7 @@ impl Run<'_> {
                     .in_flight = Some(i);
                 store.save()?;
             }
-            step.check_binding(store)?;
+            step.check_binding(store, self.states)?;
             if !uncertain || step.verify(to, &self.files, side).is_err() {
                 match step {
                     Step::Link(id, name, path) => {
@@ -462,11 +464,11 @@ impl Run<'_> {
                     }
                 }
             }
-            step.check_binding(store)?;
+            step.check_binding(store, self.states)?;
             store.checkpoint_skills(i, side)?;
         }
         for step in steps {
-            step.check_binding(store)?;
+            step.check_binding(store, self.states)?;
             step.verify(to, &self.files, side)?
         }
         for (id, links) in &to.links {
