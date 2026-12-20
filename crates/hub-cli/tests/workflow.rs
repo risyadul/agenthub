@@ -511,3 +511,23 @@ fn r1_unmanaged_integer_survives_both_writes_exactly() {
             .contains(&format!(r#""setting": {number}"#)));
     }
 }
+
+#[test]
+fn r1_case_only_replacement_requires_resolution_and_is_reversible() {
+    for choice in ["takeover", "rename:alternate", "exclude"] {
+        let f = Fixture::new();
+        f.configure("command='managed'");
+        f.run(&["sync"], 0);
+        let external = json!({"mcpServers":{"Demo":{"command":"external"}}});
+        f.seed(&external);
+        for args in [&["status", "--json"][..], &["sync", "--dry-run"], &["sync"]] {
+            assert!(f.run(args, 2).contains("FIRST_SYNC_COLLISION"));
+            assert_eq!(f.document(), external);
+        }
+        f.run(&["sync", "--collision", &format!("demo={choice}")], 0);
+        f.run(&["status"], 0);
+        f.run(&["rollback"], 0);
+        assert_eq!(f.document(), external);
+        assert!(f.run(&["status"], 2).contains("FIRST_SYNC_COLLISION"));
+    }
+}

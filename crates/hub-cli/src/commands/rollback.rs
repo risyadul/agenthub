@@ -23,15 +23,13 @@ pub fn run(paths: &HostPaths, tx: Option<String>, prune: bool) -> Result<u8, Err
     };
     // A deletion has no live owner. Check chronological history as well,
     // including later deletions under a different spelling of this name.
+    let touched = file.touched_names();
     for newer in active.iter().rev().take_while(|id| **id != tx) {
         let journal = session.store.journal(newer)?;
         if journal.files.iter().any(|other| {
             other.path == file.path
                 && other.harness == file.harness
-                && other
-                    .edits
-                    .keys()
-                    .any(|key| file.edits.keys().any(|k| k.eq_ignore_ascii_case(key)))
+                && !other.touched_names().is_disjoint(&touched)
         }) {
             return Err(Error::StaleTransaction);
         }

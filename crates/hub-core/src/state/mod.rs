@@ -109,6 +109,28 @@ pub struct FilePatch {
     pub after: Ownership,
 }
 
+impl FilePatch {
+    pub fn touched_names(&self) -> std::collections::BTreeSet<String> {
+        self.edits
+            .keys()
+            .chain(
+                self.before
+                    .keys
+                    .keys()
+                    .filter(|k| !self.after.keys.contains_key(*k)),
+            )
+            .chain(
+                self.before
+                    .choices
+                    .keys()
+                    .chain(self.after.choices.keys())
+                    .filter(|k| self.before.choices.get(*k) != self.after.choices.get(*k)),
+            )
+            .map(|name| name.to_ascii_lowercase())
+            .collect()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Journal {
     pub tx_id: String,

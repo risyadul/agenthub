@@ -25,7 +25,11 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         .map(|(id, kind)| (redact::text(&id), kind))
         .collect();
     let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
-    let diff = session.adapter.diff(&session.entries, &plan.patch)?;
+    let diff = if plan.collisions.is_empty() {
+        session.adapter.diff(&session.entries, &plan.patch)?
+    } else {
+        String::new()
+    };
     if as_json {
         println!(
             "{}",

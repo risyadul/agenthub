@@ -25,13 +25,13 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         return Ok(0);
     };
     let plan = session.plan(&choices)?;
-    print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
     if !plan.collisions.is_empty() {
         for id in &plan.collisions {
             eprintln!("FIRST_SYNC_COLLISION {}. Use --collision SERVER=takeover, rename:ALIAS or exclude.",redact::text(id));
         }
         return Ok(2);
     }
+    print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
     if plan.unsafe_for_backup() {
         if dry {
             eprintln!("{}", Error::UnsafeJournal);

@@ -94,6 +94,7 @@ impl Target<'_> {
         let mut edits = BTreeMap::new();
         let mut collisions = vec![];
         let mut wanted = BTreeSet::new();
+        let mut unresolved = BTreeSet::new();
         let mut used = BTreeSet::new();
         for (source, mut value) in desired {
             let id = source.to_ascii_lowercase();
@@ -143,6 +144,7 @@ impl Target<'_> {
                     && owned.is_none()
                     && !matches!(resolution, Some(Resolution::Takeover)))
             {
+                unresolved.insert(name.to_ascii_lowercase());
                 collisions.push(source);
                 continue;
             }
@@ -171,12 +173,18 @@ impl Target<'_> {
             return Err(Error::InvalidCollision);
         }
         for key in self.ownership.keys.keys() {
-            if wanted.contains(&key.to_ascii_lowercase())
-                && (edits.contains_key(key) || self.entries.contains_key(key))
+            if unresolved.contains(&key.to_ascii_lowercase())
+                || wanted.contains(&key.to_ascii_lowercase())
+                    && (edits.contains_key(key) || self.entries.contains_key(key))
             {
                 continue;
             }
             after.keys.remove(key);
+            // The old spelling can already be gone. This is an ownership
+            // change only, never a second edit of a case-equivalent key.
+            if !self.entries.contains_key(key) {
+                continue;
+            }
             edits.insert(
                 key.clone(),
                 Edit {
@@ -236,6 +244,16 @@ impl Target<'_> {
                     secret_refs: vec![],
                 },
             );
+        }
+        for key in patch.before.keys.keys().chain(patch.after.keys.keys()) {
+            if patch.before.keys.get(key) == patch.after.keys.get(key) {
+                continue;
+            }
+            if self.ownership.keys.get(key) != patch.after.keys.get(key)
+                || (!patch.edits.contains_key(key) && self.entries.contains_key(key))
+            {
+                return Err(Error::StaleTransaction);
+            }
             match patch.before.keys.get(key) {
                 Some(owner) => {
                     after.keys.insert(key.clone(), owner.clone());
