@@ -216,7 +216,21 @@ pub trait HarnessAdapter {
         if patch.harness != self.id() || self.target_path(paths)? != patch.path {
             return Err(Error::PathChanged);
         }
-        if patch.edits.values().all(|edit| edit.previous == edit.new) {
+        // Taking ownership of an identical entry still needs a live CAS
+        // check. Only ledger-only changes can skip the harness entirely.
+        if patch.edits.values().any(|edit| {
+            edit.previous
+                .iter()
+                .chain(&edit.new)
+                .any(|v| !hub_core::state::safe_entry(v))
+        }) {
+            return Err(Error::UnsafeJournal);
+        }
+        if patch
+            .edits
+            .values()
+            .all(|edit| edit.previous.is_none() && edit.new.is_none())
+        {
             return Ok(());
         }
         CasFileWriter::default().update(&patch.path, |raw| {

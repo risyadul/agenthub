@@ -114,7 +114,7 @@ fn lifecycle_preserves_all_siblings_and_detects_both_kinds_of_drift() {
             .update(&f.target, |_| Ok(raw.as_bytes().to_vec()))
             .unwrap();
         let diff = f.run(&["sync", "--dry-run"], 2);
-        assert!(diff.contains("@@"));
+        assert!(diff.contains("@@") && diff.contains("<REDACTED>"));
         assert_eq!(fs::read_to_string(&f.target).unwrap(), raw);
         assert!(!f.paths.data_dir().join("state.json").exists());
         assert!(f.run(&["sync"], 0).contains("Restart Needed"));

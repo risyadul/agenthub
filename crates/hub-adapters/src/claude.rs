@@ -185,6 +185,44 @@ mod tests {
     use super::*;
     use hub_core::config::{Config, Kind};
     #[test]
+    fn identical_takeover_cannot_claim_a_concurrent_edit() {
+        use hub_core::{
+            fs::{CasFileWriter, ProcessLock},
+            planner::Resolution,
+            HostEnv,
+        };
+        use std::collections::BTreeMap;
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
+        let lock = ProcessLock::lock(&paths).unwrap();
+        let path = ClaudeAdapter.target_path(&paths).unwrap();
+        let entries = Entries::from([("demo".into(), json!({"command":"fixture"}))]);
+        let plan = ClaudeAdapter
+            .plan(
+                path.clone(),
+                &entries,
+                &Default::default(),
+                entries.clone(),
+                &BTreeMap::from([("demo".into(), Resolution::Takeover)]),
+            )
+            .unwrap();
+        let concurrent = br#"{"mcpServers":{"demo":{"command":"externally-edited"}}}"#;
+        CasFileWriter::default()
+            .update(&path, |_| Ok(concurrent.to_vec()))
+            .unwrap();
+        assert!(matches!(
+            ClaudeAdapter.apply(&paths, &lock, &plan.patch),
+            Err(Error::ConcurrentWrite)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), concurrent);
+    }
+
+    #[test]
     fn oauth_is_native_and_timeout_is_in_milliseconds() {
         let config=Config::parse(Kind::Mcp,"schema_version=1\n[servers.example]\ntransport='streamable-http'\nurl='https://example.invalid/mcp'\nauth='oauth'\ntimeout_sec=12\n[servers.example.harnesses.claude]\nname='custom'").unwrap();
         let entries = ClaudeAdapter.desired(&config).unwrap();
