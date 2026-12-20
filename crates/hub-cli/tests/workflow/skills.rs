@@ -885,3 +885,137 @@ fn aborted_takeover_cleanup_failure_keeps_marker_for_explicit_prune() {
     assert_eq!(f.run(&["secret", "list"], 0), uri);
     assert_eq!(fs::read(&f.target).unwrap(), harness);
 }
+
+#[cfg(unix)]
+mod r4_forward {
+    use super::*;
+    use std::{
+        os::unix::fs::{symlink, PermissionsExt},
+        process::{Output, Stdio},
+        time::{Duration, Instant},
+    };
+
+    // The fixtures start with only init's process lock. Check the entire
+    // data root, including any new runtime, ledger, journal or pending intent.
+    fn assert_refused(
+        f: &Fixture,
+        before: &[(PathBuf, SystemTime, Vec<u8>)],
+        dry: Option<Output>,
+        apply: Output,
+    ) {
+        let home = f.home.path();
+        let unchanged = snapshot(f.paths.data_dir()) == before;
+        let harness = f.target.exists() || home.join(".claude").exists();
+        let state = f.paths.data_dir().join("state.json");
+        let pending = state.exists()
+            && !serde_json::from_slice::<Value>(&fs::read(state).unwrap()).unwrap()
+                ["pending_skills"]
+                .is_null();
+        // Valid configuration is back in place. Exit 2 means ordinary
+        // pending changes, whereas a recovery requirement exits 1.
+        let status = f.command(&["status", "--json"]).output().unwrap();
+        let recovery = String::from_utf8_lossy(&status.stderr).contains("requires recovery");
+        let dry_code = dry.map(|output| output.status.code());
+        let apply_code = apply.status.code();
+        let status_code = status.status.code();
+        assert!(
+            dry_code.is_none_or(|code| code == Some(1))
+                && apply_code == Some(1)
+                && unchanged && !harness && !pending && !recovery && status_code == Some(2),
+            "dry={dry_code:?} apply={apply_code:?} data_unchanged={unchanged} harness_created={harness} pending_skills={pending} recovery={recovery} status={status_code:?}"
+        );
+        let report: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(report["clean"], false);
+        f.run(&["sync"], 0);
+        f.run(&["status"], 0);
+    }
+
+    #[test]
+    fn redirected_hub_leaf_refuses_dry_run_and_apply_before_writes() {
+        let f = Fixture::new();
+        f.configure("command='runner'");
+        let source = skill(&f.paths.config_dir().join("skills"), "demo");
+        let hub = f.paths.config_dir().join("hub.toml");
+        let valid = f.home.path().join("direct.toml");
+        fs::rename(&hub, &valid).unwrap();
+        symlink(&valid, &hub).unwrap();
+        let before = snapshot(f.paths.data_dir());
+        let dry = f.command(&["sync", "--dry-run"]).output().unwrap();
+        assert!(
+            snapshot(f.paths.data_dir()) == before
+                && !f.target.exists()
+                && !f.home.path().join(".claude").exists()
+        );
+        let apply = f.command(&["sync"]).output().unwrap();
+        assert_eq!(fs::read_link(&hub).unwrap(), valid);
+        assert_eq!(
+            fs::read_to_string(source.join("SKILL.md")).unwrap(),
+            MARKDOWN
+        );
+        fs::remove_file(&hub).unwrap();
+        fs::rename(valid, hub).unwrap();
+        assert_refused(&f, &before, Some(dry), apply);
+    }
+
+    #[test]
+    fn include_revoked_during_probe_refuses_before_skill_preparation_or_mcp() {
+        let f = Fixture::new();
+        f.configure("command='runner'");
+        let home = f.home.path();
+        let kit = home.join("kit");
+        skill(&kit, "alpha");
+        skill(&kit, "demo");
+        let sources = snapshot(&kit);
+        configure(
+            &f,
+            "'claude'",
+            &format!("{MOUNT}include=['alpha','demo']\n"),
+        );
+        let bin = home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let probe = bin.join("claude");
+        fs::write(
+            &probe,
+            concat!(
+                "#!/bin/sh\n",
+                "test \"$1\" = --version || exit 1\n",
+                ": > entered\n",
+                "i=0\n",
+                "while test ! -e resume; do\n",
+                "  i=$((i+1))\n",
+                "  test \"$i\" -lt 800 || exit 1\n",
+                "  /bin/sleep 0.025\n",
+                "done\n",
+                "echo '9.0.0'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = snapshot(f.paths.data_dir());
+        let mut child = f
+            .command(&["sync"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !home.join("entered").exists()
+            && Instant::now() < deadline
+            && child.try_wait().unwrap().is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let entered = home.join("entered").exists();
+        configure(&f, "'claude'", &format!("{MOUNT}include=['alpha']\n"));
+        fs::write(home.join("resume"), "").unwrap();
+        let apply = child.wait_with_output().unwrap();
+        assert!(entered, "version probe barrier not reached");
+        assert!(snapshot(&kit) == sources);
+        let conflict = String::from_utf8_lossy(&apply.stderr)
+            .contains(&hub_core::Error::ConcurrentWrite.to_string());
+        assert_refused(&f, &before, None, apply);
+        assert!(conflict, "expected an input conflict");
+        assert!(home.join(ROOTS[0]).join("alpha").is_symlink());
+        assert!(!home.join(ROOTS[0]).join("demo").exists());
+    }
+}
