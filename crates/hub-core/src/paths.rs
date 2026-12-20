@@ -357,6 +357,23 @@ impl HostPaths {
         Ok(())
     }
 
+    /// Pin the dashboard's private runtime directory and open its own
+    /// instance lock. Holding this must never block sync or secret access.
+    pub fn open_ui_lock(&self) -> Result<fs::File, Error> {
+        self.create_data_dir()?;
+        let relative = Path::new("run/process.lock");
+        let path = self.data.join(relative);
+        if self.destination(relative)? != path {
+            return Err(Error::PathChanged);
+        }
+        let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
+        let lock = permissions::lock_file(&path, &binding)?;
+        if self.destination(relative)? != path {
+            return Err(Error::PathChanged);
+        }
+        Ok(lock)
+    }
+
     pub(crate) fn open_lock(&self) -> Result<fs::File, Error> {
         let name = Path::new(crate::fs::lock::LOCK_NAME);
         let expected = self.data.join(name);

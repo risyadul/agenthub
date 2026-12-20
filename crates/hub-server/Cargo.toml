@@ -11,3 +11,18 @@ headless-no-ui = []
 
 [dev-dependencies]
 tempfile.workspace = true
+ts-rs = "12"
+tower = { version = "0.5", features = ["util"] }
+
+[dependencies]
+hub-core = { path = "../hub-core" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "macros"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+include_dir = "0.7"
+subtle = "2"
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
