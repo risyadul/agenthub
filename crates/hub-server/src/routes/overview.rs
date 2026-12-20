@@ -1,5 +1,5 @@
 use crate::{
-    dto::{Diagnostic, Doctor},
+    dto::{Diagnostic, Doctor, Overview},
     App,
 };
 use axum::{extract::State, http::StatusCode, Json};
@@ -14,7 +14,7 @@ pub(crate) async fn overview(State(app): State<App>) -> Reply {
             hub_core::Error::LockBusy => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
         })?;
-        Ok(Json(redact::json(&json!(snapshot))))
+        Ok(Json(redacted_overview(&snapshot)))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -40,4 +40,29 @@ pub(crate) async fn doctor(State(app): State<App>) -> Reply {
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+// Give each masked assignment a stable label within this response. Detect
+// masking after structural redaction, including context-sensitive array rules.
+// Raw names are only lookup keys and never copied back into the output.
+fn redacted_overview(snapshot: &Overview) -> Value {
+    let mut output = redact::json(&json!(snapshot));
+    let mut masked = std::collections::BTreeMap::new();
+    for (i, row) in snapshot.harnesses.iter().enumerate() {
+        for (field, names) in [
+            ("servers", &row.servers),
+            ("skills", &row.skills),
+            ("pending", &row.pending),
+        ] {
+            for (j, name) in names.iter().enumerate() {
+                let label = &mut output["harnesses"][i][field][j];
+                if label.as_str() != Some(name) || name.starts_with(redact::MASK) {
+                    let next = masked.len() + 1;
+                    let index = masked.entry(name).or_insert(next);
+                    *label = Value::String(format!("{}#{index}", redact::MASK));
+                }
+            }
+        }
+    }
+    output
 }

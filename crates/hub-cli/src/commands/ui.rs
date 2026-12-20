@@ -8,7 +8,11 @@ use hub_server::{
     dto::{Harness, Overview},
     Options,
 };
-use std::{collections::BTreeSet, fs, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    time::Duration,
+};
 
 fn duration(input: &str) -> Result<Duration, String> {
     let (number, unit) = match input.as_bytes().last() {
@@ -77,14 +81,16 @@ pub fn run(paths: HostPaths, args: &ArgMatches) -> Result<u8, Error> {
 
 fn skills(paths: &HostPaths, hub: &Config, id: &str) -> Result<Vec<String>, Error> {
     let root = paths.config_dir().join("skills");
-    let mut names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     if root.is_dir() && !root.is_symlink() {
         for dir in fs::read_dir(root)? {
             let dir = dir?;
             if dir.file_type()?.is_dir() && dir.path().join("SKILL.md").is_file() {
                 if let Ok(name) = dir.file_name().into_string() {
-                    if validate_id(&name).is_ok() {
-                        names.insert(name);
+                    if validate_id(&name).is_ok()
+                        && names.insert(name.to_ascii_lowercase(), name).is_some()
+                    {
+                        return Err(hub_core::config::ConfigError::Collision.into());
                     }
                 }
             }
@@ -111,13 +117,15 @@ fn skills(paths: &HostPaths, hub: &Config, id: &str) -> Result<Vec<String>, Erro
             )?
             .is_some()
             {
-                names.insert(name.into());
+                names
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(|| name.to_owned());
             } else {
-                names.remove(name);
+                names.remove(&name.to_ascii_lowercase());
             }
         }
     }
-    Ok(names.into_iter().collect())
+    Ok(names.into_values().collect())
 }
 
 fn overview(paths: &HostPaths) -> Result<Overview, Error> {
@@ -164,4 +172,27 @@ fn overview(paths: &HostPaths) -> Result<Overview, Error> {
         initialized: true,
         harnesses,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_case_colliding_skill_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = HostPaths::resolve(&hub_core::HostEnv::isolated(home.path())).unwrap();
+        let root = paths.config_dir().join("skills");
+        for name in ["Sql-Review", "sql-review"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), "").unwrap();
+        }
+        if fs::read_dir(&root).unwrap().count() == 2 {
+            let hub = Config::parse(Kind::Hub, "schema_version=1").unwrap();
+            assert!(matches!(
+                skills(&paths, &hub, "codex"),
+                Err(Error::Config(hub_core::config::ConfigError::Collision))
+            ));
+        }
+    }
 }
