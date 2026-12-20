@@ -154,10 +154,10 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         }
         skills.prepare(paths, &store.ledger.skills)?;
         let mut journal = Journal::new(Vec::new())?;
-        journal.skills = Some(hub_core::skills::Change {
-            before: store.ledger.skills.clone(),
-            after: skills.after.clone(),
-        });
+        journal.skills = Some(hub_adapters::skills::change(
+            store.ledger.skills.clone(),
+            skills.after,
+        )?);
         store.record(&journal)?;
         hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
         println!("Applied skill transaction {}", journal.tx_id);

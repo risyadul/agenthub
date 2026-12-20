@@ -88,6 +88,7 @@ impl Case {
             .insert(HarnessId::Claude, self.live.parent().unwrap().to_owned());
         let mut journal = Journal::new(vec![])?;
         journal.skills = Some(skills::Change {
+            undo: Default::default(),
             before: skills::State::default(),
             after,
         });
@@ -229,6 +230,9 @@ fn r2_warn_005_isolated_link() {
 }
 
 fn manifest(codex: bool, abort: bool) {
+    toggle(codex, abort, false)
+}
+fn toggle(codex: bool, abort: bool, edited: bool) {
     let c = Case::new();
     let b = c.src.with_file_name("b");
     fs::create_dir(&b).unwrap();
@@ -255,6 +259,19 @@ fn manifest(codex: bool, abort: bool) {
     };
     settings(only);
     c.sync();
+    if edited {
+        let text = fs::read_to_string(&path).unwrap();
+        let changed = if codex {
+            text.replace(
+                "[[skills.config]]\nname = \"b\"",
+                "# user note\n[[skills.config]]\nname = \"b\"",
+            )
+        } else {
+            text.replace(",\"a\",\"b\"", ",  \"a\",\n  \"b\"")
+        };
+        assert_ne!(text, changed);
+        fs::write(&path, changed).unwrap();
+    }
     let original = fs::read(&path).unwrap();
     settings(enabled);
     if abort {
@@ -271,8 +288,10 @@ fn manifest(codex: bool, abort: bool) {
         .ledger
         .pending_skills
         .is_none());
-    rollback::run(&c.paths, None, false, None).unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    if !edited {
+        rollback::run(&c.paths, None, false, None).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
 }
 #[test]
 fn r2_block_008_codex_abort() {
@@ -373,4 +392,15 @@ fn r2_block_007_nested_directory_preflight() {
         .is_none());
     c.sync();
     assert!(!c.live.exists());
+}
+
+#[test]
+fn r2_block_008_live_codex_comment() {
+    toggle(true, true, true);
+    toggle(true, false, true)
+}
+#[test]
+fn r2_block_008_live_json_whitespace() {
+    toggle(false, true, true);
+    toggle(false, false, true)
 }

@@ -102,7 +102,17 @@ impl State {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct ManifestUndo {
+    pub before: Option<String>,
+    pub after: Option<String>,
+    // Byte positions and removed generated syntax only (including separators).
+    pub insertions: Vec<(usize, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Change {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub undo: BTreeMap<HarnessId, ManifestUndo>,
     pub before: State,
     pub after: State,
 }

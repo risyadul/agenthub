@@ -165,6 +165,15 @@ pub(crate) fn exclusions(
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
 ) -> Result<Option<Vec<u8>>, Error> {
+    exclusions_with_undo(raw, old, next, &mut vec![])
+}
+
+pub(crate) fn exclusions_with_undo(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+    undo: &mut Vec<(usize, String)>,
+) -> Result<Option<Vec<u8>>, Error> {
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
     let bytes = raw.unwrap_or(b"{}");
@@ -221,10 +230,11 @@ pub(crate) fn exclusions(
         return Ok(raw.map(Vec::from));
     }
     // Work backwards so offsets into the borrowed raw array remain valid.
+    let base = original.as_ptr() as usize;
     for span in ranges.into_iter().rev() {
         let prefix = array[..span.start].trim_end();
-        if prefix.ends_with(',') {
-            array.replace_range(prefix.len() - 1..span.end, "");
+        let removed = if prefix.ends_with(',') {
+            prefix.len() - 1..span.end
         } else {
             let tail = array[span.end..].trim_start();
             let end = if tail.starts_with(',') {
@@ -232,8 +242,15 @@ pub(crate) fn exclusions(
             } else {
                 span.end
             };
-            array.replace_range(span.start..end, "");
-        }
+            span.start..end
+        };
+        // The span contains one verified owned JSON string, a comma if
+        // present, and only the intervening JSON whitespace.
+        undo.push((
+            base - bytes.as_ptr() as usize + removed.start,
+            array[removed.clone()].to_owned(),
+        ));
+        array.replace_range(removed, "");
     }
     // An ordinal of zero owns the following comma. Later tokens own
     // the preceding comma. Keep the unmanaged whitespace on its original side.
@@ -275,6 +292,8 @@ pub(crate) fn exclusions(
         let start = v.get().as_ptr() as usize - bytes.as_ptr() as usize;
         let end = start + v.get().len();
         if old.created_exclude && kept == 0 && text[..start].ends_with("\"exclude\":") {
+            // A generated field is handled by the normal field inverse.
+            undo.clear();
             let key = start - "\"exclude\":".len();
             let prefix = text[..key].trim_end();
             let tail = text[end..].trim_start();

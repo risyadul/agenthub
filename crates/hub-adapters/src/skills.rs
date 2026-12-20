@@ -267,7 +267,7 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
 }
 
 mod transaction;
-pub use transaction::{commit, recover};
+pub use transaction::{change, commit, recover};
 
 #[cfg(test)]
 mod tests {

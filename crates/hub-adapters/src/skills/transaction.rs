@@ -9,13 +9,14 @@ use hub_core::{
         linker::{self, Link, Tier},
         policies::{self, Policy},
         tree_hash::tree_hash,
+        Change, ManifestUndo,
     },
     state::{Journal, Store},
 };
 use std::collections::BTreeMap;
 
 enum Step<'a> {
-    Manifest(HarnessId, &'a Path, Render),
+    Manifest(HarnessId, &'a Path, Render, Option<&'a ManifestUndo>),
     Policy(&'a str, usize, PathBuf),
     Link(HarnessId, &'a str, PathBuf),
 }
@@ -35,12 +36,21 @@ fn steps<'a>(
     paths: &HostPaths,
     before: &'a State,
     after: &'a State,
+    journal: &'a Journal,
 ) -> Result<Vec<Step<'a>>, Error> {
     validate(paths, before)?;
     validate(paths, after)?;
     let mut result = Vec::new();
     for (id, path, render) in manifests(before, after) {
-        result.push(Step::Manifest(id, path, render));
+        result.push(Step::Manifest(
+            id,
+            path,
+            render,
+            journal
+                .skills
+                .as_ref()
+                .and_then(|change| change.undo.get(&id)),
+        ));
     }
     for name in before
         .policies
@@ -82,7 +92,7 @@ fn steps<'a>(
 impl Step<'_> {
     fn path(&self) -> &Path {
         match self {
-            Self::Manifest(_, p, _) => p,
+            Self::Manifest(_, p, _, _) => p,
             Self::Policy(_, _, p) | Self::Link(_, _, p) => p,
         }
     }
@@ -94,7 +104,7 @@ impl Step<'_> {
         raw: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>, Error> {
         match self {
-            Self::Manifest(id, path, render) => {
+            Self::Manifest(id, path, render, undo) => {
                 if config_path(paths, *id)? != *path {
                     return Err(Error::PathChanged);
                 }
@@ -102,6 +112,19 @@ impl Step<'_> {
                 let result = render(raw, old, &mut projected)?;
                 if projected != *new {
                     return Err(Error::SkillConflict);
+                }
+                if let Some(layout) = undo.filter(|u| u.after == fingerprint(raw)) {
+                    // The semantic renderer above still validates ownership.
+                    // Use offsets only against the exact recorded image.
+                    let original = reinsert(raw, &layout.insertions)?;
+                    let mut check = old.clone();
+                    if fingerprint(Some(&original)) != layout.before
+                        || render(Some(&original), new, &mut check)?.as_deref() != raw
+                        || check != *old
+                    {
+                        return Err(Error::SkillConflict);
+                    }
+                    return Ok(Some(original));
                 }
                 Ok(result)
             }
@@ -400,6 +423,54 @@ impl Run<'_> {
     }
 }
 
+fn reinsert(raw: Option<&[u8]>, insertions: &[(usize, String)]) -> Result<Vec<u8>, Error> {
+    let mut bytes = raw.unwrap_or_default().to_vec();
+    for (offset, part) in insertions.iter().rev() {
+        if *offset > bytes.len() {
+            return Err(Error::SkillConflict);
+        }
+        bytes.splice(*offset..*offset, part.bytes());
+    }
+    Ok(bytes)
+}
+
+/// Capture the removal-time positions, which can differ from the original
+/// installation if a user has since inserted comments or spaced the array.
+pub fn change(before: State, after: State) -> Result<Change, Error> {
+    let mut undo = BTreeMap::new();
+    for (id, path, _) in manifests(&before, &after) {
+        let raw = read(path)?;
+        let mut insertions = vec![];
+        let mut projected = after.clone();
+        let render = match id {
+            Codex => codex::disables_with_undo,
+            Antigravity => antigravity::exclusions_with_undo,
+            _ => return Err(Error::InvalidState),
+        };
+        let output = render(raw.as_deref(), &before, &mut projected, &mut insertions)?;
+        if projected != after {
+            return Err(Error::ConcurrentWrite);
+        }
+        if !insertions.is_empty()
+            && reinsert(output.as_deref(), &insertions).ok().as_ref() == raw.as_ref()
+        {
+            undo.insert(
+                id,
+                ManifestUndo {
+                    before: fingerprint(raw.as_deref()),
+                    after: fingerprint(output.as_deref()),
+                    insertions,
+                },
+            );
+        }
+    }
+    Ok(Change {
+        before,
+        after,
+        undo,
+    })
+}
+
 fn endpoints(journal: &Journal, rollback: bool) -> Result<[&State; 2], Error> {
     let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
     Ok(if rollback {
@@ -417,7 +488,7 @@ pub fn commit(
 ) -> Result<(), Error> {
     guard_mounts(paths)?;
     let [old, next] = endpoints(journal, rollback)?;
-    let actions = steps(paths, old, next)?;
+    let actions = steps(paths, old, next, journal)?;
     check_exclusions(paths, old, next)?;
     let mut files = Images::new();
     for action in &actions {
@@ -465,7 +536,7 @@ pub fn recover(
     {
         return Err(Error::InvalidState);
     }
-    let actions = steps(paths, states[0], states[1])?;
+    let actions = steps(paths, states[0], states[1], &journal)?;
     Run {
         paths,
         tx,

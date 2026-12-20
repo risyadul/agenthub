@@ -323,7 +323,14 @@ impl Link {
         let name = leaf(path)?;
         let entry = pin.entry(name)?;
         if let Some(store) = &tracking {
-            artifact::check_claim(store, path)?;
+            let pending = store
+                .ledger
+                .pending_skills
+                .as_ref()
+                .ok_or(Error::InvalidState)?;
+            if pending.identities.get(path) != Some(&entry) {
+                return Err(Error::SkillConflict);
+            }
         }
         self.verify(path)?;
         pin.check(name, entry)?;

@@ -405,6 +405,15 @@ pub(crate) fn disables(
     old: &hub_core::skills::State,
     next: &mut hub_core::skills::State,
 ) -> Result<Option<Vec<u8>>, Error> {
+    disables_with_undo(raw, old, next, &mut vec![])
+}
+
+pub(crate) fn disables_with_undo(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+    undo: &mut Vec<(usize, String)>,
+) -> Result<Option<Vec<u8>>, Error> {
     let doc = document(raw)?;
     let text =
         std::str::from_utf8(raw.unwrap_or_default()).map_err(|_| Error::UnsupportedTargetShape)?;
@@ -446,6 +455,7 @@ pub(crate) fn disables(
     }
     let separator = removals.first().map(|span| span.start);
     for span in removals.into_iter().rev() {
+        undo.push((span.start, result[span.clone()].to_owned()));
         result.replace_range(span, "")
     }
     let active = !next.tracked_codex_disables.is_empty();
@@ -458,6 +468,7 @@ pub(crate) fn disables(
             if let Some(pos) =
                 separator.filter(|&pos| pos == result.len() && result[..pos].ends_with(nl))
             {
+                undo.push((pos - nl.len(), nl.into()));
                 result.replace_range(pos - nl.len()..pos, "");
             }
         }
