@@ -19,10 +19,17 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import assert from 'node:assert/strict'
+import {
+  assertRestricted,
+  checkSeed,
+  FixturePermissionError,
+  fixtureEnv,
+  stopServer,
+  windows,
+} from './fixture.ts'
 import type { Review } from '../src/api/generated.ts'
 
 const root = resolve(import.meta.dirname, '../..')
-const windows = process.platform === 'win32'
 const binary = resolve(
   process.argv[2] ?? root + '/target/release/agenthub' + (windows ? '.exe' : ''),
 )
@@ -33,11 +40,7 @@ const config = home + (windows ? '/APPDATA/agenthub/config/' : '/.config/agenthu
 const data = resolve(home, 'data')
 const file = home + '/.claude.json'
 const env = {
-  HOME: home,
-  USERPROFILE: home,
-  APPDATA: resolve(home, 'APPDATA'),
-  LOCALAPPDATA: resolve(home, 'LOCALAPPDATA'),
-  PATH: resolve(home, 'bin'),
+  ...fixtureEnv(home),
   AMBIENT: randomUUID(),
 }
 const secrets = [randomUUID(), randomUUID(), randomUUID(), env.AMBIENT]
@@ -57,30 +60,6 @@ function write(path: string, body: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   writeFileSync(path, body, { mode: 0o600 })
 }
-function assertRestricted(path: string) {
-  if (!windows) {
-    assert.equal(lstatSync(path).mode & 0o777, 0o600)
-    return
-  }
-  const check = spawnSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `
-    $ErrorActionPreference = 'Stop'
-    $acl = Get-Acl -LiteralPath $env:RELAY_FIXTURE
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid) { exit 1 }
-    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    if (!$rules.Count -or ($rules | Where-Object { $_.IdentityReference -ne $sid })) { exit 1 }
-  `,
-    ],
-    { env: { ...process.env, RELAY_FIXTURE: path } },
-  )
-  assert.equal(check.status, 0, 'Current user SID and protected DACL required')
-}
 function seed() {
   // Let the binary create the configuration root with its native ACL.
   assert.equal(
@@ -95,13 +74,7 @@ function seed() {
     write(config + 'mcp.toml', 'schema_version=1' + servers)
     assert.equal(spawnSync(binary, [...flags, 'sync'], { env }).status, 0)
   }
-  if (windows)
-    for (const target of [
-      file,
-      home + '/.codex/config.toml',
-      home + '/.gemini/config/mcp_config.json',
-    ])
-      assertRestricted(target)
+  checkSeed(home)
   write(config + 'hub.toml', 'schema_version=1')
   write(config + 'mcp.toml', managed)
   write(config + 'skills/code-review/SKILL.md', 'Review code changes.')
@@ -123,6 +96,7 @@ function seed() {
     assert.equal(result.status, 0, 'Fixture setup failed')
     assert(safe(String(result.stdout) + String(result.stderr)))
   }
+  assertRestricted(resolve(data, 'secrets.json'))
   write(config + 'hub.toml', "schema_version=1\nenabled_harnesses=['claude','codex','antigravity']")
   write(
     config + 'mcp.toml',
@@ -615,6 +589,8 @@ async function audit() {
     await button.click()
     await dialog.getByText('Eject complete').waitFor()
     assertRestricted(file)
+    assertRestricted(home + '/.codex/config.toml')
+    assertRestricted(home + '/.gemini/config/mcp_config.json')
     const native = readFileSync(file, 'utf8')
     assert(native.includes(secrets[0]) && !native.includes(env.AMBIENT))
     const agy = JSON.parse(readFileSync(home + '/.gemini/config/mcp_config.json', 'utf8'))
@@ -677,7 +653,7 @@ async function audit() {
       'API, keyboard and transaction checks passed. Zero violations, overflow, console or page errors, external requests, vendor logos and canary leaks.',
     )
   } finally {
-    server.kill()
+    await stopServer(server)
     await browser.close()
   }
 }
@@ -687,7 +663,11 @@ try {
 } catch (error) {
   // Playwright exceptions may contain form input or page contents.
   console.error('Dashboard check failed at', stage)
-  if (error instanceof assert.AssertionError && safe(error.message)) console.error(error.message)
+  if (
+    error instanceof FixturePermissionError ||
+    (error instanceof assert.AssertionError && safe(error.message))
+  )
+    console.error(error.message)
   console.error(
     error instanceof Error
       ? error.stack
@@ -698,5 +678,5 @@ try {
   )
   process.exitCode = 1
 } finally {
-  rmSync(home, { recursive: true, force: true })
+  rmSync(home, { recursive: true, force: true, maxRetries: 4 })
 }
