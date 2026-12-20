@@ -13,20 +13,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn config(paths: &HostPaths) -> Result<Config, Error> {
-    Ok(Config::parse(
-        Kind::Hub,
-        &fs::read_to_string(paths.config_dir().join("hub.toml"))?,
-    )?)
+// Use the same pinned leaf for mount guards, planning and installation.
+// A missing config is allowed only for callers that can run before init.
+fn read_hub(paths: &HostPaths) -> Result<Option<Config>, Error> {
+    let Some(bytes) = hub_core::adopt::read(&paths.config_dir().join("hub.toml"))? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSkill)?;
+    Ok(Some(Config::parse(Kind::Hub, text)?))
+}
+
+pub fn hub_config(paths: &HostPaths) -> Result<Config, Error> {
+    read_hub(paths)?.ok_or(Error::ConcurrentWrite)
 }
 
 /// Run before even creating the process lock. Cover stale-file sweeps and
 /// MCP aliases too, including rollback when a harness is no longer enabled.
 pub fn guard_mounts(paths: &HostPaths) -> Result<(), Error> {
-    if !paths.config_dir().join("hub.toml").try_exists()? {
-        return Ok(());
+    if let Some(hub) = read_hub(paths)? {
+        guard_config(paths, &hub)?;
     }
-    guard_config(paths, &config(paths)?)
+    Ok(())
 }
 
 pub fn guard_config(paths: &HostPaths, hub: &Config) -> Result<(), Error> {
@@ -59,12 +66,7 @@ struct ApprovedSources {
 
 impl ApprovedSources {
     fn load(paths: &HostPaths) -> Result<Self, Error> {
-        let bytes = hub_core::adopt::read(&paths.config_dir().join("hub.toml"))?
-            .ok_or(Error::ConcurrentWrite)?;
-        let hub = Config::parse(
-            Kind::Hub,
-            std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSkill)?,
-        )?;
+        let hub = hub_config(paths)?;
         Ok(Self {
             owned: paths.config_dir().join("skills"),
             external: checked_mounts(paths, &hub)?,
@@ -238,6 +240,26 @@ pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Re
     Ok(plan)
 }
 
+/// A harness version probe can run while an editor revokes a mount or
+/// narrows its include list. Check the whole batch before preparing even
+/// the first link. The executor still checks each replacement at install.
+pub fn verify_installations(paths: &HostPaths, before: &State, after: &State) -> Result<(), Error> {
+    let approved = ApprovedSources::load(paths)?;
+    for (id, links) in &after.links {
+        let prior = before.links.get(id);
+        for (name, link) in links {
+            if prior.and_then(|installed| installed.get(name)) == Some(link) {
+                continue;
+            }
+            if !approved.contains(name, &link.source) {
+                return Err(Error::ConcurrentWrite);
+            }
+            direct(&link.source)?;
+        }
+    }
+    Ok(())
+}
+
 /// Read the same desired assignments as sync without requiring an installable
 /// destination. In particular, eject --copy-skills leaves standalone copies
 /// that must not be overwritten or mistaken for managed links.
@@ -254,7 +276,7 @@ pub fn overview(
 }
 
 fn project(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
-    let hub = config(paths)?;
+    let hub = hub_config(paths)?;
     let sources = inventory(paths, &hub, enabled)?;
     // A dangling source with an active overlay has no safe policy inverse.
     // Reject before any harness (including MCP) can be committed.

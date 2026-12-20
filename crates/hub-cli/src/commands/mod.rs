@@ -156,10 +156,7 @@ impl<'a> Session<'a> {
         choices: &BTreeMap<String, Resolution>,
         scoped: &review::Choices,
     ) -> Result<Vec<(Self, Plan)>, Error> {
-        let hub = Config::parse(
-            Kind::Hub,
-            &fs::read_to_string(paths.config_dir().join("hub.toml"))?,
-        )?;
+        let hub = hub_adapters::skills::hub_config(paths)?;
         // Preserve the existing Claude-only default. A new adapter must
         // never expand the write scope of an existing installation.
         let enabled = match hub.document().get("enabled_harnesses") {

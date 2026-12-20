@@ -160,6 +160,7 @@ pub(super) fn execute(
             codex.as_deref(),
         )?);
         journal.check_size()?;
+        hub_adapters::skills::verify_installations(paths, &store.ledger.skills, &skills.after)?;
         if !dry {
             skills.prepare(paths, &store.ledger.skills)?;
             journal
