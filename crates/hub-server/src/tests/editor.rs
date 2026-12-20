@@ -290,3 +290,158 @@ async fn preview_rejects_insecure_config_before_any_credential_write() {
     check(&app, req("POST", "mcp?preview", command("-y")), 422).await;
     assert!(!app.paths.data_dir().join("process.lock").exists());
 }
+
+#[tokio::test]
+async fn r1_block_003_refuse_stale_delete_and_put() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    check(&app, req("POST", "mcp", command("-y")), 200).await;
+    let conf = app.paths.config_dir();
+    let file = conf.join("mcp.toml");
+    let hub = conf.join("hub.toml");
+    let initial = fs::read(&hub).unwrap();
+    for overlay in [
+        "[servers.docs.harnesses.codex]\ncommand='different'",
+        "args=['--token','example']",
+    ] {
+        let text = format!("schema_version=1\n[servers.docs]\ncommand='demo'\n{overlay}\n");
+        fs::write(&file, &text).unwrap();
+        check(&app, req("PUT", "mcp", command("-y")), 422).await;
+        check(&app, req("DELETE", "mcp", json!({"id":"docs"})), 422).await;
+        assert!(fs::read(&file).unwrap() == text.as_bytes() && fs::read(&hub).unwrap() == initial);
+    }
+}
+
+#[tokio::test]
+async fn r1_block_004_padded_options_do_not_cross_the_wire() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.paths.create_config_dir().unwrap();
+    for arg in ["--abc2_defghijkl_mnopqs=", "--abc2_defghijkl_mnopqs=="] {
+        for route in ["mcp?preview", "mcp"] {
+            check(&app, req("POST", route, command(arg)), 422).await;
+        }
+        let file = app.paths.config_dir().join("mcp.toml");
+        fs::write(
+            &file,
+            format!("schema_version=1\n[servers.docs]\ncommand='demo'\nargs=['{arg}']"),
+        )
+        .unwrap();
+        let result = check(&app, req("GET", "mcp", Value::Null), 200).await;
+        assert!(!result.contains(arg));
+        fs::remove_file(file).unwrap();
+    }
+    check(
+        &app,
+        req("POST", "mcp?preview", command("--max_old_space_size=4096")),
+        200,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn r1_block_006_effective_targets_preserve_syntax() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    app.paths.create_config_dir().unwrap();
+    let conf = app.paths.config_dir();
+    fs::create_dir_all(conf.join("skills/demo")).unwrap();
+    fs::write(conf.join("skills/demo/SKILL.md"), "demo").unwrap();
+    let rule =
+        "harnesses = [\n  'codex', # paused\n  'claude',\n]\nexclude=['antigravity'] # retain\n";
+    let hub = format!("schema_version=1\nenabled_harnesses=['claude']\n[skills.demo]\n{rule}");
+    fs::write(conf.join("hub.toml"), hub).unwrap();
+    let mcp="schema_version=1\n[defaults]\nharnesses=['claude','codex'] # inherited\n[servers.docs]\ntransport='stdio'\ncommand='npx'\nexclude=['antigravity'] # retain\n";
+    fs::write(conf.join("mcp.toml"), mcp).unwrap();
+    check(
+        &app,
+        req(
+            "PATCH",
+            "skills",
+            json!({"name":"demo","manual_only":true,"harnesses":["claude"]}),
+        ),
+        200,
+    )
+    .await;
+    assert!(fs::read_to_string(conf.join("hub.toml"))
+        .unwrap()
+        .contains(rule));
+    let mut edit = command("-y");
+    edit["harnesses"] = json!(["claude", "codex"]);
+    check(&app, req("PUT", "mcp", edit), 200).await;
+    assert!(fs::read_to_string(conf.join("mcp.toml"))
+        .unwrap()
+        .starts_with(mcp));
+}
+
+#[tokio::test]
+async fn r1_block_007_lifecycle_requires_exactly_one_csrf_header() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    for route in ["auth/exchange", "auth/heartbeat", "auth/close"] {
+        for duplicate in [true, false] {
+            let mut request = req(
+                "POST",
+                route,
+                if route == "auth/exchange" {
+                    json!({"nonce":"invalid"})
+                } else {
+                    json!({"tab_id":"example"})
+                },
+            );
+            if duplicate {
+                request
+                    .headers_mut()
+                    .append("x-agenthub-csrf", "1".parse().unwrap());
+            } else {
+                request.headers_mut().remove("x-agenthub-csrf");
+            }
+            check(&app, request, 403).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn r1_warn_001_no_usable_destination() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    let input = json!({"id":"docs","transport":"http","url":"https://example.invalid/api","bindings":[{"key":"Authorization","uri":"secret://docs/API"}],"harnesses":["antigravity"]});
+    check(&app, req("POST", "mcp", input), 422).await;
+    assert!(!app.paths.config_dir().join("mcp.toml").exists());
+}
+
+#[tokio::test]
+async fn r1_warn_001_wrapper_only_plugin_coverage() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    let paths = &app.paths;
+    let dir = paths.codex_home().unwrap();
+    let plugin = dir.join("plugins/cache/local/tools/1");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        "[plugins.\"tools@local\"]\nenabled=true\n",
+    )
+    .unwrap();
+    let wrapper = json!({"command":std::env::current_exe().unwrap(),"args":["run-mcp","docs","--data-dir",paths.data_dir(),"--harness","codex"]});
+    fs::write(
+        plugin.join(".mcp.json"),
+        json!({"mcpServers":{"bundled":wrapper}}).to_string(),
+    )
+    .unwrap();
+    let mut server = command("-y");
+    server["harnesses"] = json!(["claude", "codex"]);
+    server["bindings"] = json!([{"key":"API","uri":"secret://docs/API"}]);
+    let response = check(&app, req("POST", "mcp?preview", server), 200).await;
+    assert!(response.contains("COVERED_BY_PLUGIN") && !response.contains("run-mcp"));
+}
+
+#[tokio::test]
+async fn r1_block_001_direct_secret_creation_cannot_overwrite_a_live_uri() {
+    let home = tempfile::tempdir().unwrap();
+    let app = session(&home);
+    let mut body = json!({"id":"docs","key":"API","value":"first"});
+    check(&app, req("POST", "secrets", body.clone()), 200).await;
+    body["value"] = json!("replacement");
+    check(&app, req("POST", "secrets", body), 409).await;
+}

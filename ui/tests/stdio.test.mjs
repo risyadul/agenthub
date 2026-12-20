@@ -29,3 +29,9 @@ test('IDs and binding keys are bounded ASCII identifiers', () => {
   for (const id of ['', 'a/b', 'a.b', 'é', 'a'.repeat(65)]) assert.equal(identifier.test(id), false)
   assert.ok(identifier.test('a_-1'.repeat(16)))
 })
+
+test('BLOCK-004 rejects single and double trailing padding on option-shaped tokens', () => {
+  for (const arg of ['--abc2_defghijkl_mnopqs=', '--abc2_defghijkl_mnopqs=='])
+    assert.ok(sensitiveArgument(arg))
+  assert.equal(sensitiveArgument('--max_old_space_size=4096'), false)
+})
