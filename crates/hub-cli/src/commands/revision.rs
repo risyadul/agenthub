@@ -78,11 +78,12 @@ impl Version {
         &mut self,
         paths: &HostPaths,
         store: &Store<'_>,
+        server: Option<&str>,
         copy: bool,
         policy: Policy,
     ) -> Result<(), Error> {
         for (path, owner) in &store.ledger.targets {
-            if owner.keys.is_empty() && owner.choices.is_empty() {
+            if !hub_core::eject::targeted(owner, server)? {
                 continue;
             }
             let adapter = adapter_for(owner.harness.ok_or(Error::UnverifiedOwnership)?)?;

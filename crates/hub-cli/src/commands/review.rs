@@ -200,12 +200,20 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                 let mut version = revision::Version::new(paths, Some(&store), false)?;
                 version.add(server.as_deref().unwrap_or("").as_bytes());
                 version.add(&[copy as u8, policy as u8]);
-                version.eject(paths, &store, copy, policy)?;
-                report.revision = version.finish(revision, dry)?;
                 let names = inventory(&store, &mut report)?;
                 let server = server
-                    .map(|id| names.get(&id).cloned().ok_or(Error::NotSynced))
+                    .map(|id| {
+                        names.get(&id).cloned().ok_or(if dry {
+                            Error::NotSynced
+                        } else {
+                            Error::ConcurrentWrite
+                        })
+                    })
                     .transpose()?;
+                // Keep the complete ledger and applied snapshot in the
+                // revision, but only bind live files in the selected scope.
+                version.eject(paths, &store, server.as_deref(), copy, policy)?;
+                report.revision = version.finish(revision, dry)?;
                 let result = eject::execute(
                     paths,
                     store,
