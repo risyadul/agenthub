@@ -1,6 +1,7 @@
 use super::{eject, Session};
 use hub_core::{
-    state::{AppliedSnapshot, RuntimeSpec, Store},
+    planner::{skills::Plan as SkillPlan, Plan},
+    state::{AppliedSnapshot, Journal, RuntimeSpec, Store},
     Error, HostPaths,
 };
 use hub_secrets::FileSecretStore;
@@ -99,11 +100,7 @@ pub(super) fn restore(
         if materialize.is_some() {
             return Err(Error::InvalidState);
         }
-        if !journal.matches_skill_owner(&store.ledger.skills, true) {
-            return Err(Error::StaleTransaction);
-        }
-        store.check_skill_history(&tx)?;
-        let plan = hub_adapters::skills::inverse(paths, &change.after, &change.before, &tx)?;
+        let plan = skill_inverse(paths, &store, &journal)?;
         super::check_skill_versions(&change.after, &change.before, &mut Default::default())?;
         for line in &plan.diff {
             println!("{line}")
@@ -119,31 +116,11 @@ pub(super) fn restore(
         eprintln!("No plaintext takeover to restore in this transaction.");
         return Ok(2);
     }
-    store.check_rollback_history(&tx, file)?;
-    let mut session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
-    if file.edits.is_empty() {
-        session.rewrite = false;
-    } else {
+    let (mut session, mut plan) = mcp_inverse(paths, &mut store, &journal)?;
+    if !file.edits.is_empty() {
         for notice in &session.notices {
             eprintln!("{notice}");
         }
-    }
-    let forward = hub_core::eject::verified_postimages(&journal, &session.entries)?;
-    let mut plan = session
-        .adapter
-        .target(session.path.clone(), &session.entries, &session.ownership)
-        .rollback(&forward)?;
-    session.adapter.check_managed(&plan.patch)?;
-    if journal.is_detach() {
-        // Only the verified preimage may contain live credentials. The
-        // managed inverse has already passed strict journal validation.
-        session.native_install = Some(eject::Install::inverse(
-            &plan.patch,
-            &journal.runtime_before,
-        )?);
-    } else if plan.unsafe_for_backup() {
-        // Validate the placeholder inverse before resolving any stored values.
-        return Err(Error::UnsafeJournal);
     }
     if let Some(inherit) = materialize {
         let mut install = eject::Install::new(true);
@@ -211,4 +188,65 @@ pub(super) fn restore(
     session.commit(&mut store, &tx, true, &plan.patch, plan.reload)?;
     println!("Rolled back transaction {tx}");
     Ok(0)
+}
+
+fn skill_inverse(
+    paths: &HostPaths,
+    store: &Store<'_>,
+    journal: &Journal,
+) -> Result<SkillPlan, Error> {
+    let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
+    if !journal.matches_skill_owner(&store.ledger.skills, true) {
+        return Err(Error::StaleTransaction);
+    }
+    store.check_skill_history(&journal.tx_id)?;
+    hub_adapters::skills::inverse(paths, &change.after, &change.before, &journal.tx_id)
+}
+
+fn mcp_inverse<'a>(
+    paths: &'a HostPaths,
+    store: &mut Store<'_>,
+    journal: &Journal,
+) -> Result<(Session<'a>, Plan), Error> {
+    let [file] = journal.files.as_slice() else {
+        return Err(Error::InvalidState);
+    };
+    store.check_rollback_history(&journal.tx_id, file)?;
+    let mut session = Session::open(paths, store, super::adapter_for(file.harness)?)?;
+    if file.edits.is_empty() {
+        session.rewrite = false;
+    }
+    let forward = hub_core::eject::verified_postimages(journal, &session.entries)?;
+    let plan = session
+        .adapter
+        .target(session.path.clone(), &session.entries, &session.ownership)
+        .rollback(&forward)?;
+    session.adapter.check_managed(&plan.patch)?;
+    if journal.is_detach() {
+        // Only the verified preimage may contain live credentials. The
+        // managed inverse has already passed strict journal validation.
+        session.native_install = Some(eject::Install::inverse(
+            &plan.patch,
+            &journal.runtime_before,
+        )?);
+    } else if plan.unsafe_for_backup() {
+        // Validate the placeholder inverse before resolving any stored values.
+        return Err(Error::UnsafeJournal);
+    }
+
+    Ok((session, plan))
+}
+
+/// Re-run these same checks at restore time. Listing never resolves stored
+/// credentials, starts a version probe, or acquires another process lock.
+pub(super) fn eligible(
+    paths: &HostPaths,
+    store: &mut Store<'_>,
+    journal: &Journal,
+) -> Result<(), Error> {
+    if journal.skills.is_some() {
+        skill_inverse(paths, store, journal).map(drop)
+    } else {
+        mcp_inverse(paths, store, journal).map(drop)
+    }
 }

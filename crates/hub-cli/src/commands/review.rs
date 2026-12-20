@@ -67,19 +67,29 @@ pub(super) fn project(row: &mut Changes, patch: &FilePatch, native: bool) -> Res
     Ok(())
 }
 
-fn history(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
-    for id in store.ledger.active.iter().rev() {
-        let journal = store.journal(id)?;
-        let file = journal.files.first();
-        // Don't offer an older inverse that overlaps newer edits.
-        let available = match file {
-            Some(file) => store.check_rollback_history(id, file),
-            None => store.check_skill_history(id),
+fn history(paths: &HostPaths, store: &mut Store<'_>, report: &mut Review) -> Result<(), Error> {
+    for id in store.ledger.active.clone().into_iter().rev() {
+        let candidate = store.rollback_candidate(&id).and_then(|journal| {
+            rollback::eligible(paths, store, &journal)?;
+            Ok(journal)
+        });
+        let journal = match candidate {
+            Ok(journal) => journal,
+            Err(Error::UnsafeJournal) => {
+                report.notices.push("An older transaction cannot be safely restored and was left out of rollback history.".into());
+                continue;
+            }
+            Err(
+                Error::StaleTransaction
+                | Error::SkillConflict
+                | Error::InvalidSkill
+                | Error::PathChanged
+                | Error::InvalidCollision
+                | Error::UnsupportedTargetShape,
+            ) => continue,
+            Err(error) => return Err(error),
         };
-        if matches!(available, Err(Error::StaleTransaction)) {
-            continue;
-        }
-        available?;
+        let file = journal.files.first();
         report.rollback.push(Transaction {
             id: id.clone(),
             target: file.map_or("skills", |f| f.harness.name()).into(),
@@ -205,8 +215,10 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                     return Err(Error::InvalidCollision);
                 }
             }
-            if let Some(s) = &store {
-                history(s, &mut report)?;
+            if dry {
+                if let Some(s) = store.as_mut() {
+                    history(paths, s, &mut report)?;
+                }
             }
             if dry && !paths.config_dir().join("hub.toml").try_exists()? {
                 return Ok(report);
@@ -238,13 +250,23 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
             if dry {
                 let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
                 let empty = Default::default();
-                let skills = hub_adapters::skills::plan(
+                let skills = match hub_adapters::skills::plan(
                     paths,
                     store.as_ref().map_or(&empty, |s| &s.ledger.skills),
                     &enabled,
-                )?;
+                ) {
+                    Ok(plan) => plan,
+                    Err(Error::SkillConflict | Error::InvalidSkill) => {
+                        report.blocked = true;
+                        report.notices.push("Sync blocked by a standalone or changed skill. Keep the directory intact and use rollback to restore a managed copy.".into());
+                        return Ok(report);
+                    }
+                    Err(err) => return Err(err),
+                };
                 report.skills = skills.diff.iter().map(|s| redact::text(s)).collect();
-                report.notices = skills.notices.iter().map(|s| redact::text(s)).collect();
+                report
+                    .notices
+                    .extend(skills.notices.iter().map(|s| redact::text(s)));
             } else if sync::execute(
                 paths,
                 store.ok_or(Error::InvalidState)?,

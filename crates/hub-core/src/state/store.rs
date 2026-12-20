@@ -916,6 +916,13 @@ impl<'a> Store<'a> {
         Ok(journal)
     }
 
+    /// Validate the target provenance before trying current replay rules.
+    /// Legacy entries can be unsafe to replay even when their history is valid.
+    pub fn rollback_candidate(&self, tx: &str) -> Result<Journal, Error> {
+        self.history_metadata(tx)?;
+        self.journal(tx)
+    }
+
     fn history_metadata(&self, tx: &str) -> Result<Option<HistoryMetadata>, Error> {
         let other = history::<HistoryMetadata>(self.paths, tx)?;
         if let Some(file) = &other {
