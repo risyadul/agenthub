@@ -316,15 +316,16 @@ impl Run<'_> {
                         return Err(Error::SkillConflict);
                     }
                 }
+                // A replacement must still be authorized while the original
+                // is intact, including after a potentially slow copy backup.
+                if let Some(next) = new {
+                    ApprovedSources::check_replacement(self.paths, name, &next.source)?;
+                }
                 prev.remove_tracked(Some(store), path)?;
             }
         }
         if let Some(next) = new {
-            let mut approved = mounts(self.paths, &config(self.paths)?)?;
-            approved.push(self.paths.config_dir().join("skills"));
-            if !approved.iter().any(|root| root.join(name) == next.source) {
-                return Err(Error::PathChanged);
-            }
+            ApprovedSources::check_replacement(self.paths, name, &next.source)?;
             self.paths.create_harness_parent(path)?;
             if let Tier::ManagedCopy { hash } = &next.tier {
                 let saved = backup(!reverse)?;

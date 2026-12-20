@@ -69,6 +69,15 @@ pub fn mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
     Ok(result)
 }
 
+/// Mount indexes correspond to the declaration order returned by mounts.
+pub fn mount_include(hub: &Config, index: usize) -> Option<&Item> {
+    hub.document()
+        .get("skills")?
+        .get("external_sources")?
+        .get(index)?
+        .get("include")
+}
+
 pub fn inventory(
     paths: &HostPaths,
     hub: &Config,
@@ -88,9 +97,7 @@ pub fn inventory(
         }
         // A discovered mount names individual linked skills. Never expand
         // the trust boundary to arbitrary siblings on a subsequent sync.
-        let include = index
-            .checked_sub(1)
-            .and_then(|i| settings?.get("external_sources")?.get(i)?.get("include"));
+        let include = index.checked_sub(1).and_then(|i| mount_include(hub, i));
         let names = if let Some(include) = include {
             include
                 .as_array()

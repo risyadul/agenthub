@@ -30,18 +30,73 @@ pub fn guard_mounts(paths: &HostPaths) -> Result<(), Error> {
 }
 
 pub fn guard_config(paths: &HostPaths, hub: &Config) -> Result<(), Error> {
-    for mount in mounts(paths, hub)? {
+    checked_mounts(paths, hub).map(drop)
+}
+
+fn checked_mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
+    let roots = mounts(paths, hub)?;
+    for mount in &roots {
         for adapter in ADAPTERS {
             let file = adapter.canonical_target_path(paths)?;
-            disjoint(&mount, &file)?;
+            disjoint(mount, &file)?;
             if file.parent() == Some(mount.as_path()) {
                 return Err(Error::InvalidSkill);
             }
-            disjoint(&mount, &harness_path(paths, adapter.skill_directory())?)?;
+            disjoint(mount, &harness_path(paths, adapter.skill_directory())?)?;
         }
-        disjoint(&mount, &harness_path(paths, ".gemini/config/skills.json")?)?;
+        disjoint(mount, &harness_path(paths, ".gemini/config/skills.json")?)?;
     }
-    Ok(())
+    Ok(roots)
+}
+
+/// Reload authorization independently of the frozen content digests.
+/// A discovered mount can grant access to individual skills only.
+struct ApprovedSources {
+    owned: PathBuf,
+    external: Vec<PathBuf>,
+    hub: Config,
+}
+
+impl ApprovedSources {
+    fn load(paths: &HostPaths) -> Result<Self, Error> {
+        let bytes = hub_core::adopt::read(&paths.config_dir().join("hub.toml"))?
+            .ok_or(Error::ConcurrentWrite)?;
+        let hub = Config::parse(
+            Kind::Hub,
+            std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSkill)?,
+        )?;
+        Ok(Self {
+            owned: paths.config_dir().join("skills"),
+            external: checked_mounts(paths, &hub)?,
+            hub,
+        })
+    }
+
+    fn contains(&self, name: &str, source: &Path) -> bool {
+        if self.owned.join(name) == source {
+            return true;
+        }
+        let Some(index) = self
+            .external
+            .iter()
+            .position(|root| root.join(name) == source)
+        else {
+            return false;
+        };
+        let Some(include) = hub_core::planner::skills::mount_include(&self.hub, index) else {
+            return true;
+        };
+        include
+            .as_array()
+            .is_some_and(|names| names.iter().any(|value| value.as_str() == Some(name)))
+    }
+
+    fn check_replacement(paths: &HostPaths, name: &str, source: &Path) -> Result<(), Error> {
+        if !Self::load(paths)?.contains(name, source) {
+            return Err(Error::PathChanged);
+        }
+        direct(source)
+    }
 }
 
 fn config_path(paths: &HostPaths, id: HarnessId) -> Result<PathBuf, Error> {
@@ -245,9 +300,7 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
     let mut plan = Plan::default();
     plan.after = restore.clone();
     plan.after.policies.clear();
-    let mut approved = mounts(paths, &config(paths)?)?;
-    let owned = paths.config_dir().join("skills");
-    approved.push(owned.clone());
+    let approved = ApprovedSources::load(paths)?;
     for name in old
         .policies
         .keys()
@@ -261,12 +314,12 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
             .flatten()
             .flat_map(|p| p.fields.keys().copied())
             .collect();
-        plan.source(old, name, &owned.join(name), &fields)?;
+        plan.source(old, name, &approved.owned.join(name), &fields)?;
     }
     for (&id, links) in &restore.links {
         for (name, link) in links {
             skills::validate_name(name)?;
-            if !approved.iter().any(|root| root.join(name) == link.source) {
+            if !approved.contains(name, &link.source) {
                 return Err(Error::InvalidSkill);
             }
             direct(&link.source)?;
@@ -294,8 +347,7 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
 /// place, and use the normal pinned, recoverable copy transaction.
 pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
     validate(paths, old)?;
-    let mut approved = mounts(paths, &config(paths)?)?;
-    approved.push(paths.config_dir().join("skills"));
+    let approved = ApprovedSources::load(paths)?;
     let mut after = old.clone();
     for (id, links) in &mut after.links {
         let root = old.roots.get(id).ok_or(Error::InvalidState)?;
@@ -306,7 +358,7 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
                 continue;
             }
             skills::preflight_parent(&root.join(name))?;
-            if !approved.iter().any(|base| base.join(name) == link.source) {
+            if !approved.contains(name, &link.source) {
                 return Err(Error::InvalidSkill);
             }
             direct(&link.source)?;
@@ -328,6 +380,7 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
 pub fn verify_detach(paths: &HostPaths, change: &skills::Change) -> Result<(), Error> {
     use skills::linker::Tier;
     validate(paths, &change.before)?;
+    let approved = ApprovedSources::load(paths)?;
     for (id, links) in &change.before.links {
         let root = change.before.roots.get(id).ok_or(Error::InvalidState)?;
         let after = change.after.links.get(id).ok_or(Error::InvalidState)?;
@@ -340,9 +393,11 @@ pub fn verify_detach(paths: &HostPaths, change: &skills::Change) -> Result<(), E
             let Tier::ManagedCopy { hash } = &frozen.tier else {
                 return Err(Error::InvalidState);
             };
+            if frozen.source != link.source || !approved.contains(name, &frozen.source) {
+                return Err(Error::ConcurrentWrite);
+            }
             direct(&link.source)?;
-            if frozen.source != link.source || skills::tree_hash::tree_hash(&link.source)? != *hash
-            {
+            if skills::tree_hash::tree_hash(&link.source)? != *hash {
                 return Err(Error::ConcurrentWrite);
             }
         }
