@@ -160,7 +160,7 @@ impl<'a> Session<'a> {
             .filter(|a| enabled.contains(&a.id().name()))
             .collect::<Vec<_>>();
         let multiple = adapters.len() > 1;
-        let stored = AppliedSnapshot::load(paths, store.lock())?;
+        let stored = store.applied_snapshot()?;
         let migrating = stored.is_none();
         if migrating && store.ledger.snapshot_required {
             return Err(Error::InvalidState);

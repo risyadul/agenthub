@@ -1233,3 +1233,185 @@ fn r1_interrupted_backup_preparation_is_recovered_under_lock() {
     assert_eq!(secrets.list().unwrap(), [valid, active]);
     f.check_storage();
 }
+
+#[test]
+fn r2_retry_cleans_retired_prefix_after_independent_journal_removal() {
+    use hub_core::{
+        state::{Retention, Store},
+        Error,
+    };
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    f.configure("command='new'");
+    f.seed(&json!({"mcpServers":{"demo":{"command":"old","env":{"KEY":"SYNTHETIC_OLD"}}}}));
+    f.run(&["sync", "--collision", "demo=takeover"], 0);
+    let active = "secret://demo/KEY";
+    let mut store = Store::open(&f.paths).unwrap();
+    let tx = store.ledger.active[0].clone();
+    let backup = format!("secret://backup/{tx}/claude/demo/KEY");
+    FileSecretStore::under_lock(&f.paths, store.lock())
+        .set(active, SecretValue::new("SYNTHETIC_ACTIVE").unwrap())
+        .unwrap();
+    let expire_all = Retention {
+        count: 0,
+        ..Retention::default()
+    };
+    let result = store.prune(expire_all, |_, _| Err(Error::InvalidSecretStore));
+    assert!(matches!(result, Err(Error::InvalidSecretStore)));
+    drop(store);
+
+    let dir = f.paths.data_dir().join("backups");
+    fs::remove_file(dir.join(format!("{tx}.journal.json"))).unwrap();
+    assert!(dir.is_dir());
+    let mut reopened = Store::open(&f.paths).unwrap();
+    assert!(reopened.ledger.retiring.contains(&tx));
+    assert!(FileSecretStore::under_lock(&f.paths, reopened.lock())
+        .get(&backup)
+        .is_ok());
+    // Failure must still be retryable when there is no journal to enumerate.
+    let result = reopened.prune(Retention::default(), |_, id| {
+        assert_eq!(id, tx);
+        Err(Error::InvalidSecretStore)
+    });
+    assert!(
+        matches!(result, Err(Error::InvalidSecretStore)),
+        "missing journal skipped prefix cleanup"
+    );
+    drop(reopened);
+    assert!(Store::open(&f.paths).unwrap().ledger.retiring.contains(&tx));
+
+    f.run(&["rollback", "--prune"], 0);
+    let store = Store::open(&f.paths).unwrap();
+    assert!(store.ledger.retiring.is_empty());
+    let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+    assert_eq!(secrets.list().unwrap(), [active]);
+    assert_eq!(secrets.get(active).unwrap().expose(), b"SYNTHETIC_ACTIVE");
+    f.check_storage();
+}
+
+fn interrupt_secret_sync(f: &Fixture) -> String {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::state::{
+        applied_snapshot::placeholder_entry, AppliedSnapshot, Entries, Journal, RuntimeSpec, Store,
+    };
+    f.configure("command='tool'\nsecret_env={KEY='secret://demo/KEY'}");
+    let mut store = Store::open(&f.paths).unwrap();
+    // PR 5 requires explicit confirmation of a first claim. Model an
+    // already-owned server whose old transaction has aged out of retention.
+    let old = json!({"command":"prior"});
+    f.seed(&json!({"mcpServers":{"demo":old}}));
+    let path = ClaudeAdapter.target_path(&f.paths).unwrap();
+    let owner = store.ledger.targets.entry(path.clone()).or_default();
+    owner.harness = Some(ClaudeAdapter.id());
+    owner.keys.insert(
+        "demo".into(),
+        hub_core::state::Owner {
+            sha256: ClaudeAdapter.canonical_hash(&old),
+            last_tx: "prior".into(),
+        },
+    );
+    let mut entry = json!({"command":"tool","secret_env":{"KEY":"secret://demo/KEY"}});
+    let mut snapshot = AppliedSnapshot::empty(&f.paths);
+    snapshot
+        .servers
+        .insert("demo".into(), RuntimeSpec::from_entry(&entry).unwrap());
+    placeholder_entry(&mut entry, ClaudeAdapter.id()).unwrap();
+    let plan = ClaudeAdapter
+        .plan(
+            path,
+            &Entries::from([("demo".into(), old)]),
+            owner,
+            Entries::from([("demo".into(), entry)]),
+            &Default::default(),
+        )
+        .unwrap();
+    let journal = Journal::new(vec![plan.patch]).unwrap();
+    store.record(&journal).unwrap();
+    let patch = &journal.files[0];
+    store
+        .begin_with_snapshot(&journal.tx_id, false, patch, &[], Some(snapshot))
+        .unwrap();
+    ClaudeAdapter.apply(&f.paths, store.lock(), patch).unwrap();
+    // Drop the lock after the harness CAS, before finish publishes the snapshot.
+    journal.tx_id
+}
+
+fn fixture_files(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, (std::time::SystemTime, Vec<u8>)> {
+    let mut files = std::collections::BTreeMap::new();
+    for item in fs::read_dir(root).unwrap() {
+        let path = item.unwrap().path();
+        if path.is_dir() {
+            files.extend(fixture_files(&path));
+        } else {
+            let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+            files.insert(path.clone(), (stamp, fs::read(path).unwrap()));
+        }
+    }
+    files
+}
+
+#[test]
+fn r2_read_only_recovery_matches_writable_recovery_without_publishing() {
+    use hub_core::state::{AppliedSnapshot, Store};
+    let f = Fixture::new();
+    let tx = interrupt_secret_sync(&f);
+    assert!(!f.paths.data_dir().join("applied-mcp.json").exists());
+    let before = fixture_files(f.home.path());
+    let status = f.run(&["status", "--json"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+    let dry = f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+
+    assert!(f.run(&["sync"], 0).contains("Already in sync"));
+    assert_eq!(f.run(&["status", "--json"], 0), status);
+    assert_eq!(f.run(&["sync", "--dry-run"], 0), dry);
+    let store = Store::open(&f.paths).unwrap();
+    assert!(store.ledger.pending.is_none());
+    assert_eq!(store.ledger.active, [tx]);
+    let snapshot = AppliedSnapshot::load(&f.paths, store.lock())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        json!(snapshot.servers["demo"].secret_env["KEY"]),
+        "secret://demo/KEY"
+    );
+}
+
+#[test]
+fn r2_dry_run_prefers_landed_intent_over_an_older_disk_snapshot() {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    f.run(&["sync"], 0);
+    interrupt_secret_sync(&f);
+    let before = fixture_files(f.home.path());
+    f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+}
+
+#[test]
+fn r2_preview_validates_only_a_landed_pending_runtime() {
+    use hub_core::state::Store;
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    f.run(&["sync"], 0);
+    interrupt_secret_sync(&f);
+    {
+        let mut store = Store::open(&f.paths).unwrap();
+        let pending = store.ledger.pending.as_mut().unwrap();
+        pending.snapshot.as_mut().unwrap().canonical_config_dir = f.paths.data_dir().to_owned();
+        store.save().unwrap();
+    }
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 1);
+    f.run(&["sync", "--dry-run"], 1);
+    assert_eq!(fixture_files(f.home.path()), before);
+
+    // Without a matching target the invalid intent must not take effect.
+    f.seed(&json!({"mcpServers":{"demo":{"command":"prior"}}}));
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 2);
+    f.run(&["sync", "--dry-run"], 2);
+    assert_eq!(fixture_files(f.home.path()), before);
+}

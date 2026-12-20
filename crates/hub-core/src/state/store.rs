@@ -1,4 +1,7 @@
-use super::{canonical_hash, Entries, FilePatch, HarnessId, Journal, Ledger, Ownership, Pending};
+use super::{
+    canonical_hash, AppliedSnapshot, Entries, FilePatch, HarnessId, Journal, Ledger, Ownership,
+    Pending,
+};
 use crate::{
     fs::{CasFileWriter, ProcessLock},
     permissions::{assert_private_file, platform},
@@ -37,6 +40,9 @@ pub struct Store<'a> {
     paths: &'a HostPaths,
     lock: ProcessLock,
     original: Option<Vec<u8>>,
+    // A landed intent can be newer than the published runtime. Keep
+    // its validated snapshot in memory until the ledger is committed.
+    preview_snapshot: Option<AppliedSnapshot>,
     pub ledger: Ledger,
     dirty: bool,
     discard_on_save: Option<String>,
@@ -297,6 +303,7 @@ impl<'a> Store<'a> {
             paths,
             lock,
             original,
+            preview_snapshot: None,
             ledger,
         })
     }
@@ -402,8 +409,21 @@ impl<'a> Store<'a> {
         &self.lock
     }
 
+    /// Use the same transaction for the runtime and the recovered ownership.
+    pub fn applied_snapshot(&self) -> Result<Option<AppliedSnapshot>, Error> {
+        match &self.preview_snapshot {
+            Some(snapshot) => Ok(Some(snapshot.clone())),
+            None => AppliedSnapshot::load(self.paths, &self.lock),
+        }
+    }
+
     pub fn save(&mut self) -> Result<(), Error> {
         let bytes = serde_json::to_vec_pretty(&self.ledger).map_err(|_| Error::InvalidState)?;
+        // Sync recovers in memory until every journal has passed preflight.
+        // Publish the runtime before clearing its durable pending intent.
+        if let Some(snapshot) = &self.preview_snapshot {
+            snapshot.save(self.paths, &self.lock)?;
+        }
         CasFileWriter::update_data(self.paths, Path::new("state.json"), |current| {
             if current != self.original.as_deref() {
                 return Err(Error::ConcurrentWrite);
@@ -411,6 +431,7 @@ impl<'a> Store<'a> {
             Ok(bytes.clone())
         })?;
         self.original = Some(bytes);
+        self.preview_snapshot = None;
         self.dirty = false;
         if let Some(tx) = self.discard_on_save.take() {
             self.discard_attempt(&tx)?;
@@ -485,7 +506,7 @@ impl<'a> Store<'a> {
         rollback: bool,
         patch: &FilePatch,
         mutable: &[&str],
-        snapshot: Option<super::AppliedSnapshot>,
+        snapshot: Option<AppliedSnapshot>,
     ) -> Result<(), Error> {
         if let Some(spec) = &snapshot {
             spec.validate(self.paths)?;
@@ -626,11 +647,10 @@ impl<'a> Store<'a> {
     pub fn finish(&mut self, applied: bool, persist: bool) -> Result<(), Error> {
         let pending = self.ledger.pending.take().ok_or(Error::InvalidState)?;
         if applied {
-            if persist {
-                if let Some(snapshot) = pending.snapshot {
-                    snapshot.save(self.paths, &self.lock)?;
-                    self.ledger.snapshot_required = true;
-                }
+            if let Some(snapshot) = pending.snapshot {
+                snapshot.validate(self.paths)?;
+                self.preview_snapshot = Some(snapshot);
+                self.ledger.snapshot_required = true;
             }
             self.ledger.targets.insert(pending.path, pending.after);
             if pending.rollback {
@@ -952,6 +972,12 @@ impl<'a> Store<'a> {
         self.check_retention_sizes()?;
         self.recover_preparation(&mut remove_secrets)?;
         let Some((dir, parent)) = self.retention_directory()? else {
+            if !self.ledger.retiring.is_empty() {
+                // Recheck the ledger CAS even if an earlier retirement
+                // attempt failed before saving this in-memory state.
+                self.save()?;
+                self.finish_retirements(remove_secrets)?;
+            }
             return Ok(0);
         };
         self.resume_prune()?;
@@ -1051,12 +1077,24 @@ impl<'a> Store<'a> {
             if !parent.remove(&name, id)? {
                 return Err(Error::PathChanged);
             }
+            self.ledger.retiring.remove(&tx);
         }
-        // A crash after unlink but before this save leaves an already
-        // completed retirement. An absent journal needs no second unlink.
-        self.ledger.retiring.clear();
-        self.save()?;
+        self.finish_retirements(remove_secrets)?;
         Ok(count)
+    }
+
+    fn finish_retirements(
+        &mut self,
+        mut remove_secrets: impl FnMut(&ProcessLock, &str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // A missing journal can mean either a completed unlink or independent
+        // removal after cleanup failed. Retry every remaining prefix before
+        // clearing any durable markers, including when the directory is gone.
+        for tx in &self.ledger.retiring {
+            remove_secrets(&self.lock, tx)?;
+        }
+        self.ledger.retiring.clear();
+        self.save()
     }
 }
 
@@ -1320,5 +1358,35 @@ mod tests {
             reopened.journal("expired"),
             Err(Error::UnknownTransaction)
         ));
+    }
+
+    #[test]
+    fn r2_retry_rechecks_cleanup_when_backups_directory_is_gone() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let mut store = expired_fixture(&paths);
+        let fail = |_: &ProcessLock, _: &str| Err(Error::InvalidSecretStore);
+        assert!(store.prune(Retention::default(), fail).is_err());
+        drop(store);
+        fs::remove_file(paths.data_dir().join(journal_path("expired").unwrap())).unwrap();
+        fs::remove_dir(paths.data_dir().join("backups")).unwrap();
+        assert!(matches!(
+            Store::open(&paths)
+                .unwrap()
+                .prune(Retention::default(), fail),
+            Err(Error::InvalidSecretStore)
+        ));
+        let mut store = Store::open(&paths).unwrap();
+        assert!(store.ledger.retiring.contains("expired"));
+        let mut removed = vec![];
+        store
+            .prune(Retention::default(), |_, tx| {
+                removed.push(tx.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(removed, ["expired"]);
+        drop(store);
+        assert!(Store::open(&paths).unwrap().ledger.retiring.is_empty());
     }
 }
