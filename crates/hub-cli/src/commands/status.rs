@@ -15,6 +15,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         return Ok(0);
     };
     let plan = session.plan(&Default::default())?;
+    let names = planner::DisplayNames::new(&session.entries, &plan.patch);
     let drift: std::collections::BTreeMap<_, _> = session
         .ownership
         .drift(
@@ -22,7 +23,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             session.adapter.capabilities().app_mutable_subfields,
         )
         .into_iter()
-        .map(|(id, kind)| (redact::text(&id), kind))
+        .map(|(id, kind)| (names.get(&id), kind))
         .collect();
     let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
     let diff = if plan.collisions.is_empty() {
@@ -35,9 +36,9 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             "{}",
             json!({
                 "harness":session.adapter.id(),"clean":clean,
-                "managed":session.ownership.keys.keys().map(|s|redact::text(s)).collect::<Vec<_>>(),
+                "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
                 "drift":drift,"FIRST_SYNC_COLLISION":redact::json(&json!(plan.collisions)),
-                "preview":planner::preview(&session.entries),"diff":diff,
+                "preview":names.preview(&session.entries),"diff":diff,
                 "unsafe_for_backup":plan.unsafe_for_backup(),
             })
         );
@@ -47,7 +48,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             if clean { "clean" } else { "pending changes" }
         );
         for key in session.ownership.keys.keys() {
-            println!("Managed {}", redact::text(key));
+            println!("Managed {}", names.get(key));
         }
         for (id, kind) in drift {
             println!("{} {}", id, json!(kind).as_str().unwrap());

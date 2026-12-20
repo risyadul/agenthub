@@ -324,21 +324,58 @@ pub fn patched(
     Ok(entries)
 }
 
-pub fn preview(entries: &Entries) -> Value {
-    let entries: serde_json::Map<String, Value> = entries
-        .iter()
-        .map(|(name, entry)| (redact::text(name), crate::state::redacted_entry(entry)))
-        .collect();
-    json!({"mcpServers":entries})
-}
+/// Use a single sorted namespace for both diff sides, including removed
+/// owners. Reserve the placeholder prefix even for arbitrary external keys.
+pub struct DisplayNames(BTreeMap<String, String>);
 
-pub fn json_diff(before: &Entries, after: &Entries, name: &str) -> String {
-    let render = |entries| format!("{:#}\n", preview(entries));
-    similar::TextDiff::from_lines(&render(before), &render(after))
-        .unified_diff()
-        .context_radius(10)
-        .header(name, name)
-        .to_string()
+impl DisplayNames {
+    pub fn new(entries: &Entries, patch: &FilePatch) -> Self {
+        let keys: BTreeSet<_> = entries
+            .keys()
+            .chain(patch.edits.keys())
+            .chain(patch.before.keys.keys())
+            .collect();
+        let mut index = 0;
+        Self(
+            keys.into_iter()
+                .map(|key| {
+                    let display = if key.starts_with(redact::MASK) || redact::text(key) != *key {
+                        index += 1;
+                        format!("{}#{index}", redact::MASK)
+                    } else {
+                        key.clone()
+                    };
+                    (key.clone(), display)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn get(&self, key: &str) -> &str {
+        &self.0[key]
+    }
+
+    pub fn preview(&self, entries: &Entries) -> Value {
+        let entries: serde_json::Map<String, Value> = entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    self.get(name).to_owned(),
+                    crate::state::redacted_entry(entry),
+                )
+            })
+            .collect();
+        json!({"mcpServers":entries})
+    }
+
+    pub fn json_diff(&self, before: &Entries, after: &Entries, name: &str) -> String {
+        let render = |entries| format!("{:#}\n", self.preview(entries));
+        similar::TextDiff::from_lines(&render(before), &render(after))
+            .unified_diff()
+            .context_radius(10)
+            .header(name, name)
+            .to_string()
+    }
 }
 
 #[cfg(test)]

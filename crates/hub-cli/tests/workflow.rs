@@ -531,3 +531,29 @@ fn r1_case_only_replacement_requires_resolution_and_is_reversible() {
         assert!(f.run(&["status"], 2).contains("FIRST_SYNC_COLLISION"));
     }
 }
+
+#[test]
+fn r1_masked_names_remain_distinct_in_diffs_and_drift() {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    let (a, b) = ("a".repeat(24), "b".repeat(24));
+    let set = |value: &str| {
+        fs::write(f.paths.config_dir().join("mcp.toml"),
+        format!("schema_version=1\n[servers.{a}]\ncommand='{value}'\n[servers.{b}]\ncommand='second'")).unwrap()
+    };
+    set("first");
+    f.run(&["sync"], 0);
+    set("revised");
+    let diff = f.run(&["sync", "--dry-run"], 2);
+    assert!(diff.contains("first") && diff.contains("revised"));
+    f.seed(&json!({"mcpServers":{(a.clone()):{"command":"outside"},(b.clone()):{"command":"outside"}}}));
+    let raw = f.run(&["status", "--json"], 2);
+    assert!(!raw.contains(&a) && !raw.contains(&b));
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let drift = report["drift"].as_object().unwrap();
+    assert_eq!(drift.len(), 2);
+    for key in drift.keys() {
+        assert_eq!(report["preview"]["mcpServers"][key]["command"], "outside");
+        assert!(report["managed"].as_array().unwrap().contains(&json!(key)));
+    }
+}

@@ -202,7 +202,7 @@ pub trait HarnessAdapter {
             patch,
             self.capabilities().app_mutable_subfields,
         )?;
-        Ok(planner::json_diff(entries, &after, self.id().name()))
+        Ok(planner::DisplayNames::new(entries, patch).json_diff(entries, &after, self.id().name()))
     }
 
     /// The same CAS path installs forward and inverse semantic patches.
