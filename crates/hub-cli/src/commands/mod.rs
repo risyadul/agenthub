@@ -186,7 +186,8 @@ impl<'a> Session<'a> {
                 return Err(Error::InvalidDestination);
             }
             let mut desired = adapter.desired_with_notices(&config, &mut session.notices)?;
-            let plugins = hub_core::plugins::Plugins::discover(paths, adapter.id())?;
+            let plugins =
+                hub_core::plugins::Plugins::discover(paths, adapter.id(), session.raw.as_deref())?;
             let notice = |source: &str| {
                 format!(
                     "{} {} COVERED_BY_PLUGIN",

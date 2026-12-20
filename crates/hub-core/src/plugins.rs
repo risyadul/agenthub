@@ -93,22 +93,33 @@ impl Plugins {
         self.contains(logical) || self.contains(emitted)
     }
 
-    pub fn discover(paths: &HostPaths, harness: HarnessId) -> Result<Self, Error> {
+    /// Codex stores plugin toggles in the MCP target itself. Use the
+    /// adapter's validated snapshot, including when config.toml is linked.
+    /// Installations and manifest files retain their no-follow checks.
+    pub fn discover(
+        paths: &HostPaths,
+        harness: HarnessId,
+        target: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         // No plugin paths, parser details or untrusted values in diagnostics.
-        Self::inventory(&Files(paths), harness).map_err(|e| match e {
+        Self::inventory(&Files(paths), harness, target).map_err(|e| match e {
             Error::AmbiguousPluginVersion => e,
             _ => Invalid,
         })
     }
 
-    fn inventory(files: &Files<'_>, harness: HarnessId) -> Result<Self, Error> {
+    fn inventory(
+        files: &Files<'_>,
+        harness: HarnessId,
+        target: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         let root = files.absolute(&match harness {
             HarnessId::Claude => files.0.home()?.join(".claude"),
             HarnessId::Codex => files.0.codex_home()?.to_owned(),
             HarnessId::Antigravity => files.0.home()?.join(".gemini/config"),
         })?;
         let mut plugins = Self::default();
-        let enabled = toggles(files, &root, harness)?;
+        let enabled = toggles(files, &root, harness, target)?;
         if enabled.is_empty() {
             return Ok(plugins);
         }
@@ -318,11 +329,17 @@ fn user_install(files: &Files<'_>, list: &Value) -> Result<Option<std::path::Pat
     Ok(user)
 }
 
-fn toggles(files: &Files<'_>, root: &Path, harness: HarnessId) -> Result<Vec<String>, Error> {
+fn toggles(
+    files: &Files<'_>,
+    root: &Path,
+    harness: HarnessId,
+    target: Option<&[u8]>,
+) -> Result<Vec<String>, Error> {
     let mut enabled = Vec::new();
     if harness == HarnessId::Codex {
-        if let Some(raw) = files.read(&root.join("config.toml"))? {
-            let doc = raw
+        if let Some(raw) = target {
+            let doc = std::str::from_utf8(raw)
+                .map_err(|_| Invalid)?
                 .trim_start_matches('\u{feff}')
                 .parse::<DocumentMut>()
                 .map_err(|_| Invalid)?;

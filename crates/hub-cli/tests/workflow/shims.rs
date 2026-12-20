@@ -53,16 +53,33 @@ fn wrapped_stdio_covered_by_enabled_claude_plugin_is_excluded_by_default() {
 
 #[test]
 fn enabled_plugin_coverage_is_local_to_each_harness() {
+    check_plugin_coverage(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_codex_config_uses_the_same_plugin_toggles() {
+    check_plugin_coverage(true);
+}
+
+fn check_plugin_coverage(linked: bool) {
     let f = Fixture::new();
     f.configure(
         "url='https://example.invalid/tools'\n[servers.other]\nurl='https://example.invalid/other'",
     );
     all(&f);
     let root = f.home.path();
+    let config = root.join("custom/config.toml");
     write(
-        root.join("custom/config.toml"),
+        config.clone(),
         "[plugins.\"tools@local\"]\nenabled = true\n",
     );
+    #[cfg(unix)]
+    if linked {
+        let destination = root.join("settings.toml");
+        fs::rename(&config, &destination).unwrap();
+        std::os::unix::fs::symlink(destination, &config).unwrap();
+    }
     write(
         root.join("custom/plugins/cache/local/tools/1/.mcp.json"),
         include_str!("../../../hub-adapters/tests/fixtures/codex/plugin.json"),
@@ -77,8 +94,9 @@ fn enabled_plugin_coverage_is_local_to_each_harness() {
     );
     assert_eq!(f.run(&["sync"], 0).matches("COVERED_BY_PLUGIN").count(), 2);
     assert!(f.document()["mcpServers"]["demo"].is_object());
+    assert_eq!(config.is_symlink(), linked);
     let codex = CodexAdapter
-        .read_entries(Some(&fs::read(root.join("custom/config.toml")).unwrap()))
+        .read_entries(Some(&fs::read(config).unwrap()))
         .unwrap();
     assert!(!codex.contains_key("demo") && codex.contains_key("other"));
     let agy = agy(&f);

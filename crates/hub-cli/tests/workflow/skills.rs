@@ -622,8 +622,26 @@ fn codex_secret_takeover_and_skill_exclusion_share_one_sync() {
     f.run(&["sync", "--dry-run"], 0);
     assert_eq!(fs::canonicalize(&link).unwrap(), src);
     let synced = fs::read_to_string(&target).unwrap();
-    assert!(synced.contains("[[skills.config]]") && synced.contains(PLACEHOLDER));
-    assert!(!synced.contains("SYNTHETIC"));
+    assert!(synced.contains("[[skills.config]]"));
+    assert!(!synced.contains("SYNTHETIC") && !synced.contains(PLACEHOLDER));
+    let managed = CodexAdapter.read_entries(Some(synced.as_bytes())).unwrap();
+    let wrapper = &managed["sample"];
+    assert_eq!(
+        fs::canonicalize(wrapper["command"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(env!("CARGO_BIN_EXE_agenthub")).unwrap()
+    );
+    assert_eq!(
+        wrapper["args"],
+        json!([
+            "run-mcp",
+            "sample",
+            "--data-dir",
+            f.paths.data_dir(),
+            "--harness",
+            "codex"
+        ])
+    );
+    assert!(wrapper.get("env").is_none() && wrapper.get("secret_env").is_none());
     let applied = fs::read(&snapshot).unwrap();
     let runtime: Value = serde_json::from_slice(&applied).unwrap();
     assert_eq!(
@@ -645,9 +663,14 @@ fn codex_secret_takeover_and_skill_exclusion_share_one_sync() {
     assert!(!link.exists());
     assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), MARKDOWN.as_bytes());
     assert_eq!(fs::read(&snapshot).unwrap(), applied);
-    assert!(!fs::read_to_string(&target)
-        .unwrap()
-        .contains("[[skills.config]]"));
+    let after_skills = fs::read_to_string(&target).unwrap();
+    assert!(!after_skills.contains("[[skills.config]]"));
+    assert_eq!(
+        CodexAdapter
+            .read_entries(Some(after_skills.as_bytes()))
+            .unwrap(),
+        managed
+    );
     f.run(&["rollback"], 0);
     let restored = fs::read(&target).unwrap();
     let entries = CodexAdapter.read_entries(Some(&restored)).unwrap();
