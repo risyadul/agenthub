@@ -65,13 +65,35 @@ timeout_sec=15
     }
 }
 
+fn as_crlf(input: &str) -> String {
+    input.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+#[test]
+fn crlf_fixture_conversion_is_idempotent() {
+    let input = "[mcp_servers.github]\r\ncommand = 'fixture'\r\n";
+    let converted = as_crlf(input);
+    assert_eq!(converted, input);
+    assert!(!converted.contains("\r\r\n"));
+    assert!(matches!(
+        CodexAdapter.read_entries(Some(b"[mcp_servers.github]\r\r\ncommand = 'fixture'\r\n")),
+        Err(Error::UnsupportedTargetShape)
+    ));
+}
+
 #[test]
 fn rebases_live_toggle_and_tool_policy_without_reformatting() {
+    let fixture = include_str!("fixtures/codex/config.toml");
+    for raw in [fixture.replace("\r\n", "\n"), as_crlf(fixture)] {
+        assert_rebase_preserves_formatting(&raw);
+    }
+}
+
+fn assert_rebase_preserves_formatting(raw: &str) {
     let temp = tempfile::tempdir().unwrap();
     let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
     let path = CodexAdapter.target_path(&paths).unwrap();
     assert!(path.ends_with(".codex/config.toml"));
-    let raw = include_str!("fixtures/codex/config.toml").replace('\n', "\r\n");
     let entries = CodexAdapter.read_entries(Some(raw.as_bytes())).unwrap();
     let plan = CodexAdapter
         .plan(
