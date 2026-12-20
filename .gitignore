@@ -1,0 +1,8 @@
+/target/
+/crates/hub-server/ui-dist/
+.omc/
+node_modules/
+.DS_Store
+hub.local.toml
+.env
+.env.local

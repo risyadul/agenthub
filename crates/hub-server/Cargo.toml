@@ -1,0 +1,10 @@
+[package]
+name = "hub-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+headless-no-ui = []

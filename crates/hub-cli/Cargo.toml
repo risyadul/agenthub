@@ -1,0 +1,21 @@
+[package]
+name = "hub-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "agenthub"
+path = "src/main.rs"
+
+[dependencies]
+clap = "4"
+hub-server = { path = "../hub-server" }
+
+[features]
+headless-no-ui = ["hub-server/headless-no-ui"]
+
+[dev-dependencies]
+tempfile.workspace = true
