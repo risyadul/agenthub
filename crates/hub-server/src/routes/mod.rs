@@ -131,3 +131,55 @@ fn child<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike 
         .and_then(Item::as_table_like_mut)
         .expect("validated configuration table")
 }
+
+/// The UI edits the enabled portion of the selection. Leave inherited lists
+/// and exclusions alone on a no-op, including their spelling and trivia.
+fn retarget(
+    table: &mut dyn TableLike,
+    before: &BTreeSet<HarnessId>,
+    enabled: &BTreeSet<HarnessId>,
+    selection: &[HarnessId],
+) {
+    let added: Vec<_> = selection
+        .iter()
+        .filter(|id| enabled.contains(id) && !before.contains(id))
+        .copied()
+        .collect();
+    let removed: Vec<_> = before
+        .intersection(enabled)
+        .filter(|id| !selection.contains(id))
+        .copied()
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    let remove = |list: &mut Array, ids: &[HarnessId]| {
+        for index in (0..list.len()).rev() {
+            if ids
+                .iter()
+                .any(|id| Some(id.name()) == list.get(index).and_then(|v| v.as_str()))
+            {
+                list.remove(index);
+            }
+        }
+    };
+    if let Some(list) = table.get_mut("exclude").and_then(Item::as_array_mut) {
+        remove(list, &added);
+    }
+    if let Some(list) = table.get_mut("harnesses").and_then(Item::as_array_mut) {
+        remove(list, &removed);
+        for id in added {
+            if !list.iter().any(|v| v.as_str() == Some(id.name())) {
+                list.push(id.name());
+            }
+        }
+    } else {
+        let next: Vec<_> = before
+            .iter()
+            .filter(|id| !removed.contains(id))
+            .copied()
+            .chain(added)
+            .collect();
+        set(table, "harnesses", targets(&next));
+    }
+}

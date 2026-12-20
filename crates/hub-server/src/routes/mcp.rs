@@ -135,8 +135,6 @@ impl Editor {
                 value(self.args.iter().map(String::as_str).collect::<Array>()),
             );
         }
-        table.remove("exclude");
-        set(table, "harnesses", targets(&self.harnesses));
         let (key, other) = if http {
             ("secret_headers", "secret_env")
         } else {
@@ -339,6 +337,15 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
         }) {
             return Err(Error::InvalidServer);
         }
+        let mut before = BTreeSet::new();
+        if let Some(base) = existing.and_then(Item::as_table_like) {
+            for adapter in ADAPTERS {
+                let h = adapter.id();
+                if effective_name(base, &id, h.name(), files.mcp.config.document())?.is_some() {
+                    before.insert(h);
+                }
+            }
+        }
         files.mcp.config.edit(|doc| {
             let servers = doc
                 .entry("servers")
@@ -348,6 +355,11 @@ pub(super) async fn change(State(app): State<App>, method: Method, uri: Uri, bod
             if let Some(input) = &input {
                 let table = child(servers, &id);
                 input.update(table);
+                if method == Method::POST {
+                    set(table, "harnesses", targets(&input.harnesses));
+                } else {
+                    retarget(table, &before, &files.enabled, &input.harnesses);
+                }
             } else {
                 servers.remove(&id);
             }

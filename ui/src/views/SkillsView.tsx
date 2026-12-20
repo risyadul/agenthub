@@ -53,7 +53,15 @@ export function SkillsView({ refresh }: Props) {
             enabled={data.enabled}
             save={async (next) => {
               const { name, harnesses, manual_only, hide_from_menu } = next
-              await api('skills', 'PATCH', { name, harnesses, manual_only, hide_from_menu })
+              const targetsChanged =
+                harnesses.length !== current.harnesses.length ||
+                harnesses.some((h) => !current.harnesses.includes(h))
+              await api('skills', 'PATCH', {
+                name,
+                ...(targetsChanged && { harnesses }),
+                ...(manual_only !== current.manual_only && { manual_only }),
+                ...(hide_from_menu !== current.hide_from_menu && { hide_from_menu }),
+              })
               set({ ...data, skills: data.skills.map((s) => (s === current ? next : s)) })
               await refresh()
             }}

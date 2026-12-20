@@ -84,12 +84,16 @@ pub(super) async fn change(State(app): State<App>, body: Bytes) -> Reply {
         let paths = &app.paths;
         let mut files = Configs::open(paths, true)?;
         validate_name(&patch.name)?;
-        if !inventory(paths, &files.hub.config, &files.enabled)?.contains_key(&patch.name)
-            || patch
-                .harnesses
-                .iter()
-                .flatten()
-                .any(|h| !files.enabled.contains(h))
+        let all = ADAPTERS.iter().map(|a| a.id()).collect();
+        let before = inventory(paths, &files.hub.config, &all)?
+            .remove(&patch.name)
+            .ok_or(Error::InvalidSkill)?
+            .targets;
+        if patch
+            .harnesses
+            .iter()
+            .flatten()
+            .any(|id| !files.enabled.contains(id))
         {
             return Err(Error::InvalidSkill);
         }
@@ -115,8 +119,7 @@ pub(super) async fn change(State(app): State<App>, body: Bytes) -> Reply {
                 child(overrides, &key)
             };
             if let Some(ids) = &patch.harnesses {
-                options.remove("exclude");
-                set(options, "harnesses", targets(ids));
+                retarget(options, &before, &files.enabled, ids);
             }
             for (key, flag) in [
                 ("manual_only", patch.manual_only),
