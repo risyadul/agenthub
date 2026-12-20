@@ -76,6 +76,13 @@ fn run() -> Result<u8, Error> {
             eprintln!("Invalid secret command. See agenthub secret --help. Supply values only through stdin.");
             return Ok(2);
         }
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().any(|arg| arg == "run-mcp" || arg == "mcp-headers") =>
+        {
+            eprintln!("Invalid MCP helper command. See agenthub run-mcp --help or agenthub mcp-headers --help.");
+            return Ok(2);
+        }
         Err(error) => error.exit(),
     };
     let env = HostEnv::from_process();

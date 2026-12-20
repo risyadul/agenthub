@@ -449,13 +449,10 @@ pub fn safe_entry(entry: &Value) -> bool {
     let wrapper = helper::stdio(entry);
     obj.iter().all(|(k, v)| match k.as_str() {
         "command" | "args" if wrapper => true,
-        "headersHelper" | "http_headers_helper" => v.as_str().is_some_and(helper::headers),
+        "headersHelper" => helper::headers(entry, HarnessId::Claude),
+        "http_headers_helper" => helper::headers(entry, HarnessId::Codex),
         "env_vars" if wrapper => valid_names(v),
-        "http_headers_helper_env_vars"
-            if entry["http_headers_helper"]
-                .as_str()
-                .is_some_and(helper::headers) =>
-        {
+        "http_headers_helper_env_vars" if helper::headers(entry, HarnessId::Codex) => {
             valid_names(v)
         }
         "url" | "serverUrl" => v

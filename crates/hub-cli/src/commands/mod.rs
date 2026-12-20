@@ -236,13 +236,6 @@ impl<'a> Session<'a> {
             }
             let mut native = Entries::new();
             let exe = std::env::current_exe()?;
-            // Disabled harnesses retain their last applied runtime and can
-            // still share a name with a different active overlay.
-            let scoped = multiple
-                || snapshot
-                    .harnesses
-                    .iter()
-                    .any(|(h, entries)| *h != adapter.id() && !entries.is_empty());
             for (source, logical) in &desired {
                 let lower = source.to_ascii_lowercase();
                 let name = match selected.get(&lower) {
@@ -260,7 +253,7 @@ impl<'a> Session<'a> {
                     .find(|key| key.eq_ignore_ascii_case(name))
                     .unwrap_or(name);
                 let mut emitted = logical.clone();
-                hub_adapters::bind_helpers(adapter, paths, &exe, key, scoped, &mut emitted)?;
+                hub_adapters::bind_helpers(adapter, paths, &exe, key, &mut emitted)?;
                 if plugins.covers(logical, &emitted) {
                     session.notices.push(notice(source));
                 } else {

@@ -34,7 +34,14 @@ fn wrapped_stdio_covered_by_enabled_claude_plugin_is_excluded_by_default() {
     f.run(&["sync"], 0);
     assert_eq!(
         f.document()["mcpServers"]["demo"]["args"],
-        json!(["run-mcp", "demo", "--data-dir", f.paths.data_dir()])
+        json!([
+            "run-mcp",
+            "demo",
+            "--data-dir",
+            f.paths.data_dir(),
+            "--harness",
+            "claude"
+        ])
     );
     toggle(true);
     assert!(f

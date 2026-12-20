@@ -15,7 +15,7 @@ enum Endpoint {
     Stdio(String, Vec<String>),
 }
 
-fn http(url: &str) -> Option<String> {
+pub(crate) fn http(url: &str) -> Option<String> {
     // Avoid URL serializers that collapse dot segments or rewrite escapes.
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub(super) type Values = BTreeMap<String, SecretValue>;
 
 pub fn command(name: &'static str) -> Command {
-    Command::new(name)
+    let command = Command::new(name)
         .about(if name == "run-mcp" {
             "Launch an applied STDIO server"
         } else {
@@ -22,7 +22,12 @@ pub fn command(name: &'static str) -> Command {
             Arg::new("harness")
                 .long("harness")
                 .value_parser(["claude", "codex", "antigravity"]),
-        )
+        );
+    if name == "mcp-headers" {
+        command.arg(Arg::new("binding").long("binding").requires("harness"))
+    } else {
+        command
+    }
 }
 
 pub fn run(paths: &HostPaths, name: &str, args: &ArgMatches) -> Result<u8, Error> {
@@ -45,6 +50,18 @@ pub fn run(paths: &HostPaths, name: &str, args: &ArgMatches) -> Result<u8, Error
         None => snapshot.servers.remove(id),
     }
     .ok_or(Error::InvalidServer)?;
+    if name == "mcp-headers" {
+        if let Some(expected) = args.get_one::<String>("binding") {
+            let actual = hub_core::state::helper::binding(
+                harness.ok_or(Error::InvalidServer)?,
+                id,
+                spec.url.as_deref().ok_or(Error::InvalidServer)?,
+            )?;
+            if actual != *expected {
+                return Err(Error::InvalidServer);
+            }
+        }
+    }
     let bindings = match name {
         "run-mcp" if spec.command.is_some() => &spec.secret_env,
         "mcp-headers" if spec.url.is_some() => &spec.secret_headers,

@@ -1326,7 +1326,6 @@ fn interrupt_secret_sync(f: &Fixture) -> String {
         &f.paths,
         std::path::Path::new(env!("CARGO_BIN_EXE_agenthub")),
         "demo",
-        false,
         &mut entry,
     )
     .unwrap();

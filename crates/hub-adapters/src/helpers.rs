@@ -14,7 +14,6 @@ pub fn bind_helpers(
     paths: &HostPaths,
     exe: &Path,
     id: &str,
-    scoped: bool,
     entry: &mut Value,
 ) -> Result<(), Error> {
     if entry.get("secret_env").is_none() && entry.get("secret_headers").is_none() {
@@ -37,12 +36,13 @@ pub fn bind_helpers(
         id,
         "--data-dir",
         root,
+        "--harness",
+        adapter.id().name(),
     ];
-    if scoped {
-        args.extend(["--harness", adapter.id().name()]);
-    }
     let fields = entry.as_object_mut().ok_or(Error::InvalidServer)?;
-    if http {
+    if let Some(url) = &spec.url {
+        let digest = hub_core::state::helper::binding(adapter.id(), id, url)?;
+        args.extend(["--binding", &digest]);
         fields.shift_remove("secret_headers");
         let key = adapter.headers_helper().ok_or(Error::InvalidServer)?;
         fields.insert(key.into(), header_command(exe, &args)?.into());
