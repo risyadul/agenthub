@@ -13,7 +13,7 @@ import sys
 banned = [s.strip().casefold() for s in os.getenv("BANNED_IDENTIFIERS", "").splitlines() if s.strip()]
 personal = re.compile(
     # Require a path boundary, not a segment of a public URL.
-    r"(?<![\w./\\-])(?!/home/linuxbrew/\.linuxbrew(?:/|$))"
+    r"""(?:^|(?<=[\s"'\x60=(<\[{:,]))(?!/home/linuxbrew/\.linuxbrew(?:/|$))"""
     r"(?:[a-z]:)?[/\\]+(?:users|volumes|home)[/\\]+"
     r"(?!(?:Jane Doe|John Doe|example|<user>)(?:[/\\]|$))[^/\\\s]"
     r"|\b(?!env\.local\b)[\w-]+\.(?:local|internal|corp)\b(?!\.[\w-]|\[)"
