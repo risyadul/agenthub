@@ -27,7 +27,7 @@ impl Home {
         Self { paths, run, root }
     }
 
-    fn cli(&self) -> Command {
+    fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agenthub"));
         let home = self.root.path();
         cmd.env("HOME", home)
@@ -38,9 +38,19 @@ impl Home {
             .env_remove("CODEX_HOME")
             .arg("--data-dir")
             .arg(self.paths.data_dir())
-            .args(["ui", "--no-open"])
             .stdout(Stdio::piped());
         cmd
+    }
+
+    fn cli(&self) -> Command {
+        let mut cmd = self.command();
+        cmd.args(["ui", "--no-open"]);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) {
+        // Wait for the writer to release the store before any HTTP inspection.
+        assert!(self.command().args(args).output().unwrap().status.success());
     }
 
     fn start(&self) -> Server {
@@ -100,6 +110,9 @@ impl Server {
         bytes
     }
     fn overview(&self) -> serde_json::Value {
+        self.read("overview")
+    }
+    fn read(&self, route: &str) -> serde_json::Value {
         let host = &self.host;
         let mut socket = TcpStream::connect(host).unwrap();
         let body = serde_json::json!({"nonce":self.code}).to_string();
@@ -113,7 +126,7 @@ impl Server {
         let auth = json(&response);
         let token = auth["session_token"].as_str().unwrap();
         json(&self.send(format!(
-            "GET /api/v1/overview HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}"
+            "GET /api/v1/{route} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}"
         )))
     }
 }
@@ -290,4 +303,157 @@ fn warn_003_skill_exclusion_and_display_spelling() {
         serde_json::json!(["Sql-Review"])
     );
     assert_eq!(snapshot["harnesses"][1]["skills"], serde_json::json!([]));
+}
+
+fn skill(root: &std::path::Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let markdown = dir.join("SKILL.md");
+    fs::write(
+        &markdown,
+        format!("---\nname: {name}\ndescription: Example\n---\n"),
+    )
+    .unwrap();
+    markdown
+}
+
+#[test]
+fn r3_overview_respects_includes_and_only_counts_real_sources() {
+    let home = Home::new();
+    let kit = home.root.path().join("kit");
+    skill(&kit, "Selected");
+    skill(&kit, "unrelated");
+    home.config("enabled_harnesses=['claude','codex']\n[[skills.external_sources]]\nid='kit'\npath='~/kit'\ninclude=['Selected']\n[skills.overrides.selected]\nharnesses=['claude']\n[skills.overrides.unrelated]\nmanual_only=true", "");
+    let snapshot = home.start().overview();
+    let rows = &snapshot["harnesses"];
+    assert_eq!(rows[0]["skills"], serde_json::json!(["Selected"]));
+    assert_eq!(rows[1]["skills"], serde_json::json!([]));
+    assert_eq!(rows[0]["pending"].as_array().unwrap().len(), 1);
+    home.config("[[skills.external_sources]]\nid='kit'\npath='~/kit'\ninclude=[]\n[skills.overrides.selected]\nhide_from_menu=true", "");
+    assert_eq!(
+        home.start().overview()["harnesses"][0]["skills"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn r3_overview_reports_policy_edits_without_writing_the_skill() {
+    let home = Home::new();
+    let file = skill(&home.paths.config_dir().join("skills"), "guide");
+    home.config("", "");
+    home.run(&["sync"]);
+    let before = fs::read(&file).unwrap();
+    assert_eq!(
+        home.start().overview()["harnesses"][0]["pending"],
+        serde_json::json!([])
+    );
+    home.config(
+        "[skills.overrides.guide]\nmanual_only=true\nhide_from_menu=true",
+        "",
+    );
+    let row = &home.start().overview()["harnesses"][0];
+    assert_eq!(row["skills"], serde_json::json!(["guide"]));
+    assert_eq!(row["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_overview_and_doctor_after_adopt_and_eject() {
+    use std::os::unix::fs::symlink;
+    let home = Home::new();
+    let root = home.root.path().canonicalize().unwrap();
+    let links = root.join(".claude/skills");
+    fs::create_dir_all(&links).unwrap();
+    let kit = root.join("kit");
+    skill(&kit, "selected");
+    fs::create_dir_all(kit.join("unrelated")).unwrap();
+    symlink(root.join("missing"), kit.join("unrelated/broken")).unwrap();
+    symlink(kit.join("selected"), links.join("selected")).unwrap();
+    symlink(root.join("missing"), links.join("broken")).unwrap();
+    home.config("enabled_harnesses=['claude']", "");
+    fs::write(
+        root.join(".claude.json"),
+        r#"{"mcpServers":{"docs":{"command":"fixture"}}}"#,
+    )
+    .unwrap();
+    home.run(&["adopt"]);
+    let adopted = home.start().overview();
+    assert_eq!(
+        adopted["harnesses"][0]["servers"],
+        serde_json::json!(["docs"])
+    );
+    assert_eq!(
+        adopted["harnesses"][0]["skills"],
+        serde_json::json!(["selected"])
+    );
+    home.run(&["eject", "--all", "--copy-skills"]);
+    let state = home.paths.data_dir().join("state.json");
+    let before = fs::read(&state).unwrap();
+    let after = home.start().overview();
+    assert_eq!(
+        after["harnesses"][0]["skills"],
+        serde_json::json!(["selected"])
+    );
+    assert_eq!(after["harnesses"][0]["servers"], serde_json::json!([]));
+    let doctor = home.start().read("doctor");
+    let issues = doctor["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        issues
+            .iter()
+            .filter(|d| d["code"] == "skill_dangling")
+            .count(),
+        1
+    );
+    assert!(!issues
+        .iter()
+        .any(|d| d["code"].as_str().unwrap().contains("journal")));
+    assert_eq!(fs::read(state).unwrap(), before);
+}
+
+#[test]
+fn r3_exclusion_agrees_with_status_after_case_folding() {
+    let home = Home::new();
+    skill(&home.paths.config_dir().join("skills"), "Sql-Review");
+    home.config("enabled_harnesses=['claude','codex']\n[skills.overrides.sql-review]\nharnesses=['claude','codex']\nexclude=['codex']", "");
+    let status = home.command().args(["status", "--json"]).output().unwrap();
+    assert_eq!(status.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let diff = report["skills"]["diff"].as_array().unwrap();
+    assert!(diff.iter().any(|line| line == "+ claude skill Sql-Review"));
+    assert!(!diff.iter().any(|line| line == "+ codex skill Sql-Review"));
+    let snapshot = home.start().overview();
+    assert_eq!(
+        snapshot["harnesses"][0]["skills"],
+        serde_json::json!(["Sql-Review"])
+    );
+    assert_eq!(snapshot["harnesses"][1]["skills"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_dangling_managed_link_is_not_in_sync() {
+    let home = Home::new();
+    skill(&home.paths.config_dir().join("skills"), "guide");
+    home.config("", "");
+    home.run(&["sync"]);
+    let link = home.root.path().join(".claude/skills/guide");
+    fs::remove_file(&link).unwrap();
+    let missing = home.root.path().join("missing");
+    std::os::unix::fs::symlink(&missing, &link).unwrap();
+    let overview = home.start().overview();
+    assert_eq!(
+        overview["harnesses"][0]["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let doctor = home.start().read("doctor");
+    assert!(doctor["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "skill_dangling"));
+    assert_eq!(fs::read_link(link).unwrap(), missing);
 }

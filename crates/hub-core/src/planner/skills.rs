@@ -125,21 +125,25 @@ pub fn inventory(
                     .and_then(|t| t.get(key))
                     .map_or(Ok(false), |v| v.as_bool().ok_or(Error::InvalidSkill))
             };
-            let mut targets = enabled.clone();
-            if let Some(list) = options.and_then(|t| t.get("harnesses")) {
-                targets.clear();
+            let selection = |key: &str| -> Result<Option<BTreeSet<HarnessId>>, Error> {
+                let Some(list) = options.and_then(|t| t.get(key)) else {
+                    return Ok(None);
+                };
+                let mut selected = BTreeSet::new();
                 for value in list.as_array().ok_or(Error::InvalidSkill)? {
-                    let id = match value.as_str() {
+                    selected.insert(match value.as_str() {
                         Some("claude") => HarnessId::Claude,
                         Some("codex") => HarnessId::Codex,
                         Some("antigravity") => HarnessId::Antigravity,
                         _ => return Err(Error::InvalidSkill),
-                    };
-                    if enabled.contains(&id) {
-                        targets.insert(id);
-                    }
+                    });
                 }
-            }
+                Ok(Some(selected))
+            };
+            // An explicit exclusion also wins over a matching allowlist.
+            let mut targets = selection("harnesses")?.unwrap_or_else(|| enabled.clone());
+            let excluded = selection("exclude")?.unwrap_or_default();
+            targets.retain(|id| enabled.contains(id) && !excluded.contains(id));
             result.insert(
                 name,
                 Skill {
@@ -255,13 +259,18 @@ impl Plan {
         Ok(())
     }
 
+    pub fn project_copies(&mut self) -> Result<(), Error> {
+        for link in self.after.links.values_mut().flat_map(|m| m.values_mut()) {
+            if let Tier::ManagedCopy { hash } = &mut link.tier {
+                hash.clone_from(self.hashes.get(&link.source).ok_or(Error::InvalidState)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn check(&mut self, before: &State, rollback: bool) -> Result<(), Error> {
         if !rollback {
-            for link in self.after.links.values_mut().flat_map(|m| m.values_mut()) {
-                if let Tier::ManagedCopy { hash } = &mut link.tier {
-                    hash.clone_from(self.hashes.get(&link.source).ok_or(Error::InvalidState)?);
-                }
-            }
+            self.project_copies()?;
         }
         for (&id, links) in &before.links {
             let root = before.roots.get(&id).ok_or(Error::InvalidState)?;

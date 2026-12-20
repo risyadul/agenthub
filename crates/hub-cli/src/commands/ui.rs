@@ -1,18 +1,14 @@
-use super::{recover_store, Session, Store};
+use super::{recover_store, HarnessId, Session, Store};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use hub_core::{
-    config::{effective_name, validate_id, Config, Kind},
+    skills::{policies::Field, State},
     Error, HostPaths,
 };
 use hub_server::{
     dto::{Harness, Overview},
     Options,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 fn duration(input: &str) -> Result<Duration, String> {
     let (number, unit) = match input.as_bytes().last() {
@@ -79,53 +75,65 @@ pub fn run(paths: HostPaths, args: &ArgMatches) -> Result<u8, Error> {
     Ok(0)
 }
 
-fn skills(paths: &HostPaths, hub: &Config, id: &str) -> Result<Vec<String>, Error> {
-    let root = paths.config_dir().join("skills");
-    let mut names = BTreeMap::new();
-    if root.is_dir() && !root.is_symlink() {
-        for dir in fs::read_dir(root)? {
-            let dir = dir?;
-            if dir.file_type()?.is_dir() && dir.path().join("SKILL.md").is_file() {
-                if let Ok(name) = dir.file_name().into_string() {
-                    if validate_id(&name).is_ok()
-                        && names.insert(name.to_ascii_lowercase(), name).is_some()
-                    {
-                        return Err(hub_core::config::ConfigError::Collision.into());
-                    }
-                }
-            }
+// Compare typed skill state rather than parsing human-readable diffs.
+// Only a skill name may enter the dashboard, never its source or file body.
+fn assignments(
+    id: HarnessId,
+    before: &State,
+    after: &State,
+    pending: &mut BTreeSet<String>,
+) -> Result<Vec<String>, Error> {
+    let old = before.links.get(&id);
+    let new = after.links.get(&id);
+    let fields: &[Field] = match id {
+        HarnessId::Claude => &[Field::DisableModelInvocation, Field::UserInvocable],
+        HarnessId::Codex => &[Field::AllowImplicitInvocation],
+        HarnessId::Antigravity => &[Field::DisableSlashCommand],
+    };
+    for name in old.into_iter().flat_map(|links| links.keys()) {
+        hub_core::skills::validate_name(name)?;
+        if !new.is_some_and(|links| links.contains_key(name)) {
+            pending.insert(format!("Skill · {name}"));
         }
     }
-    let doc = hub.document();
-    if let Some(table) = doc.get("skills").and_then(|s| s.as_table_like()) {
-        for (name, policy) in table
-            .iter()
-            .filter(|(name, _)| !matches!(*name, "overrides" | "external_sources"))
-            .chain(
-                table
-                    .get("overrides")
-                    .and_then(|s| s.as_table_like())
-                    .into_iter()
-                    .flat_map(|t| t.iter()),
-            )
+    let mut assigned = Vec::new();
+    for (name, link) in new.into_iter().flatten() {
+        assigned.push(name.clone());
+        let policy = |state: &State, field: &Field| {
+            state.policies.get(name)?[usize::from(field.codex())]
+                .fields
+                .get(field)
+                .copied()
+        };
+        // Compare a previously managed assignment with the live entry too.
+        // A dangling or replaced link cannot be reported as in sync.
+        let root = after.roots.get(&id).ok_or(Error::InvalidState)?;
+        if old.and_then(|m| m.get(name)) != Some(link)
+            || link.verify(&root.join(name)).is_err()
+            || fields
+                .iter()
+                .any(|field| policy(before, field) != policy(after, field))
         {
-            if effective_name(
-                policy.as_table_like().ok_or(Error::InvalidServer)?,
-                name,
-                id,
-                doc,
-            )?
-            .is_some()
-            {
-                names
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert_with(|| name.to_owned());
-            } else {
-                names.remove(&name.to_ascii_lowercase());
-            }
+            pending.insert(format!("Skill · {name}"));
         }
     }
-    Ok(names.into_values().collect())
+    let exclusions = match id {
+        HarnessId::Codex => Some((
+            &before.tracked_codex_disables,
+            &after.tracked_codex_disables,
+        )),
+        HarnessId::Antigravity => Some((
+            &before.tracked_antigravity_excludes,
+            &after.tracked_antigravity_excludes,
+        )),
+        HarnessId::Claude => None,
+    };
+    if let Some((previous, next)) = exclusions {
+        for name in previous.symmetric_difference(next) {
+            pending.insert(format!("Skill · {name}"));
+        }
+    }
+    Ok(assigned)
 }
 
 fn overview(paths: &HostPaths) -> Result<Overview, Error> {
@@ -136,9 +144,15 @@ fn overview(paths: &HostPaths) -> Result<Overview, Error> {
     hub_adapters::skills::guard_mounts(paths)?;
     let mut store = Store::try_open(paths)?;
     recover_store(paths, &mut store, false)?;
-    let hub = Config::parse(Kind::Hub, &fs::read_to_string(file)?)?;
+    let plans = Session::plans(paths, &mut store, &Default::default())?;
+    let enabled = plans
+        .iter()
+        .map(|(session, _)| session.adapter.id())
+        .collect();
+    let before = &store.ledger.skills;
+    let after = hub_adapters::skills::overview(paths, before, &enabled)?;
     let mut harnesses = vec![];
-    for (session, plan) in Session::plans(paths, &mut store, &Default::default())? {
+    for (session, plan) in plans {
         let id = session.adapter.id().name();
         // Use only managed keys and desired collision IDs. Never include
         // arbitrary live server names, native values, or warning strings.
@@ -161,11 +175,12 @@ fn overview(paths: &HostPaths) -> Result<Overview, Error> {
         if pending.is_empty() && (plan.changed() || session.rewrite) {
             pending.insert(format!("{id} configuration"));
         }
+        let assigned = assignments(session.adapter.id(), before, &after, &mut pending)?;
         harnesses.push(Harness {
             id: id.into(),
             servers: plan.patch.after.keys.keys().cloned().collect(),
             pending: pending.into_iter().collect(),
-            skills: skills(paths, &hub, id)?,
+            skills: assigned,
         });
     }
     Ok(Overview {
@@ -177,6 +192,7 @@ fn overview(paths: &HostPaths) -> Result<Overview, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn reject_case_colliding_skill_directories() {
         let home = tempfile::tempdir().unwrap();
@@ -188,9 +204,11 @@ mod tests {
             fs::write(dir.join("SKILL.md"), "").unwrap();
         }
         if fs::read_dir(&root).unwrap().count() == 2 {
-            let hub = Config::parse(Kind::Hub, "schema_version=1").unwrap();
+            for file in ["hub.toml", "mcp.toml"] {
+                fs::write(paths.config_dir().join(file), "schema_version=1").unwrap();
+            }
             assert!(matches!(
-                skills(&paths, &hub, "codex"),
+                overview(&paths),
                 Err(Error::Config(hub_core::config::ConfigError::Collision))
             ));
         }
