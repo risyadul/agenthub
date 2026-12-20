@@ -16,6 +16,16 @@ use std::{
 const PREFIX: &str = ".agenthub-tmp-";
 const RETRIES: usize = 3;
 
+#[cfg(any(test, feature = "cas-test-hooks"))]
+type WriteHook = fn(&File, &File);
+
+#[cfg(any(test, feature = "cas-test-hooks"))]
+thread_local! {
+    /// Inspect both pinned handles at the last boundary before writing.
+    pub static BEFORE_RESTRICTED_WRITE: std::cell::Cell<Option<WriteHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(feature = "cas-test-hooks")]
 thread_local! {
     /// One-shot hook for the public harness writer. Runtime ledger and
@@ -39,6 +49,64 @@ pub struct CasFileWriter {
 impl CasFileWriter {
     pub fn new(mode: PermissionMode) -> Self {
         Self { mode }
+    }
+
+    /// Test the actual directory's replacement primitive with two empty
+    /// private siblings. Preflight every selected file before writing any
+    /// credentials. The real CAS reopens and revalidates both handles.
+    pub fn preflight_plaintext(path: &Path) -> Result<(), Error> {
+        let directory = path.parent().ok_or(Error::InvalidDestination)?;
+        let name = path.file_name().ok_or(Error::InvalidDestination)?;
+        if name.eq_ignore_ascii_case(super::lock::LOCK_NAME) {
+            return Err(Error::InvalidDestination);
+        }
+        let parent = platform::Parent::pin(directory)?;
+        let live = parent.target(name, true)?;
+        super::lock::reject_held(&live)?;
+        #[cfg(windows)]
+        {
+            platform::check_single_stream(&live)?;
+            if live.metadata()?.permissions().readonly() {
+                return Err(Error::InsecurePermissions);
+            }
+        }
+        platform::restrict(&live)?;
+        let id = platform::file_identity(&live)?;
+        #[cfg(windows)]
+        if !parent.can_reopen_for_delete(name, id, &platform::Access::snapshot(&live)?)? {
+            return Err(Error::InsecurePermissions);
+        }
+        let from = temp_name()?;
+        let to = temp_name()?;
+        let mut source = Temp::empty(&parent, &from)?;
+        let mut target = Temp::empty(&parent, &to)?;
+        parent.verify(directory)?;
+        if !parent.matches(&from, source.id)? || !parent.matches(&to, target.id)? {
+            return Err(Error::PathChanged);
+        }
+        parent.install(
+            &from,
+            &to,
+            true,
+            true,
+            #[cfg(windows)]
+            &mut source.cleanup,
+        )?;
+        source.armed = false;
+        target.id = source.id;
+        let installed = parent.target(&to, false)?;
+        platform::verify_private(&installed)?;
+        platform::verify_private(&live)?;
+        parent.verify(directory)?;
+        if platform::file_identity(&installed)? != target.id || !parent.matches(name, id)? {
+            return Err(Error::PathChanged);
+        }
+        drop(installed);
+        if !parent.remove(&to, target.id)? {
+            return Err(Error::PathChanged);
+        }
+        target.armed = false;
+        Ok(())
     }
 
     /// Patch a harness file. None represents absence, distinct from an empty
@@ -210,9 +278,7 @@ impl CasFileWriter {
                 }
                 return Ok(());
             };
-            let random =
-                getrandom::u64().map_err(|_| io::Error::other("cannot generate temporary name"))?;
-            let sibling = OsString::from(format!("{PREFIX}{}-{random:016x}", std::process::id()));
+            let sibling = temp_name()?;
             if let Some(paths) = runtime {
                 let temp = directory.join(&sibling);
                 let relative = temp
@@ -239,6 +305,23 @@ impl CasFileWriter {
                 // Apply the same protected-DACL operation as on the live file
                 // so their inheritance control flags also agree.
                 platform::restrict(&file)?;
+            }
+            if restricted && runtime.is_none() {
+                recheck()?;
+                platform::verify_private(&file)?;
+                if !parent.matches(&sibling, temp.id)? {
+                    return Err(Error::PathChanged);
+                }
+                if let Some(live) = &original {
+                    platform::verify_private(live)?;
+                    if !parent.matches(name, platform::file_identity(live)?)? {
+                        continue;
+                    }
+                    #[cfg(any(test, feature = "cas-test-hooks"))]
+                    if let Some(hook) = BEFORE_RESTRICTED_WRITE.take() {
+                        hook(live, &file);
+                    }
+                }
             }
             file.write_all(&output)?;
             file.sync_all()?;
@@ -336,11 +419,15 @@ impl CasFileWriter {
                 }
                 result => result?,
             }
+            let installed_id = temp.id;
             temp.armed = false;
             drop(temp);
             after_replace();
             recheck()?;
             let installed = open(&parent, name, false)?.ok_or(Error::VerificationFailed)?;
+            if restricted && platform::file_identity(&installed)? != installed_id {
+                return Err(Error::VerificationFailed);
+            }
             if restricted || original.is_none() {
                 platform::verify_private(&installed)?;
             }
@@ -393,6 +480,32 @@ fn read(mut file: &File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn temp_name() -> Result<OsString, Error> {
+    let random =
+        getrandom::u64().map_err(|_| io::Error::other("cannot generate temporary name"))?;
+    Ok(OsString::from(format!(
+        "{PREFIX}{}-{random:016x}",
+        std::process::id()
+    )))
+}
+
+impl<'a> Temp<'a> {
+    fn empty(parent: &'a platform::Parent, name: &'a OsStr) -> Result<Self, Error> {
+        let temp;
+        let file = parent.new_temp(name)?;
+        temp = Self {
+            parent,
+            name,
+            id: platform::file_identity(&file)?,
+            armed: true,
+            #[cfg(windows)]
+            cleanup: None,
+        };
+        platform::verify_private(&file)?;
+        Ok(temp)
+    }
 }
 
 struct Temp<'a> {

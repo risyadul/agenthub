@@ -42,12 +42,26 @@ fn enforce_before_patch_and_after_rename() {
     #[cfg(windows)]
     platform::create_inherited_fixture(&path).unwrap();
     assert!(assert_private_file(&path).is_err());
+    CasFileWriter::preflight_plaintext(&path.canonicalize().unwrap()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"example");
+    BEFORE_RESTRICTED_WRITE.set(Some(|target, temp| {
+        assert_eq!(temp.metadata().unwrap().len(), 0);
+        for file in [target, temp] {
+            platform::verify_private(file).unwrap();
+            #[cfg(windows)]
+            {
+                let access = platform::Access::snapshot(file).unwrap();
+                assert!(access.protected() && !access.has_inherited_ace());
+            }
+        }
+    }));
     CasFileWriter::new(PermissionMode::EnforceRestricted)
         .update(&path, |_| {
             assert_private_file(&path)?;
             Ok(b"synthetic".to_vec())
         })
         .unwrap();
+    assert!(BEFORE_RESTRICTED_WRITE.take().is_none());
     assert_private_file(&path).unwrap();
 }
 
