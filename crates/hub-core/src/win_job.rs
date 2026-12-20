@@ -183,6 +183,12 @@ fn terminated(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(words)
 }
 
+fn batch_error() -> io::Error {
+    io::Error::other(
+        "Windows MCP launch requires a native executable. A .cmd or .bat wrapper cannot be used. For JavaScript, use a trusted node.exe and pass the script path as a separate argument.",
+    )
+}
+
 // Supply an explicit application name. Do not let Windows guess it from a
 // command line containing spaces or search the working directory implicitly.
 fn executable(command: &Command) -> io::Result<PathBuf> {
@@ -190,7 +196,8 @@ fn executable(command: &Command) -> io::Result<PathBuf> {
     if name.as_os_str().to_string_lossy().contains('"') {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    if name.extension().is_none() {
+    let bare = name.extension().is_none();
+    if bare {
         name.set_extension("exe");
     }
     // Batch files require cmd's separate quoting language. Never pass CRT
@@ -199,9 +206,7 @@ fn executable(command: &Command) -> io::Result<PathBuf> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
     {
-        return Err(io::Error::other(
-            "use a native executable for the MCP command",
-        ));
+        return Err(batch_error());
     }
     if name.parent() != Some(Path::new("")) {
         return std::path::absolute(name);
@@ -229,11 +234,22 @@ fn executable(command: &Command) -> io::Result<PathBuf> {
             dirs.extend(env::split_paths(&paths));
         }
     }
-    dirs.into_iter()
+    // Check for wrappers only to diagnose a failed native lookup. A
+    // wrapper earlier on PATH must never shadow a usable executable.
+    let mut candidates = dirs
+        .iter()
         .filter(|p| p.is_absolute())
-        .map(|p| p.join(&name))
-        .find(|p| p.is_file())
-        .ok_or(io::ErrorKind::NotFound.into())
+        .map(|p| p.join(&name));
+    if let Some(exe) = candidates.clone().find(|p| p.is_file()) {
+        return Ok(exe);
+    }
+    if bare
+        && candidates
+            .any(|p| p.with_extension("cmd").is_file() || p.with_extension("bat").is_file())
+    {
+        return Err(batch_error());
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 // Standard Windows argv quoting. Double backslashes before a quote or the

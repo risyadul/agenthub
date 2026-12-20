@@ -26,7 +26,9 @@ pub fn command(name: &'static str) -> Command {
     if name == "mcp-headers" {
         command.arg(Arg::new("binding").long("binding").requires("harness"))
     } else {
-        command
+        command.after_help(
+            "Windows requires a native executable. The launcher does not run .cmd or .bat wrappers through a shell. For JavaScript, set command to a trusted node.exe and pass the script path as a separate argument in args.",
+        )
     }
 }
 
