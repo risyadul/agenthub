@@ -177,6 +177,13 @@ fn owned(file: &File) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn check_plugin_file(file: &File) -> Result<(), Error> {
+    if file.metadata()?.nlink() != 1 {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
     owned(file)?;
     if file.metadata()?.mode() & 0o7777 != 0o600 {

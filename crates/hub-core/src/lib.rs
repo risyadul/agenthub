@@ -24,6 +24,8 @@ pub enum Error {
     Config(#[from] config::ConfigError),
     #[error("UnsupportedTargetShape: expected a supported harness configuration")]
     UnsupportedTargetShape,
+    #[error("ambiguous active plugin version. Select one installation in the harness")]
+    AmbiguousPluginVersion,
     #[error("invalid or unsupported server configuration")]
     InvalidServer,
     #[error("cannot sync or roll back this entry safely. Use secret references or resolve the collision with rename or exclude")]
