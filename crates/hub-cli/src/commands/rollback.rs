@@ -75,21 +75,27 @@ pub fn run(
     session.validate_patch(&plan.patch)?;
     let mut snapshot = match AppliedSnapshot::load(paths, store.lock())? {
         Some(snapshot) => snapshot,
+        None if store.ledger.snapshot_required => return Err(Error::InvalidState),
         None => AppliedSnapshot::from_owned(paths, &session.entries, &plan.patch)?,
     };
     let mut runtime = snapshot.runtime(file.harness);
+    let mut prior = journal.runtime_before;
     for (key, edit) in &plan.patch.edits {
         if plan.patch.after.keys.contains_key(key) {
-            let spec = match journal.runtime_before.get(key) {
-                Some(spec) => spec.clone(),
-                None => RuntimeSpec::from_entry(edit.new.as_ref().ok_or(Error::InvalidState)?)?,
+            let spec = match prior.remove(key) {
+                Some(spec) => spec,
+                None => RuntimeSpec::from_legacy(
+                    edit.new.as_ref().ok_or(Error::InvalidState)?,
+                    &plan.patch.after.keys[key],
+                    file.harness,
+                )?,
             };
             runtime.insert(key.clone(), spec);
         } else {
             runtime.remove(key);
         }
     }
-    for (key, spec) in journal.runtime_before {
+    for (key, spec) in prior {
         if plan.patch.after.keys.contains_key(&key) {
             runtime.insert(key, spec);
         }

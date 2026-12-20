@@ -71,6 +71,10 @@ pub struct Ledger {
     pub skills: crate::skills::State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_skills: Option<crate::skills::Pending>,
+    /// Absent in pre-snapshot ledgers. Once published, never infer a
+    /// replacement runtime from potentially lossy harness output.
+    #[serde(default)]
+    pub snapshot_required: bool,
     pub targets: BTreeMap<PathBuf, Ownership>,
     pub active: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,8 +370,24 @@ fn public_value(key: &str, value: &Value) -> bool {
     if text == applied_snapshot::PLACEHOLDER {
         return true;
     }
+    // Keyword DSNs and connection strings can carry short credentials
+    // even if neither the map key nor the value looks like a token.
+    static ASSIGNMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"([a-zA-Z0-9_-]+)["']?[ \t]*[=:]"#).unwrap()
+    });
+    !credential_key(key)
+        && !ASSIGNMENT
+            .captures_iter(text)
+            .any(|assignment| credential_key(&assignment[1]))
+        && !text.contains(['\0', '\r', '\n'])
+        && !text.starts_with("secret://")
+        && !text.starts_with("env://")
+        && redact::text(text) == text
+}
+
+fn credential_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    ![
+    [
         "key",
         "auth",
         "token",
@@ -384,10 +404,6 @@ fn public_value(key: &str, value: &Value) -> bool {
     ]
     .iter()
     .any(|s| lower.contains(s))
-        && !text.contains(['\0', '\r', '\n'])
-        && !text.starts_with("secret://")
-        && !text.starts_with("env://")
-        && redact::text(text) == text
 }
 
 pub fn has_plain_maps(entry: &Value) -> bool {

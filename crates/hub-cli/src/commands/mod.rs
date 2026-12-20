@@ -152,6 +152,9 @@ impl<'a> Session<'a> {
         let multiple = adapters.len() > 1;
         let stored = AppliedSnapshot::load(paths, store.lock())?;
         let migrating = stored.is_none();
+        if migrating && store.ledger.snapshot_required {
+            return Err(Error::InvalidState);
+        }
         let mut snapshot = stored.unwrap_or_else(|| AppliedSnapshot::empty(paths));
         for &adapter in adapters {
             let mut session = Self::open(paths, store, adapter)?;
@@ -207,7 +210,7 @@ impl<'a> Session<'a> {
             if plan.collisions.is_empty() {
                 if migrating {
                     let legacy = AppliedSnapshot::from_owned(paths, &session.entries, &plan.patch)?;
-                    snapshot.replace_runtime(adapter.id(), legacy.servers);
+                    snapshot.replace_runtime(adapter.id(), legacy.runtime(adapter.id()));
                 }
                 session.plan_runtime(desired, &mut plan, &mut snapshot)?;
             }

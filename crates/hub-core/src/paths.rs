@@ -104,6 +104,7 @@ pub struct HostPaths {
     home: Option<PathBuf>,
     config_source: PathBuf,
     data_source: PathBuf,
+    explicit_data: bool,
     config: PathBuf,
     data: PathBuf,
     codex: Option<PathBuf>,
@@ -162,6 +163,7 @@ impl HostPaths {
         Ok(Self {
             config_source,
             data_source,
+            explicit_data: explicit.is_some(),
             config,
             data,
             codex: absolute(&env.codex).or_else(|| home.as_ref().map(|h| h.join(".codex"))),
@@ -279,6 +281,37 @@ impl HostPaths {
                     Error::InvalidDestination => Error::UnsafeDataDirOverlap,
                     other => other,
                 })?;
+        }
+        Ok(())
+    }
+
+    /// Launchers must use the exact canonical argument supplied at sync.
+    pub(crate) fn check_launch_dir(&self) -> Result<(), Error> {
+        if !self.explicit_data || self.data_source.as_os_str() != self.data.as_os_str() {
+            return Err(Error::InvalidDataDir);
+        }
+        self.check_secret_paths()
+    }
+
+    /// Apply the same root and destination guards to the recorded config
+    /// as to the current launch environment. Never follow a changed root.
+    pub(crate) fn check_recorded_config(&self, recorded: &Path) -> Result<(), Error> {
+        self.check_launch_dir()?;
+        if !recorded.is_absolute() {
+            return Err(Error::InvalidState);
+        }
+        let (config, data) = checked_roots(recorded, &self.data)?;
+        if config.as_os_str() != recorded.as_os_str()
+            || data != self.data
+            || (config.try_exists()? && !config.is_dir())
+        {
+            return Err(Error::InvalidState);
+        }
+        for name in ["secrets.json", "applied-mcp.json"] {
+            let path = data.join(name);
+            if resolved(&path, Some(&config))? != path {
+                return Err(Error::PathChanged);
+            }
         }
         Ok(())
     }

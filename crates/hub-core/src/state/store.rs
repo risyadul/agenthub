@@ -544,6 +544,7 @@ impl<'a> Store<'a> {
             if persist {
                 if let Some(snapshot) = pending.snapshot {
                     snapshot.save(self.paths, &self.lock)?;
+                    self.ledger.snapshot_required = true;
                 }
             }
             self.ledger.targets.insert(pending.path, pending.after);

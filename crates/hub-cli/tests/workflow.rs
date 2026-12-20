@@ -1164,3 +1164,40 @@ fn overlap_blocks_secret_set_and_sync_without_creating_files() {
     }
     assert_eq!(fs::read_dir(f.paths.config_dir()).unwrap().count(), 0);
 }
+
+#[test]
+fn r1_rejects_keyword_dsn_before_persistence() {
+    for body in [
+        "command='tool'\nenv={DSN='host=db user=app password=SYNTHETIC'}",
+        "command='tool'\nenv={DSN='host=db;PwD = SYNTHETIC'}",
+        "url='https://example.invalid'\nheaders={X='api_token=SYNTHETIC'}",
+    ] {
+        let f = Fixture::new();
+        f.configure(body);
+        assert!(f.run(&["sync"], 1).contains("secret references"));
+        assert!(!f.target.exists());
+        for name in ["state.json", "applied-mcp.json", "backups", "secrets.json"] {
+            assert!(!f.paths.data_dir().join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn r1_missing_snapshot_cannot_reconstruct_managed_bindings() {
+    let f = Fixture::new();
+    let first = "command='tool'\nsecret_env={KEY='secret://demo/KEY'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nsecret_headers={Authorization='env://EXAMPLE_TOKEN'}";
+    f.configure(first);
+    f.run(&["sync"], 0);
+    f.configure(&format!("{first}\n[servers.second]\ncommand='second'"));
+    f.run(&["sync"], 0);
+    let file = f.paths.data_dir().join("applied-mcp.json");
+    fs::remove_file(&file).unwrap();
+    f.configure("command='staged'");
+    let state = f.paths.data_dir().join("state.json");
+    let ledger = fs::read(&state).unwrap();
+    let target = fs::read(&f.target).unwrap();
+    f.run(&["rollback"], 1);
+    assert_eq!(fs::read(state).unwrap(), ledger);
+    assert_eq!(fs::read(&f.target).unwrap(), target);
+    assert!(!file.exists());
+}
