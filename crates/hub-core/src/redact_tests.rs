@@ -111,6 +111,9 @@ fn r1_block_001_short_forms_and_diff_state() {
         assert!(!toml_str(&format!("args = ['{value}']")).contains("canary"));
         assert!(!text(&format!("+ \"{value}\"")).contains("canary"));
     }
+    for raw in ["+--token\n+canary", "---token\n-canary"] {
+        assert!(!text(raw).contains("canary"));
+    }
     for prefix in ["+", "-", " "] {
         let input = format!("{prefix} \"--token\",\n{prefix} \"canary\"");
         assert!(!text(&input).contains("canary"));

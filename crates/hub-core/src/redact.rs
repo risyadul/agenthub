@@ -294,13 +294,19 @@ pub fn text(input: &str) -> String {
     // Context applies to both. If they disagree, suppress the entire line.
     let (mut old, mut new) = (Arguments::default(), Arguments::default());
     let mut output = String::new();
-    for line in input.split_inclusive('\n') {
-        let (prefix, body) = if line.starts_with("+ ")
+    let diff = input.lines().any(|line| {
+        line.starts_with('+')
+            || line.starts_with("---")
             || line.starts_with("- ")
-            || line.starts_with(' ')
-            || (input.contains('\n')
-                && line.starts_with(['+', '-'])
-                && line[1..].starts_with(['"', '\'', '\t']))
+            || line.starts_with("-\"")
+    });
+    for line in input.split_inclusive('\n') {
+        let (prefix, body) = if diff
+            && line.starts_with(['+', '-', ' '])
+            && !attached_short(line)
+            && !(line.starts_with("--")
+                && !line.starts_with("---")
+                && secret_flag(line.split(['=', ' ', '\n']).next().unwrap()))
         {
             line.split_at(1)
         } else {
