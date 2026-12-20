@@ -99,7 +99,7 @@
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  max-height: 460px;
+  max-height: 530px;
   overflow: auto;
 }
 .native h3,
@@ -176,4 +176,11 @@
   .rollback select {
     font-size: 13px;
   }
+}
+/* Keep disabled actions legible without the active button fill. */
+[data-slot='button']:disabled {
+  opacity: 1;
+  background: var(--rail);
+  color: var(--dim);
+  border-color: var(--input-line);
 }

@@ -78,12 +78,7 @@ export function Dashboard({
     dialog.current?.showModal()
   }
   function list(group: Group) {
-    show(
-      groups[group],
-      <>
-        <Items rows={rows} group={group} />
-      </>,
-    )
+    show(groups[group], <Items rows={rows} group={group} />)
   }
   async function diagnostics() {
     try {

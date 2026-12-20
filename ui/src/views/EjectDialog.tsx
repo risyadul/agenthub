@@ -17,7 +17,7 @@ const policies = [
   [
     'materialize-plaintext',
     'Write plaintext',
-    'Copy stored values to restricted harness files. Environment references stay references.',
+    'Copy stored values to restricted harness files. Antigravity inherits matching environment variables.',
   ],
 ]
 export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
@@ -177,7 +177,11 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
           </aside>
           {message && <p role="alert">{message}</p>}
           <label className="choice">
-            <Checkbox disabled={busy || !current} checked={ok} onCheckedChange={confirm} />
+            <Checkbox
+              disabled={busy || !current || current.blocked}
+              checked={ok}
+              onCheckedChange={confirm}
+            />
             {plain
               ? 'I accept writing plaintext credentials and the risk of exposure in backups.'
               : 'I confirm these changes to the selected harness files.'}
@@ -188,7 +192,9 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
             </Button>
             <Button
               className="primary"
-              disabled={!current || busy || !ok || (!current.servers.length && !copy)}
+              disabled={
+                !current || current.blocked || busy || !ok || (!current.servers.length && !copy)
+              }
               onClick={() => void eject()}
             >
               Confirm eject
