@@ -326,7 +326,7 @@ impl CasFileWriter {
                 }
                 // ReplaceFileW can fail after modifying either file.
                 #[cfg(windows)]
-                Err(err) if original.is_some() && !restricted => {
+                Err(err) if original.is_some() && !direct_rename => {
                     return Err(Error::InstallUncertain(Box::new(err.into())));
                 }
                 result => result?,

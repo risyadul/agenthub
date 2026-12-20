@@ -915,7 +915,9 @@ fn windows_cleanup_survives_staged_dacl_without_delete() {
     });
     // First attempt conflicts, then the live target denies replacement.
     assert_eq!(calls, 2);
-    assert!(result.is_err());
+    // A denied direct rename leaves the target untouched. The session
+    // must be able to discard its intent instead of asking for recovery.
+    assert!(matches!(result, Err(Error::Io(_))));
     assert_eq!(fs::read(&path).unwrap(), b"new");
     assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
     platform::set_fixture_access(&path, FILE_ALL_ACCESS).unwrap();
