@@ -154,8 +154,31 @@ fn first_run_preview_is_read_only_and_confirmation_uses_the_adoption_transaction
         )
         .unwrap();
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(root.join("missing"), root.join(".claude/skills/stale")).unwrap();
+    let skills = root.join(".claude").join("skills");
+    for name in ["stale", "unused"] {
+        let target = root.join(name);
+        let link = skills.join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            use hub_core::skills::linker::{Link, Tier};
+            use std::path::{Component, Prefix};
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("SKILL.md"), "temporary").unwrap();
+            Link {
+                source: target.clone(),
+                tier: Tier::Junction,
+            }
+            .install(&link)
+            .unwrap();
+            fs::remove_file(target.join("SKILL.md")).unwrap();
+            fs::remove_dir(&target).unwrap();
+            let raw = fs::read_link(&link).unwrap();
+            assert!(matches!(raw.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))));
+        }
+    }
     let preview = get("adopt");
     assert_eq!(preview["servers"]["shared"].as_array().unwrap().len(), 2);
     assert_eq!(preview["servers"]["shared"][0]["bindings"][0], "API");
@@ -171,12 +194,48 @@ fn first_run_preview_is_read_only_and_confirmation_uses_the_adoption_transaction
         .contains("@@ -2,1 +2,1 @@"));
     assert_eq!(fs::read_dir(&data).unwrap().count(), before);
     assert!(!config.exists() && !data.join("process.lock").exists());
+    assert_eq!(
+        preview["dangling"],
+        serde_json::json!([["claude", "stale"], ["claude", "unused"]])
+    );
+    let unrelated = [
+        root.join(".claude.json"),
+        root.join(".codex/config.toml"),
+        root.join(".agents/skills/demo/SKILL.md"),
+        skills.join("demo/SKILL.md"),
+    ]
+    .map(|path| (fs::read(&path).unwrap(), path));
+    let cleanup = serde_json::json!({
+        "confirmed":true, "preview_id":preview["preview_id"],
+        "servers":[], "skills":[], "cleanup":[["claude","unused"]]
+    });
+    request(host, "POST", "adopt", token, &cleanup.to_string());
+    assert_eq!(
+        fs::symlink_metadata(skills.join("unused"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!config.exists() && !data.join("secrets.json").exists());
+    for (bytes, path) in unrelated {
+        assert!(fs::read(path).unwrap() == bytes);
+    }
+    let preview = get("adopt");
+    assert_eq!(
+        preview["dangling"],
+        serde_json::json!([["claude", "stale"]])
+    );
     let options = serde_json::json!({"confirmed":true,"preview_id":preview["preview_id"],"servers":["shared","remote"],"skills":["demo"],"choices":{"demo":"agents"},"cleanup":preview["dangling"]});
     request(host, "POST", "adopt", token, &options.to_string());
     assert!(fs::read_to_string(config.join("skills/demo/SKILL.md"))
         .unwrap()
         .contains(".agents"));
-    assert!(!root.join(".claude/skills/stale").is_symlink());
+    assert_eq!(
+        fs::symlink_metadata(skills.join("stale"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
     let secrets = data.join("secrets.json");
     hub_core::permissions::assert_private_file(&secrets).unwrap();
     assert!(fs::read_to_string(secrets)
