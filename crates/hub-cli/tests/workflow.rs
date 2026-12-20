@@ -557,3 +557,36 @@ fn r1_masked_names_remain_distinct_in_diffs_and_drift() {
         assert!(report["managed"].as_array().unwrap().contains(&json!(key)));
     }
 }
+
+#[test]
+fn r1_clean_sync_sweeps_only_stale_private_siblings() {
+    let f = Fixture::new();
+    f.configure("command='managed'");
+    f.run(&["sync"], 0);
+    for dir in [
+        f.target.parent().unwrap(),
+        f.paths.data_dir(),
+        &f.paths.data_dir().join("backups"),
+    ] {
+        let sibling = |n| dir.join(format!(".agenthub-tmp-{}-{n:016x}", std::process::id()));
+        let (old, recent, unrelated) = (sibling(1), sibling(2), dir.join(".agenthub-tmp-other"));
+        for path in [&old, &recent, &unrelated] {
+            fs::write(path, "fixture").unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&old, sibling(3)).unwrap();
+        f.run(&["sync", "--dry-run"], 0);
+        assert!(old.exists());
+        f.run(&["sync"], 0);
+        assert!(!old.exists());
+        assert!(recent.exists() && unrelated.exists());
+        #[cfg(unix)]
+        assert!(sibling(3).is_symlink());
+    }
+}

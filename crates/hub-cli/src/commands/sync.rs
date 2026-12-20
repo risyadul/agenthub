@@ -1,6 +1,7 @@
 use super::Session;
 use hub_core::{
     config::validate_id,
+    fs::cas_writer::sweep_stale,
     planner::Resolution,
     redact,
     state::{Journal, Retention},
@@ -24,6 +25,21 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         println!("Claude Code is disabled.");
         return Ok(0);
     };
+    if !dry {
+        // Session holds the process lock. Only visit the resolved harness
+        // parent and direct runtime directories that can contain CAS files.
+        let backups = paths.destination(std::path::Path::new("backups"))?;
+        if backups != paths.data_dir().join("backups")
+            || session.adapter.target_path(paths)? != session.path
+        {
+            return Err(Error::PathChanged);
+        }
+        sweep_stale(session.path.parent().ok_or(Error::InvalidDestination)?)?;
+        sweep_stale(paths.data_dir())?;
+        if backups.try_exists()? {
+            sweep_stale(&backups)?;
+        }
+    }
     let plan = session.plan(&choices)?;
     if !plan.collisions.is_empty() {
         for id in &plan.collisions {
