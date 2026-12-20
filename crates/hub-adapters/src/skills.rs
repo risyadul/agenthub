@@ -270,6 +270,37 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
     Ok(plan)
 }
 
+/// Freeze only installed links. Keep native exclusions and policy files in
+/// place, and use the normal pinned, recoverable copy transaction.
+pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
+    validate(paths, old)?;
+    let mut approved = mounts(paths, &config(paths)?)?;
+    approved.push(paths.config_dir().join("skills"));
+    let mut after = old.clone();
+    for (id, links) in &mut after.links {
+        let root = old.roots.get(id).ok_or(Error::InvalidState)?;
+        for (name, link) in links {
+            skills::validate_name(name)?;
+            link.verify(&root.join(name))?;
+            if matches!(link.tier, skills::linker::Tier::ManagedCopy { .. }) {
+                continue;
+            }
+            if !approved.iter().any(|base| base.join(name) == link.source) {
+                return Err(Error::InvalidSkill);
+            }
+            direct(&link.source)?;
+            if read(&link.source.join("SKILL.md"))?.is_none() {
+                return Err(Error::InvalidSkill);
+            }
+            link.tier = skills::linker::Tier::ManagedCopy {
+                hash: skills::tree_hash::tree_hash(&link.source)?,
+            };
+        }
+    }
+    check_exclusions(paths, old, &after)?;
+    change(old.clone(), after, None)
+}
+
 mod transaction;
 pub use transaction::{change, commit, recover};
 

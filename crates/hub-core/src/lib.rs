@@ -2,6 +2,7 @@
 
 pub mod adopt;
 pub mod config;
+pub mod eject;
 pub mod fs;
 pub mod paths;
 pub mod permissions;
@@ -29,6 +30,10 @@ pub enum Error {
     AmbiguousPluginVersion,
     #[error("invalid or unsupported server configuration")]
     InvalidServer,
+    #[error("unsupported native environment binding. Use matching variable names for STDIO inheritance and explicitly select --antigravity-inherit-env on Antigravity")]
+    UnsupportedBinding,
+    #[error("no matching synced server")]
+    NotSynced,
     #[error("cannot sync or roll back this entry safely. Use secret references or resolve the collision with rename or exclude")]
     UnsafeJournal,
     #[error("invalid ownership ledger or rollback journal")]

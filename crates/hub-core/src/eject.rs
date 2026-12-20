@@ -1,0 +1,209 @@
+//! Standalone credentials are a one-way projection of the applied runtime.
+//! No environment lookup, editable configuration or credential serialization.
+use crate::{
+    config::SecretUri,
+    state::{
+        applied_snapshot::PLACEHOLDER, canonical_hash, helper, Choice, Entries, HarnessId, Journal,
+        Ownership, RuntimeSpec,
+    },
+    Error,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    Environment,
+    Omit,
+    Plaintext,
+}
+
+pub fn selected(owner: &Ownership, key: &str, server: Option<&str>) -> bool {
+    server.is_none_or(|id| {
+        key.eq_ignore_ascii_case(id)
+            || matches!(owner.choices.get(&id.to_ascii_lowercase()), Some(Choice::Rename(alias)) if alias.eq_ignore_ascii_case(key))
+    })
+}
+
+pub fn native(
+    harness: HarnessId,
+    live: &Value,
+    spec: &RuntimeSpec,
+    policy: Policy,
+    inherit: bool,
+    mut read_store: impl FnMut(&str) -> Result<String, Error>,
+) -> Result<Value, Error> {
+    let mut entry = live.clone();
+    let fields = entry.as_object_mut().ok_or(Error::InvalidState)?;
+    if !spec.secret_env.is_empty() {
+        if !helper::stdio(live) {
+            return Err(Error::InvalidState);
+        }
+        fields.shift_remove("env_vars");
+        fields.shift_remove("args");
+        fields.insert(
+            "command".into(),
+            spec.command.clone().ok_or(Error::InvalidState)?.into(),
+        );
+        if !spec.args.is_empty() {
+            fields.insert("args".into(), json!(spec.args));
+        }
+        if let Some(cwd) = &spec.cwd {
+            fields.insert("cwd".into(), cwd.clone().into());
+        }
+        if !spec.env.is_empty() {
+            fields.insert("env".into(), json!(spec.env));
+        }
+    }
+    if !spec.secret_headers.is_empty() {
+        if !helper::headers(live, harness) || live["url"].as_str() != spec.url.as_deref() {
+            return Err(Error::InvalidState);
+        }
+        for k in [
+            "headersHelper",
+            "http_headers_helper",
+            "http_headers_helper_env_vars",
+        ] {
+            fields.shift_remove(k);
+        }
+    }
+    if helper::stdio(&entry)
+        || entry.get("headersHelper").is_some()
+        || entry.get("http_headers_helper").is_some()
+    {
+        return Err(Error::InvalidState);
+    }
+    if policy == Policy::Omit {
+        return Ok(entry);
+    }
+    for (headers, refs) in [(false, &spec.secret_env), (true, &spec.secret_headers)] {
+        for (key, uri) in refs {
+            let field = match (headers, harness) {
+                (false, _) => "env",
+                (true, HarnessId::Codex) => "http_headers",
+                (true, _) => "headers",
+            };
+            let name = match uri {
+                SecretUri::Secret {
+                    server,
+                    key: store_key,
+                } if policy == Policy::Plaintext => {
+                    let value = read_store(&format!("secret://{server}/{store_key}"))?;
+                    literal(&mut entry, field, key, value)?;
+                    continue;
+                }
+                SecretUri::Secret { key: store_key, .. } if headers => store_key,
+                SecretUri::Secret { .. } => key,
+                SecretUri::Env(name) => name,
+            };
+            if harness == HarnessId::Antigravity && !inherit && policy == Policy::Environment {
+                entry[field][key] = PLACEHOLDER.into();
+            } else {
+                environment(&mut entry, harness, field, key, name, inherit)?;
+            }
+        }
+    }
+    Ok(entry)
+}
+
+fn literal(entry: &mut Value, field: &str, key: &str, text: String) -> Result<(), Error> {
+    if text.is_empty() || text.contains('\0') || (field != "env" && text.contains(['\r', '\n'])) {
+        return Err(Error::InvalidSecretStore);
+    }
+    entry[field][key] = text.into();
+    Ok(())
+}
+
+fn environment(
+    entry: &mut Value,
+    harness: HarnessId,
+    field: &str,
+    key: &str,
+    name: &str,
+    inherit: bool,
+) -> Result<(), Error> {
+    format!("env://{name}")
+        .parse::<SecretUri>()
+        .map_err(|_| Error::UnsupportedBinding)?;
+    match harness {
+        HarnessId::Claude => entry[field][key] = format!("${{{name}}}").into(),
+        HarnessId::Codex if field != "env" => entry["env_http_headers"][key] = name.into(),
+        HarnessId::Codex if key == name => {
+            if entry.get("env_vars").is_none() {
+                entry["env_vars"] = json!([]);
+            }
+            entry["env_vars"]
+                .as_array_mut()
+                .ok_or(Error::InvalidState)?
+                .push(name.into());
+        }
+        HarnessId::Antigravity if field == "env" && inherit && key == name => (),
+        _ => return Err(Error::UnsupportedBinding),
+    }
+    Ok(())
+}
+
+/// Restore only the exact placeholder slots backed up by this takeover.
+/// Journal::validate already binds each URI to transaction, target and server.
+pub fn restore_backup(
+    journal: &Journal,
+    server: &str,
+    entry: &mut Value,
+    inherit: bool,
+    mut read_store: impl FnMut(&str) -> Result<String, Error>,
+) -> Result<(), Error> {
+    let [file] = journal.files.as_slice() else {
+        return Err(Error::InvalidState);
+    };
+    let edit = file.edits.get(server).ok_or(Error::InvalidState)?;
+    if !edit.secret_refs.is_empty() && file.before.keys.contains_key(server) {
+        return Err(Error::InvalidState);
+    }
+    for uri in &edit.secret_refs {
+        let (_, key) = uri.as_str().rsplit_once('/').ok_or(Error::InvalidState)?;
+        let slots = ["env", "headers", "http_headers"]
+            .into_iter()
+            .filter(|field| entry[*field][key] == PLACEHOLDER)
+            .collect::<Vec<_>>();
+        let [field] = slots.as_slice() else {
+            return Err(Error::InvalidState);
+        };
+        let text = read_store(uri.as_str())?;
+        if let Some(name) = text.strip_prefix("env://") {
+            let map = entry[*field].as_object_mut().ok_or(Error::InvalidState)?;
+            map.shift_remove(key);
+            if map.is_empty() {
+                entry
+                    .as_object_mut()
+                    .ok_or(Error::InvalidState)?
+                    .shift_remove(*field);
+            }
+            environment(entry, file.harness, field, key, name, inherit)?;
+        } else {
+            literal(entry, field, key, text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Only fingerprints of the standalone postimages belong in history.
+/// A rollback must prove it still has the same live bytes before claiming them.
+pub fn verified_postimages(
+    journal: &Journal,
+    entries: &Entries,
+) -> Result<BTreeMap<String, Value>, Error> {
+    let [file] = journal.files.as_slice() else {
+        return Err(Error::InvalidState);
+    };
+    journal
+        .detached
+        .iter()
+        .map(|(id, expected)| {
+            let live = entries.get(id).ok_or(Error::StaleTransaction)?;
+            if canonical_hash(live, file.harness.mutable_fields()) != *expected {
+                return Err(Error::StaleTransaction);
+            }
+            Ok((id.clone(), live.clone()))
+        })
+        .collect()
+}

@@ -254,6 +254,10 @@ fn touched_names<E>(
 
 #[derive(Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub detached: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached_skills: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<crate::skills::Change>,
     /// Inverse runtime specs for touched keys only. Unrelated transactions
@@ -280,6 +284,18 @@ impl FilePatch {
 }
 
 impl Journal {
+    // Detached copies remain a physical endpoint for verification and crash
+    // recovery. They cease to be owned as soon as the transaction commits.
+    pub fn matches_skill_owner(&self, state: &crate::skills::State, rollback: bool) -> bool {
+        self.skills
+            .as_ref()
+            .is_some_and(|change| match (rollback, self.detached_skills) {
+                (true, true) => state.empty(),
+                (true, false) => state == &change.after,
+                (false, _) => state == &change.before,
+            })
+    }
+
     pub fn new(files: Vec<FilePatch>) -> Result<Self, Error> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -288,6 +304,8 @@ impl Journal {
         let tx_id = format!("{:020}-{nonce:016x}", now.as_nanos());
         let mut result = Self {
             skills: None,
+            detached: BTreeMap::new(),
+            detached_skills: false,
             runtime_before: BTreeMap::new(),
             tx_id,
             created_at: now.as_secs(),
@@ -304,6 +322,41 @@ impl Journal {
     }
 
     pub fn validate(&self) -> Result<(), Error> {
+        if self.detached_skills
+            && self.skills.as_ref().is_none_or(|change| {
+                change.after.links.values().flatten().any(|(_, link)| {
+                    !matches!(link.tier, crate::skills::linker::Tier::ManagedCopy { .. })
+                })
+            })
+        {
+            return Err(Error::InvalidState);
+        }
+        if !self.detached.is_empty() {
+            let [file] = self.files.as_slice() else {
+                return Err(Error::InvalidState);
+            };
+            if !file.edits.keys().eq(self.detached.keys())
+                || !self.runtime_before.keys().eq(self.detached.keys())
+            {
+                return Err(Error::InvalidState);
+            }
+            for (key, edit) in &file.edits {
+                let digest = &self.detached[key];
+                if digest.len() != 64
+                    || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    || edit.new.is_some()
+                    || !edit.secret_refs.is_empty()
+                    || file.after.keys.contains_key(key)
+                    || file.before.keys.get(key).is_none_or(|owner| {
+                        edit.previous.as_ref().is_none_or(|v| {
+                            canonical_hash(v, file.harness.mutable_fields()) != owner.sha256
+                        })
+                    })
+                {
+                    return Err(Error::InvalidState);
+                }
+            }
+        }
         if self.skills.is_some() && (!self.files.is_empty() || !self.runtime_before.is_empty()) {
             return Err(Error::InvalidState);
         }

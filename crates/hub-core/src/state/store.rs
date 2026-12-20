@@ -751,26 +751,20 @@ impl<'a> Store<'a> {
             return Err(Error::InvalidState);
         }
         let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
-        if self.ledger.skills
-            != *(if rollback {
-                &change.after
-            } else {
-                &change.before
-            })
-        {
+        let old = if rollback {
+            &change.after
+        } else {
+            &change.before
+        };
+        if !journal.matches_skill_owner(&self.ledger.skills, rollback) {
             return Err(Error::StaleTransaction);
         }
         if self.ledger.skill_artifact.is_some() {
             return Err(Error::InvalidState);
         }
         let mut identities = BTreeMap::new();
-        for (id, links) in &self.ledger.skills.links {
-            let root = self
-                .ledger
-                .skills
-                .roots
-                .get(id)
-                .ok_or(Error::InvalidState)?;
+        for (id, links) in &old.links {
+            let root = old.roots.get(id).ok_or(Error::InvalidState)?;
             for (name, link) in links {
                 crate::skills::validate_name(name)?;
                 let path = root.join(name);
@@ -838,27 +832,27 @@ impl<'a> Store<'a> {
             .take()
             .filter(|p| p.tx_id == tx)
             .ok_or(Error::UnknownTransaction)?;
-        let change = self.journal(tx)?.skills.ok_or(Error::InvalidState)?;
+        let journal = self.journal(tx)?;
         if self.ledger.skill_artifact.is_some()
             || pending.in_flight.is_some()
             || pending.completed != if applied { pending.total } else { 0 }
             || pending.rollback != self.ledger.active.contains(&tx.to_owned())
-            || self.ledger.skills
-                != *(if pending.rollback {
-                    &change.after
-                } else {
-                    &change.before
-                })
+            || !journal.matches_skill_owner(&self.ledger.skills, pending.rollback)
         {
             return Err(Error::InvalidState);
         }
         if applied {
+            let change = journal.skills.ok_or(Error::InvalidState)?;
             if pending.rollback {
                 self.ledger.active.retain(|id| id != tx);
                 self.ledger.skills = change.before;
             } else {
                 self.ledger.active.push(tx.to_owned());
-                self.ledger.skills = change.after;
+                self.ledger.skills = if journal.detached_skills {
+                    Default::default()
+                } else {
+                    change.after
+                };
             }
         }
         self.save()
