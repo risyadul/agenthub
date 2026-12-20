@@ -1,10 +1,13 @@
 // Isolated real-server regressions. Keep all child output, session material
 // and assertion values out of the test reporter.
+import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  chmodSync,
+  existsSync,
   mkdtempSync,
   realpathSync,
   mkdirSync,
@@ -50,7 +53,7 @@ function fingerprint(path: string): string {
 }
 const all = ['claude', 'codex', 'antigravity']
 const single = (id: string, cmd = id) => `[servers.${id}]\ncommand='${cmd}'\n`
-async function fixture() {
+async function fixture(movedCodex: boolean) {
   const home = temp()
   const env = {
     HOME: home,
@@ -58,6 +61,7 @@ async function fixture() {
     APPDATA: resolve(home, 'APPDATA'),
     LOCALAPPDATA: resolve(home, 'LOCALAPPDATA'),
     PATH: resolve(home, 'bin'),
+    CODEX_HOME: resolve(home, '.codex'),
   }
   const config = home + (win ? '/APPDATA/agenthub/config/' : '/.config/agenthub/')
   const data = resolve(home, 'data')
@@ -68,9 +72,11 @@ async function fixture() {
     applied = data + '/applied-mcp.json'
   const flags = ['--data-dir', data]
   const canary = randomUUID()
+  const other = randomUUID()
+  const invoke = (args: string[], input = canary) =>
+    spawnSync(binary, [...flags, ...args], { env, input }).status
   function cli(...args: string[]) {
-    const run = spawnSync(binary, [...flags, ...args], { env, input: canary })
-    check(run.status === 0, 'fixture CLI ' + args[0])
+    check(invoke(args) === 0, 'fixture CLI ' + args[0])
   }
   cli('init')
   const configure = (body: string, targets = ['claude']) => {
@@ -82,6 +88,16 @@ async function fixture() {
   cli('sync')
   configure('', all)
   cli('sync')
+  if (movedCodex) {
+    configure(
+      single('editor') + "harnesses=['codex']\n" + single('docs') + "harnesses=['claude']",
+      all.slice(0, 2),
+    )
+    cli('sync')
+    configure(single('docs'))
+    env.CODEX_HOME = resolve(home, 'moved')
+    mkdirSync(env.CODEX_HOME)
+  }
   const proc = spawn(binary, [...flags, 'ui', '--no-open'], {
     env,
     stdio: ['ignore', 'pipe', 'ignore'],
@@ -121,7 +137,7 @@ async function fixture() {
       body: JSON.stringify(body),
     })
     const text = await r.text()
-    check(!text.includes(canary.slice(0, 12)), 'response leak')
+    check(![canary, other].some((value) => text.includes(value.slice(0, 12))), 'response leak')
     check(r.status === status, path + ' expected ' + status + ' got ' + r.status)
     return r.ok ? JSON.parse(text) : (undefined as never)
   }
@@ -140,7 +156,7 @@ async function fixture() {
     return post('sync/apply', { ...body, revision, confirmed: true })
   }
   const eject = async (body: object = {}) => {
-    const preview = await post('eject', { ...body, dry_run: true })
+    const preview = await post('eject', { ...body, dry_run: true, confirm_plaintext: false })
     await post('eject', { ...body, revision: preview.revision, dry_run: false, confirmed: true })
     return preview
   }
@@ -160,6 +176,8 @@ async function fixture() {
     sync,
     eject,
     canary,
+    other,
+    invoke,
     second: () => auth(ticket()),
     close() {
       proc.kill()
@@ -167,9 +185,13 @@ async function fixture() {
     },
   }
 }
-function regression(name: string, run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+function regression(
+  name: string,
+  run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+  movedCodex = false,
+) {
   test(name, async () => {
-    const f = await fixture()
+    const f = await fixture(movedCodex)
     try {
       await run(f)
     } catch (e) {
@@ -177,7 +199,8 @@ function regression(name: string, run: (f: Awaited<ReturnType<typeof fixture>>) 
         e instanceof Error &&
         e.name === 'Error' &&
         !e.message.includes('\n') &&
-        !e.message.includes(f.canary)
+        !e.message.includes(f.canary) &&
+        !e.message.includes(f.other)
       )
         throw e
       throw Error(
@@ -533,3 +556,244 @@ regression('decisions and skill changes invalidate a revision', async (f) => {
   )
   check(fingerprint(f.home) === copy, 'unreviewed skill detached')
 })
+
+type Fixture = Awaited<ReturnType<typeof fixture>>
+const owner = (f: Fixture, id: string) => {
+  const ledger = json(f.state)
+  const path = Object.keys(ledger.targets).find((path) => ledger.targets[path].harness === id)!
+  return ledger.targets[path]
+}
+const runtime = (f: Fixture, id: string) => json(f.applied).harnesses[id]
+const projection = (f: Fixture, id: string) =>
+  JSON.stringify([owner(f, id), runtime(f, id), read(id === 'claude' ? f.file : f.codex)])
+function reassign(f: Fixture, sameBinding = false) {
+  write(f.file, JSON.stringify({ mcpServers: { docs: { command: 'unmanaged' } } }))
+  f.cli('secret', 'set', 'docs/ONE')
+  check(f.invoke(['secret', 'set', 'guide/TWO'], f.other) === 0, 'second binding setup')
+  const docs = single('docs', 'runner') + "secret_env={KEY='secret://docs/ONE'}\n"
+  f.configure(docs, ['claude', 'codex'])
+  f.cli('sync', '--collision', 'docs=rename:guide')
+  const before = projection(f, 'claude')
+  const first = json(f.state).active.at(-1)
+  const binding = sameBinding ? 'docs/ONE' : 'guide/TWO'
+  f.configure(
+    docs +
+      "harnesses=['codex']\n" +
+      single('guide', 'runner') +
+      `harnesses=['claude']\nsecret_env={KEY='secret://${binding}'}`,
+    ['claude', 'codex'],
+  )
+  f.cli('sync')
+  return { before, first }
+}
+for (const server of ['docs', 'guide']) {
+  for (const policy of ['omit', 'materialize-plaintext']) {
+    for (const surface of ['CLI', 'API', 'Relay']) {
+      regression('R2 reassigned ' + server + ' ' + policy + ' via ' + surface, async (f) => {
+        reassign(f)
+        const plain = policy === 'materialize-plaintext'
+        const selected = server === 'docs' ? 'codex' : 'claude'
+        const unselected = server === 'docs' ? 'claude' : 'codex'
+        const prior = projection(f, unselected)
+        const native = selected === 'claude' ? 'guide' : 'docs'
+        const file = selected === 'claude' ? f.file : f.codex
+        if (surface === 'CLI') {
+          f.cli('eject', server, '--secrets', policy, ...(plain ? ['--confirm-plaintext'] : []))
+        } else if (surface === 'API') {
+          const plan = await f.eject({ server, secrets_policy: policy, confirm_plaintext: plain })
+          check(
+            plan.harnesses.length === 1 && plan.harnesses[0].id === selected,
+            'incorrect preview scope',
+          )
+        } else {
+          const { page, b } = await f.browser()
+          try {
+            await page.locator('nav button').filter({ hasText: 'Eject' }).click()
+            const dialog = page.getByRole('dialog')
+            const scope = dialog.getByLabel('Servers to eject')
+            await scope.waitFor()
+            check((await scope.locator('option').count()) === 3, 'missing reassigned scope')
+            await scope.selectOption(server)
+            await dialog
+              .getByRole('radio', { name: plain ? /Write plaintext/ : /Remove servers/ })
+              .check()
+            await dialog.locator('.native article').first().waitFor()
+            check(
+              (await dialog.locator('.native article').count()) === 1,
+              'unexpected preview target',
+            )
+            await dialog.getByRole('checkbox').click()
+            await dialog.getByRole('button', { name: 'Confirm eject' }).click()
+            await dialog.getByText('Eject complete').waitFor()
+            const html = await page.content()
+            check(![f.canary, f.other].some((v) => html.includes(v)), 'credential visible in Relay')
+          } finally {
+            await b.close()
+          }
+        }
+        check(projection(f, unselected) === prior, 'unselected file, binding or ownership changed')
+        check(
+          !runtime(f, selected)?.[native] && !owner(f, selected)?.keys[native],
+          'selected ownership retained',
+        )
+        const content = read(file)
+        if (plain)
+          check(
+            content.includes(server === 'docs' ? f.canary : f.other) &&
+              !content.includes(server === 'docs' ? f.other : f.canary),
+            'wrong plaintext binding',
+          )
+        else
+          check(
+            !content.includes('run-mcp') &&
+              !content.includes(f.canary) &&
+              !content.includes(f.other),
+            'omit left a managed entry',
+          )
+        const remaining = await f.post('eject', { dry_run: true })
+        check(
+          remaining.servers.length === 1 &&
+            remaining.servers[0] === (server === 'docs' ? 'guide' : 'docs'),
+          'remaining scope unavailable',
+        )
+      })
+    }
+  }
+}
+
+for (const same of [false, true])
+  regression(
+    'R2 rollback restores rename with ' + (same ? 'identical' : 'different') + ' binding',
+    async (f) => {
+      const { before, first } = reassign(f, same)
+      const tx = json(f.state).active.at(-1)
+      check(
+        tx !== first && !owner(f, 'claude').choices.docs,
+        'obsolete rename survived reassignment',
+      )
+      await f.post('sync/rollback', { confirmed: true, transaction_id: tx })
+      check(projection(f, 'claude') === before, 'rollback did not restore prior assignment')
+      const plan = await f.post('eject', { dry_run: true, server: 'docs' })
+      check(plan.harnesses.length === 2, 'restored alias not selectable')
+    },
+  )
+regression('R2 ambiguous legacy rename requires verified sync', async (f) => {
+  reassign(f)
+  const ledger = json(f.state)
+  const path = Object.keys(ledger.targets).find((p) => ledger.targets[p].harness === 'claude')!
+  const { sha256, last_tx } = ledger.targets[path].keys.guide
+  ledger.targets[path] = {
+    harness: 'claude',
+    choices: { docs: { rename: 'guide' } },
+    keys: { guide: { sha256, last_tx } },
+  }
+  write(f.state, JSON.stringify(ledger))
+  const before = fingerprint(f.home)
+  for (const server of ['docs', 'guide']) {
+    await f.post('eject', { dry_run: true, server }, 422)
+    check(f.invoke(['eject', server, '--secrets', 'omit']) !== 0, 'legacy scope accepted')
+  }
+  check(fingerprint(f.home) === before, 'legacy refusal wrote files')
+  f.cli('sync')
+  const inventory = await f.post('eject', { dry_run: true })
+  check(
+    inventory.servers.includes('guide') && inventory.servers.includes('docs'),
+    'sync did not verify identities',
+  )
+  const untouched = projection(f, 'claude')
+  await f.eject({ server: 'docs', secrets_policy: 'omit' })
+  check(projection(f, 'claude') === untouched, 'repaired alias still claimed by docs')
+})
+
+if (!win)
+  regression('R2 source changes during version probe cancel skill and MCP commits', async (f) => {
+    const source = f.config + 'skills/demo/SKILL.md',
+      dest = f.home + '/.claude/skills/demo'
+    write(source, 'reviewed')
+    f.configure(single('docs') + "secret_env={KEY='env://KEY'}")
+    f.cli('sync')
+    check(lstatSync(dest).isSymbolicLink(), 'expected a linked skill')
+    const probe = f.home + '/bin/claude'
+    write(
+      probe,
+      `#!/bin/sh
+test "$1" = "--version" || exit 1
+: > "$HOME/entered"
+i=0
+while test ! -e "$HOME/resume"; do
+  i=$((i+1))
+  test "$i" -lt 800 || exit 1
+  /bin/sleep 0.025
+done
+echo '9.0.0'
+`,
+    )
+    chmodSync(probe, 0o700)
+    const options = { server: 'docs', copy_skills: true }
+    const { revision } = await f.post('eject', { dry_run: true, ...options })
+    const before = [fingerprint(f.data), projection(f, 'claude')]
+    const confirm = f.post('eject', { dry_run: false, ...options, revision, confirmed: true }, 409)
+    try {
+      for (let i = 0; i < 400 && !existsSync(f.home + '/entered'); i++) await delay(25)
+      check(existsSync(f.home + '/entered'), 'probe barrier not reached')
+      write(source, 'not reviewed')
+    } finally {
+      write(f.home + '/resume', '')
+      await confirm
+    }
+    check(
+      fingerprint(f.data) === before[0] && projection(f, 'claude') === before[1],
+      'partial MCP or journal write',
+    )
+    check(lstatSync(dest).isSymbolicLink(), 'unreviewed skill installed')
+  })
+
+regression('R2 missing standalone directory only stales its own inverse', async (f) => {
+  const source = f.config + 'skills/demo/SKILL.md',
+    dest = f.home + '/.claude/skills/demo'
+  write(source, 'source')
+  f.configure(single('docs'))
+  f.cli('sync')
+  await f.eject({ copy_skills: true })
+  const [mcp, skill] = json(f.state).active.slice(-2)
+  check(lstatSync(dest).isDirectory(), 'expected standalone copy')
+  rmSync(dest, { recursive: true })
+  const before = fingerprint(f.home)
+  const plan = await f.post('sync/preview')
+  check(
+    !plan.blocked &&
+      plan.skills.length &&
+      plan.harnesses.some((h) => h.collisions.includes('docs') || h.changed),
+    'forward plan unavailable',
+  )
+  check(
+    plan.rollback.some((t) => t.id === mcp) && !plan.rollback.some((t) => t.id === skill),
+    'incorrect eligible history',
+  )
+  await f.post('sync/rollback', { confirmed: true, transaction_id: skill }, 409)
+  check(
+    fingerprint(f.home) === before && !existsSync(dest) && read(source) === 'source',
+    'stale replay changed disk',
+  )
+  await f.post('sync/rollback', { confirmed: true, transaction_id: mcp })
+  check(owner(f, 'claude').keys.docs, 'independent inverse did not restore ownership')
+})
+
+regression(
+  'R2 scoped Claude eject ignores a disabled moved Codex root',
+  async (f) => {
+    const previous = projection(f, 'codex')
+    const before = fingerprint(f.home)
+    await f.post('eject', { dry_run: true }, 422)
+    await f.post('eject', { dry_run: false, confirmed: true, revision: 'unavailable' }, 422)
+    check(fingerprint(f.home) === before, 'all-target refusal wrote files')
+    const review = await f.eject({ server: 'docs' })
+    check(
+      review.harnesses.length === 1 && review.harnesses[0].id === 'claude',
+      'scoped preview failed',
+    )
+    check(projection(f, 'codex') === previous, 'inactive Codex changed')
+    check(!owner(f, 'claude')?.keys.docs, 'Claude stayed managed')
+  },
+  true,
+)
