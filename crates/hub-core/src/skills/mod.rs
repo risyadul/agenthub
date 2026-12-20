@@ -102,6 +102,12 @@ pub struct Change {
 
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
+    /// Steps are derived deterministically from the validated journal.
+    /// Fingerprints never contain the surrounding document or skill body.
+    pub files: BTreeMap<PathBuf, [Option<String>; 2]>,
+    pub completed: usize,
+    pub in_flight: Option<usize>,
+    pub total: usize,
     pub tx_id: String,
     pub rollback: bool,
 }
@@ -121,22 +127,79 @@ pub fn remove_generated(path: &Path, expected: &[u8]) -> Result<(), Error> {
     })
 }
 
+pub(crate) fn source_names(path: &Path) -> Result<Vec<String>, Error> {
+    let dir = pinned::Dir::new(path)?;
+    let mut names = Vec::new();
+    for name in dir.names()? {
+        match dir.entry(&name)?.kind {
+            pinned::Kind::Link => return Err(Error::InvalidSkill),
+            pinned::Kind::File => continue,
+            pinned::Kind::Directory => {
+                names.push(name.into_string().map_err(|_| Error::InvalidSkill)?)
+            }
+        }
+    }
+    dir.verify()?;
+    Ok(names)
+}
+
+pub fn read_file(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    direct(path)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let parent = pinned::Dir::parent(path)?;
+    let name = pinned::leaf(path)?;
+    let entry = parent.entry(name)?;
+    Ok(Some(parent.read(name, entry)?))
+}
+
 pub fn preflight_parent(path: &Path) -> Result<(), Error> {
     let parent = path.parent().ok_or(Error::InvalidSkill)?;
     direct(parent)?;
     for dir in parent.ancestors() {
         if dir.try_exists()? {
-            return pinned::Dir::new(dir)?.verify();
+            let pinned = pinned::Dir::new(dir)?;
+            #[cfg(unix)]
+            {
+                use rustix::fs::{accessat, Access, AtFlags};
+                accessat(
+                    pinned.pin.dir(),
+                    ".",
+                    Access::WRITE_OK | Access::EXEC_OK,
+                    AtFlags::empty(),
+                )
+                .map_err(io::Error::from)?;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::*;
+                drop(pinned);
+                let handle = fs::File::options()
+                    .access_mode(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(dir)?;
+                let id = permissions::platform::file_identity(&handle)?;
+                drop(handle);
+                let pinned = pinned::Dir::new(dir)?;
+                if permissions::platform::file_identity(pinned.pin.dir())? != id {
+                    return Err(Error::PathChanged);
+                }
+                return pinned.verify();
+            }
+            #[cfg(unix)]
+            return pinned.verify();
         }
     }
     Err(Error::InvalidSkill)
 }
 
-pub(crate) fn make_dir(path: &Path) -> Result<(), Error> {
+pub fn make_dir(path: &Path) -> Result<(), Error> {
     pinned::Dir::parent(path)?.mkdir(pinned::leaf(path)?)
 }
 
-pub(crate) fn remove_empty(path: &Path) -> Result<(), Error> {
+pub fn remove_empty(path: &Path) -> Result<(), Error> {
     let dir = pinned::Dir::parent(path)?;
     let name = pinned::leaf(path)?;
     let entry = dir.entry(name)?;
@@ -147,6 +210,11 @@ pub(crate) fn remove_empty(path: &Path) -> Result<(), Error> {
         dir.isolate(name, entry, |tmp| dir.unlink(pinned::leaf(tmp)?, entry))?;
     }
     Ok(())
+}
+
+pub fn fingerprint(bytes: Option<&[u8]>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    bytes.map(|b| format!("{:x}", Sha256::digest(b)))
 }
 
 pub fn backup(paths: &HostPaths, tx: &str, id: HarnessId, name: &str) -> Result<PathBuf, Error> {

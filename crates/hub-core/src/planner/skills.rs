@@ -1,7 +1,6 @@
 //! Inventory and plan without probing link privileges or writing sources.
 use crate::{
     config::{Config, ConfigError},
-    fs::CasFileWriter,
     skills::{
         self, direct,
         linker::{self, Link, Tier},
@@ -84,20 +83,8 @@ pub fn inventory(
         if !dir.try_exists()? {
             continue;
         }
-        for item in fs::read_dir(&dir)? {
-            let entry = item?;
-            let source = entry.path();
-            let meta = fs::symlink_metadata(&source)?;
-            if !skills::plain(&meta) {
-                return Err(Error::InvalidSkill);
-            }
-            if !meta.is_dir() {
-                continue;
-            }
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| Error::InvalidSkill)?;
+        for name in skills::source_names(&dir)? {
+            let source = dir.join(&name);
             skills::validate_name(&name)?;
             if !seen.insert(name.to_ascii_lowercase()) {
                 return Err(ConfigError::Collision.into());
@@ -150,47 +137,12 @@ pub fn inventory(
     Ok(result)
 }
 
-struct Edit {
-    path: PathBuf,
-    old: Option<String>,
-    new: Option<String>,
-    remove_parent: bool,
-}
-
-impl Edit {
-    fn apply(&self) -> Result<(), Error> {
-        direct(&self.path)?;
-        let parent = self.path.parent().ok_or(Error::InvalidSkill)?;
-        if let Some(new) = &self.new {
-            if !parent.try_exists()? {
-                skills::make_dir(parent)?
-            }
-            CasFileWriter::default().update(&self.path, |raw| {
-                direct(&self.path)?;
-                if raw != self.old.as_deref().map(str::as_bytes) {
-                    return Err(Error::ConcurrentWrite);
-                }
-                Ok(new.as_bytes().to_vec())
-            })?
-        } else {
-            skills::remove_generated(
-                &self.path,
-                self.old.as_ref().ok_or(Error::InvalidState)?.as_bytes(),
-            )?;
-            if self.remove_parent {
-                skills::remove_empty(parent)?
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 pub struct Plan {
     pub after: State,
     pub notices: Vec<String>,
     pub diff: Vec<String>,
-    edits: Vec<Edit>,
+
     hashes: BTreeMap<PathBuf, String>,
 }
 
@@ -274,12 +226,7 @@ impl Plan {
                         tree.remove("agents");
                     }
                 }
-                self.edits.push(Edit {
-                    path: file,
-                    old: raw,
-                    new,
-                    remove_parent,
-                });
+                skills::preflight_parent(&file)?;
             }
         }
         if next.iter().any(|p| !p.fields.is_empty()) {
@@ -302,6 +249,7 @@ impl Plan {
             let root = before.roots.get(&id).ok_or(Error::InvalidState)?;
             for (name, link) in links {
                 skills::validate_name(name)?;
+                skills::preflight_parent(&root.join(name))?;
                 link.verify(&root.join(name))?;
                 if self.after.links.get(&id).and_then(|m| m.get(name)) != Some(link) {
                     self.diff.push(format!("- {} skill {name}", id.name()));
@@ -313,6 +261,7 @@ impl Plan {
             for (name, link) in links {
                 skills::validate_name(name)?;
                 let prior = before.links.get(&id).and_then(|m| m.get(name));
+                skills::preflight_parent(&root.join(name))?;
                 if prior.is_none() {
                     linker::absent(&root.join(name))?
                 }
@@ -355,56 +304,6 @@ impl Plan {
                     }
                     hash.clone_from(&self.hashes[&link.source]);
                 }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn apply(
-        &self,
-        paths: &HostPaths,
-        before: &State,
-        tx: &str,
-        rollback: bool,
-    ) -> Result<(), Error> {
-        for edit in &self.edits {
-            edit.apply()?;
-            #[cfg(feature = "cas-test-hooks")]
-            skills::interrupt()?;
-        }
-        for (&id, links) in &before.links {
-            let root = &before.roots[&id];
-            for (name, link) in links {
-                if self.after.links.get(&id).and_then(|m| m.get(name)) == Some(link) {
-                    continue;
-                }
-                let path = root.join(name);
-                if let Tier::ManagedCopy { hash } = &link.tier {
-                    if !rollback {
-                        linker::copy(&path, &skills::backup(paths, tx, id, name)?, hash)?
-                    }
-                }
-                link.remove(&path)?;
-            }
-        }
-        for (&id, links) in &self.after.links {
-            let root = &self.after.roots[&id];
-            for (name, link) in links {
-                if before.links.get(&id).and_then(|m| m.get(name)) == Some(link) {
-                    continue;
-                }
-                let path = root.join(name);
-                direct(root)?;
-                paths.create_harness_parent(&path)?;
-                if let Tier::ManagedCopy { hash } = &link.tier {
-                    if rollback {
-                        linker::copy(&skills::backup(paths, tx, id, name)?, &path, hash)?;
-                        continue;
-                    }
-                }
-                link.install(&path)?;
-                #[cfg(feature = "cas-test-hooks")]
-                skills::interrupt()?;
             }
         }
         Ok(())

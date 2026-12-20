@@ -15,8 +15,8 @@ pub fn run(
         let mut store = Store::open(paths)?;
         let tx = tx.ok_or(Error::UnknownTransaction)?;
         if store.ledger.pending_skills.is_some() {
-            store.finish_skills(&tx, applied)?;
-            println!("Confirmed skill transaction {tx}. Harness unchanged.");
+            hub_adapters::skills::recover(paths, &mut store, &tx, applied)?;
+            println!("Recovered skill transaction {tx}.");
             return Ok(0);
         }
         let adapter =
@@ -54,9 +54,7 @@ pub fn run(
         for line in &plan.diff {
             println!("{line}")
         }
-        store.begin_skills(&journal, true)?;
-        hub_adapters::skills::apply(paths, &change.after, &plan, &tx, true)?;
-        store.finish_skills(&tx, true)?;
+        hub_adapters::skills::commit(paths, &mut store, &journal, true)?;
         println!("Rolled back skill transaction {tx}");
         return Ok(0);
     }

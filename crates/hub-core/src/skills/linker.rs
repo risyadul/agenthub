@@ -129,6 +129,8 @@ pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
             let mut file = parent.pin.new_temp(name)?;
             #[cfg(all(test, unix))]
             if super::swaps::hit("write", &path) {
+                file.write_all(&bytes[..bytes.len() / 2])?;
+                super::swaps::hit("partial", &path);
                 return Err(Error::ConcurrentWrite);
             }
             file.write_all(&bytes)?;
@@ -164,6 +166,15 @@ pub fn remove_copy(path: &Path, expected: &str) -> Result<(), Error> {
     let anchor = Dir::parent(path)?;
     let name = leaf(path)?;
     let entry = anchor.entry(name)?;
+    remove_captured(path, expected, &anchor, entry)
+}
+fn remove_captured(
+    path: &Path,
+    expected: &str,
+    anchor: &Dir,
+    entry: super::pinned::Entry,
+) -> Result<(), Error> {
+    let name = leaf(path)?;
     let original = tree_hash::snapshot(path)?;
     if entry.kind != Kind::Directory || digest(&original.tree) != expected {
         return Err(Error::SkillConflict);
@@ -273,7 +284,7 @@ impl Link {
         self.verify(path)?;
         pin.check(name, entry)?;
         if let Tier::ManagedCopy { hash } = &self.tier {
-            return remove_copy(path, hash);
+            return remove_captured(path, hash, &pin, entry);
         }
         #[cfg(all(test, unix))]
         super::swaps::hit("unlink", path);

@@ -247,18 +247,17 @@ pub(crate) fn exclusions(
     if let Some(v) = exclude {
         let start = v.get().as_ptr() as usize - bytes.as_ptr() as usize;
         let end = start + v.get().len();
-        if old.created_exclude
-            && kept == 0
-            && text[..start].ends_with("\"exclude\":")
-            && text[end..].trim_start().starts_with('}')
-        {
+        if old.created_exclude && kept == 0 && text[..start].ends_with("\"exclude\":") {
             let key = start - "\"exclude\":".len();
-            let from = if text[..key].ends_with(',') {
-                key - 1
+            let prefix = text[..key].trim_end();
+            let tail = text[end..].trim_start();
+            if prefix.ends_with(',') {
+                text.replace_range(prefix.len() - 1..end, "");
+            } else if tail.starts_with(',') {
+                text.replace_range(key..text.len() - tail.len() + 1, "");
             } else {
-                key
-            };
-            text.replace_range(from..end, "");
+                text.replace_range(key..end, "");
+            }
         } else {
             text.replace_range(start..end, &array)
         }

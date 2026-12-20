@@ -392,6 +392,21 @@ mod skill_recovery {
         assert!(fs::read_to_string(src.join("SKILL.md"))
             .unwrap()
             .contains("disable-model-invocation"));
+        let md = src.join("SKILL.md");
+        let projected = fs::read(&md).unwrap();
+        fs::write(&md, "a later edit").unwrap();
+        assert!(rollback::run(&paths, Some(tx.clone()), false, Some(applied)).is_err());
+        assert_eq!(fs::read(&md).unwrap(), b"a later edit");
+        assert_eq!(
+            Store::open(&paths)
+                .unwrap()
+                .ledger
+                .pending_skills
+                .unwrap()
+                .tx_id,
+            tx
+        );
+        fs::write(&md, projected).unwrap();
         rollback::run(&paths, Some(tx), false, Some(applied)).unwrap();
         assert_eq!(first.exists(), applied);
         assert_eq!(second.exists(), applied);
@@ -400,7 +415,17 @@ mod skill_recovery {
             assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
             sync::run(&paths, false, vec![]).unwrap();
         }
-        rollback::run(&paths, None, false, None).unwrap();
+        // The same boundary must be reversible when the interrupted
+        // operation itself is an inverse.
+        hub_core::skills::INTERRUPT_AFTER.set(Some(count));
+        assert!(rollback::run(&paths, None, false, None).is_err());
+        let pending = Store::open(&paths).unwrap().ledger.pending_skills.unwrap();
+        assert!(pending.rollback);
+        rollback::run(&paths, Some(pending.tx_id), false, Some(applied)).unwrap();
+        if !applied {
+            assert!(first.exists() && second.exists());
+            rollback::run(&paths, None, false, None).unwrap();
+        }
         assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
         assert!(!first.exists() && !second.exists() && !src.join("agents").exists());
         let state = Store::open(&paths).unwrap().ledger;

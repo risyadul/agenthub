@@ -524,7 +524,13 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    pub fn begin_skills(&mut self, journal: &Journal, rollback: bool) -> Result<(), Error> {
+    pub fn begin_skills(
+        &mut self,
+        journal: &Journal,
+        rollback: bool,
+        files: BTreeMap<PathBuf, [Option<String>; 2]>,
+        total: usize,
+    ) -> Result<(), Error> {
         if self.ledger.pending.is_some()
             || self.ledger.pending_skills.is_some()
             || self.ledger.active.contains(&journal.tx_id) != rollback
@@ -543,9 +549,30 @@ impl<'a> Store<'a> {
         }
         self.ledger.pending_skills = Some(crate::skills::Pending {
             tx_id: journal.tx_id.clone(),
+            files,
+            total,
+            completed: 0,
+            in_flight: None,
             rollback,
         });
         self.save()
+    }
+
+    pub fn checkpoint_skills(&mut self, index: usize, side: usize) -> Result<(), Error> {
+        let pending = self
+            .ledger
+            .pending_skills
+            .as_mut()
+            .ok_or(Error::InvalidState)?;
+        if side > 1 || pending.in_flight != Some(index) || index >= pending.total {
+            return Err(Error::InvalidState);
+        }
+        pending.completed = index + side;
+        pending.in_flight = None;
+        self.save()?;
+        #[cfg(feature = "cas-test-hooks")]
+        crate::skills::interrupt()?;
+        Ok(())
     }
 
     pub fn finish_skills(&mut self, tx: &str, applied: bool) -> Result<(), Error> {
@@ -556,7 +583,9 @@ impl<'a> Store<'a> {
             .filter(|p| p.tx_id == tx)
             .ok_or(Error::UnknownTransaction)?;
         let change = self.journal(tx)?.skills.ok_or(Error::InvalidState)?;
-        if pending.rollback != self.ledger.active.contains(&tx.to_owned())
+        if pending.in_flight.is_some()
+            || pending.completed != if applied { pending.total } else { 0 }
+            || pending.rollback != self.ledger.active.contains(&tx.to_owned())
             || self.ledger.skills
                 != *(if pending.rollback {
                     &change.after
@@ -738,12 +767,19 @@ impl<'a> Store<'a> {
             }
             remove_secrets(&tx)?;
             if let Some(change) = skills {
-                for (id, links) in change.before.links {
-                    for (name, link) in links {
-                        if let crate::skills::linker::Tier::ManagedCopy { hash } = link.tier {
-                            let path = crate::skills::backup(self.paths, &tx, id, &name)?;
-                            if path.try_exists()? {
-                                crate::skills::linker::remove_copy(&path, &hash)?
+                for (prefix, state) in [("", change.before), ("undo-", change.after)] {
+                    for (id, links) in state.links {
+                        for (name, link) in links {
+                            if let crate::skills::linker::Tier::ManagedCopy { hash } = link.tier {
+                                let path = crate::skills::backup(
+                                    self.paths,
+                                    &format!("{prefix}{tx}"),
+                                    id,
+                                    &name,
+                                )?;
+                                if path.try_exists()? {
+                                    crate::skills::linker::remove_copy(&path, &hash)?
+                                }
                             }
                         }
                     }

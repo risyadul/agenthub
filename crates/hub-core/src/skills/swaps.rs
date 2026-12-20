@@ -131,7 +131,11 @@ fn r1_warn_004_private_before_write_and_on_failure() {
     };
     arm("write", move |p| {
         check(p);
-        assert_eq!(p.metadata().unwrap().len(), 0)
+        assert_eq!(p.metadata().unwrap().len(), 0);
+        arm("partial", move |p| {
+            check(p);
+            assert_eq!(fs::read(p).unwrap(), b"bo");
+        })
     });
     let dst = root.join("dest");
     assert!(linker::copy(&src, &dst, &hash).is_err());

@@ -159,9 +159,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             after: skills.after.clone(),
         });
         store.record(&journal)?;
-        store.begin_skills(&journal, false)?;
-        hub_adapters::skills::apply(paths, &store.ledger.skills, &skills, &journal.tx_id, false)?;
-        store.finish_skills(&journal.tx_id, true)?;
+        hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
         println!("Applied skill transaction {}", journal.tx_id);
     }
     if !changed {

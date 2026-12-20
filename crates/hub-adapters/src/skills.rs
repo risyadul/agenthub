@@ -2,7 +2,6 @@
 use crate::{antigravity, codex, CodexAdapter, HarnessAdapter, ADAPTERS};
 use hub_core::{
     config::{Config, Kind},
-    fs::CasFileWriter,
     planner::skills::{inventory, mounts, Plan},
     skills::{self, direct, disjoint, harness_path, State},
     state::HarnessId::{self, *},
@@ -10,7 +9,7 @@ use hub_core::{
 };
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -115,14 +114,7 @@ fn validate(paths: &HostPaths, state: &State) -> Result<(), Error> {
     Ok(())
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
-    direct(path)?;
-    match fs::read(path) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
+use skills::read_file as read;
 
 type Render = fn(Option<&[u8]>, &State, &mut State) -> Result<Option<Vec<u8>>, Error>;
 fn manifests<'a>(old: &'a State, next: &'a State) -> Vec<(HarnessId, &'a Path, Render)> {
@@ -166,6 +158,7 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
     validate(paths, old)?;
     validate(paths, &plan.after)?;
     for (id, path, render) in manifests(old, &plan.after.clone()) {
+        skills::preflight_parent(path)?;
         let raw = read(path)?;
         if render(raw.as_deref(), old, &mut plan.after)? != raw {
             plan.diff.push(format!("~ {} skill exclusions", id.name()));
@@ -268,44 +261,8 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
     Ok(plan)
 }
 
-pub fn apply(
-    paths: &HostPaths,
-    old: &State,
-    plan: &Plan,
-    tx: &str,
-    rollback: bool,
-) -> Result<(), Error> {
-    guard_mounts(paths)?;
-    validate(paths, old)?;
-    validate(paths, &plan.after)?;
-    check_exclusions(paths, old, &plan.after)?;
-    for (id, path, render) in manifests(old, &plan.after) {
-        let patch = |raw: Option<&[u8]>| -> Result<Option<Vec<u8>>, Error> {
-            if config_path(paths, id)? != path {
-                return Err(Error::PathChanged);
-            }
-            let mut state = plan.after.clone();
-            let bytes = render(raw, old, &mut state)?;
-            if state != plan.after {
-                return Err(Error::ConcurrentWrite);
-            }
-            Ok(bytes)
-        };
-        let raw = read(path)?;
-        let next = patch(raw.as_deref())?;
-        if next == raw {
-            continue;
-        }
-        if next.is_none() {
-            skills::remove_generated(path, &raw.ok_or(Error::ConcurrentWrite)?)?;
-        } else {
-            paths.create_harness_parent(path)?;
-            CasFileWriter::default()
-                .update(path, |raw| patch(raw)?.ok_or(Error::ConcurrentWrite))?;
-        }
-    }
-    plan.apply(paths, old, tx, rollback)
-}
+mod transaction;
+pub use transaction::{commit, recover};
 
 #[cfg(test)]
 mod tests {

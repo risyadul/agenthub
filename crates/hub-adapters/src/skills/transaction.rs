@@ -1,0 +1,436 @@
+//! The immutable journal describes both endpoints. The pending ledger records
+//! a verified prefix plus at most one uncertain operation. Recovery can move
+//! the boundary either way without treating partly projected YAML as input.
+use super::*;
+use hub_core::{
+    fs::CasFileWriter,
+    skills::{
+        fingerprint,
+        linker::{self, Link, Tier},
+        policies::{self, Policy},
+        tree_hash::tree_hash,
+    },
+    state::{Journal, Store},
+};
+use std::collections::BTreeMap;
+
+enum Step<'a> {
+    Manifest(HarnessId, &'a Path, Render),
+    Policy(&'a str, usize, PathBuf),
+    Link(HarnessId, &'a str, PathBuf),
+}
+type Images = BTreeMap<PathBuf, [Option<String>; 2]>;
+
+fn link<'a>(state: &'a State, id: HarnessId, name: &str) -> Option<&'a Link> {
+    state.links.get(&id)?.get(name)
+}
+fn policy(state: &State, name: &str, index: usize) -> Policy {
+    state
+        .policies
+        .get(name)
+        .map(|p| p[index].clone())
+        .unwrap_or_default()
+}
+fn steps<'a>(
+    paths: &HostPaths,
+    before: &'a State,
+    after: &'a State,
+) -> Result<Vec<Step<'a>>, Error> {
+    validate(paths, before)?;
+    validate(paths, after)?;
+    let mut result = Vec::new();
+    for (id, path, render) in manifests(before, after) {
+        result.push(Step::Manifest(id, path, render));
+    }
+    for name in before
+        .policies
+        .keys()
+        .chain(after.policies.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        for (index, key) in ["SKILL.md", "agents/openai.yaml"].into_iter().enumerate() {
+            if policy(before, name, index) != policy(after, name, index) {
+                let path = paths.config_dir().join("skills").join(name).join(key);
+                result.push(Step::Policy(name, index, path));
+            }
+        }
+    }
+    let mut names = BTreeSet::new();
+    for state in [before, after] {
+        for (&id, links) in &state.links {
+            for name in links.keys() {
+                skills::validate_name(name)?;
+                names.insert((id, name));
+            }
+        }
+    }
+    for (id, name) in names {
+        if link(before, id, name) != link(after, id, name) {
+            let root = before
+                .roots
+                .get(&id)
+                .or_else(|| after.roots.get(&id))
+                .ok_or(Error::InvalidState)?;
+            result.push(Step::Link(id, name, root.join(name)));
+        }
+    }
+    for step in &result {
+        skills::preflight_parent(step.path())?
+    }
+    Ok(result)
+}
+impl Step<'_> {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Manifest(_, p, _) => p,
+            Self::Policy(_, _, p) | Self::Link(_, _, p) => p,
+        }
+    }
+    fn render(
+        &self,
+        paths: &HostPaths,
+        old: &State,
+        new: &State,
+        raw: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Manifest(id, path, render) => {
+                if config_path(paths, *id)? != *path {
+                    return Err(Error::PathChanged);
+                }
+                let mut projected = new.clone();
+                let result = render(raw, old, &mut projected)?;
+                if projected != *new {
+                    return Err(Error::SkillConflict);
+                }
+                Ok(result)
+            }
+            Self::Policy(name, index, path) => {
+                direct(path)?;
+                let prior = policy(old, name, *index);
+                let expected = policy(new, name, *index);
+                let fields = expected.fields.keys().copied().collect::<Vec<_>>();
+                let text = raw
+                    .map(std::str::from_utf8)
+                    .transpose()
+                    .map_err(|_| Error::InvalidSkill)?;
+                let agents = path.parent().ok_or(Error::InvalidState)?.try_exists()?
+                    && !expected.remove_agents();
+                let (result, actual) =
+                    policies::render(text, &prior, &fields, *index == 1, agents)?;
+                if actual != expected {
+                    return Err(Error::SkillConflict);
+                }
+                Ok(result.map(String::into_bytes))
+            }
+            _ => Err(Error::InvalidState),
+        }
+    }
+    fn verify(&self, state: &State, files: &Images, side: usize) -> Result<(), Error> {
+        if let Self::Link(id, name, path) = self {
+            return match link(state, *id, name) {
+                Some(l) => l.verify(path),
+                None => linker::absent(path),
+            };
+        }
+        let raw = read(self.path())?;
+        if fingerprint(raw.as_deref()) != files.get(self.path()).ok_or(Error::InvalidState)?[side] {
+            return Err(Error::ConcurrentWrite);
+        }
+        Ok(())
+    }
+    fn write_file(
+        &self,
+        paths: &HostPaths,
+        from: &State,
+        to: &State,
+        images: &Images,
+        side: usize,
+    ) -> Result<(), Error> {
+        let path = self.path();
+        let pair = images.get(path).ok_or(Error::InvalidState)?;
+        let patch = |raw: Option<&[u8]>| {
+            if fingerprint(raw) != pair[1 - side] {
+                return Err(Error::ConcurrentWrite);
+            }
+            let bytes = self.render(paths, from, to, raw)?;
+            if fingerprint(bytes.as_deref()) != pair[side] {
+                return Err(Error::ConcurrentWrite);
+            }
+            Ok(bytes)
+        };
+        let raw = read(path)?;
+        let output = patch(raw.as_deref())?;
+        if raw == output {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or(Error::InvalidSkill)?;
+        if output.is_none() {
+            skills::remove_generated(path, &raw.ok_or(Error::ConcurrentWrite)?)?;
+            if let Self::Policy(name, 1, _) = self {
+                if policy(from, name, 1).remove_agents() {
+                    skills::remove_empty(parent)?
+                }
+            }
+        } else {
+            if matches!(self, Self::Manifest(..)) {
+                paths.create_harness_parent(path)?
+            } else if !parent.try_exists()? {
+                skills::make_dir(parent)?
+            }
+            CasFileWriter::default()
+                .update(path, |raw| patch(raw)?.ok_or(Error::ConcurrentWrite))?;
+        }
+        Ok(())
+    }
+}
+
+struct Run<'a> {
+    paths: &'a HostPaths,
+    tx: &'a str,
+    states: [&'a State; 2],
+    rollback: bool,
+    files: Images,
+}
+
+impl Run<'_> {
+    fn change_link(
+        &self,
+        id: HarnessId,
+        name: &str,
+        path: &Path,
+        side: usize,
+        uncertain: bool,
+    ) -> Result<(), Error> {
+        let old = link(self.states[1 - side], id, name);
+        let new = link(self.states[side], id, name);
+        // Both halves of a replacement are replayable. Keep a separate
+        // backup for an interrupted inverse so it too can be compensated.
+        let backup = |reverse: bool| {
+            let tx = if reverse {
+                format!("undo-{}", self.tx)
+            } else {
+                self.tx.to_owned()
+            };
+            skills::backup(self.paths, &tx, id, name)
+        };
+        let reverse = self.rollback ^ (side == 0);
+        if let Some(prev) = old {
+            if !uncertain || linker::absent(path).is_err() {
+                prev.verify(path)?;
+                if let Tier::ManagedCopy { hash } = &prev.tier {
+                    let saved = backup(reverse)?;
+                    if !saved.try_exists()? {
+                        linker::copy(path, &saved, hash)?
+                    }
+                    if tree_hash(&saved)? != *hash {
+                        return Err(Error::SkillConflict);
+                    }
+                }
+                prev.remove(path)?;
+            }
+        }
+        if let Some(next) = new {
+            let mut approved = mounts(self.paths, &config(self.paths)?)?;
+            approved.push(self.paths.config_dir().join("skills"));
+            if !approved.iter().any(|root| root.join(name) == next.source) {
+                return Err(Error::PathChanged);
+            }
+            self.paths.create_harness_parent(path)?;
+            if let Tier::ManagedCopy { hash } = &next.tier {
+                let saved = backup(!reverse)?;
+                if saved.try_exists()? {
+                    return linker::copy(&saved, path, hash);
+                }
+            }
+            next.install(path)?;
+        }
+        Ok(())
+    }
+    fn execute(
+        &self,
+        store: &mut Store<'_>,
+        steps: &[Step<'_>],
+        applied: bool,
+    ) -> Result<(), Error> {
+        let side = usize::from(applied);
+        let [from, to] = [self.states[1 - side], self.states[side]];
+        let pending = store
+            .ledger
+            .pending_skills
+            .as_ref()
+            .ok_or(Error::InvalidState)?;
+        if pending.total != steps.len()
+            || pending.completed > steps.len()
+            || pending.in_flight.is_some_and(|i| {
+                i >= steps.len() || !(i == pending.completed || i + 1 == pending.completed)
+            })
+        {
+            return Err(Error::InvalidState);
+        }
+        let done = pending.completed;
+        let inflight = pending.in_flight;
+        // Refuse unrelated edits before attempting even the first repair.
+        for (i, step) in steps.iter().enumerate() {
+            if Some(i) != inflight {
+                let current = usize::from(i < done);
+                step.verify(self.states[current], &self.files, current)?;
+            }
+        }
+        // A discovery root may have gained an unmanaged skill since the
+        // original preview. Allow only links verified at the current cursor.
+        let mut current = self.states[0].clone();
+        for (i, step) in steps.iter().enumerate() {
+            if let Step::Link(id, name, path) = step {
+                let links = current.links.entry(*id).or_default();
+                if Some(i) == inflight && linker::absent(path).is_ok() {
+                    links.remove(*name);
+                    continue;
+                }
+                if i < done
+                    || Some(i) == inflight && step.verify(self.states[1], &self.files, 1).is_ok()
+                {
+                    match link(self.states[1], *id, name) {
+                        Some(item) => {
+                            links.insert((*name).to_owned(), item.clone());
+                        }
+                        None => {
+                            links.remove(*name);
+                        }
+                    }
+                }
+            }
+        }
+        check_exclusions(self.paths, &current, to)?;
+        let mut order: Vec<_> = if applied {
+            (done..steps.len()).collect()
+        } else {
+            (0..done).rev().collect()
+        };
+        if let Some(index) = inflight {
+            if order.first() != Some(&index) {
+                order.insert(0, index)
+            }
+        }
+        for i in order {
+            let step = &steps[i];
+            let uncertain = Some(i) == inflight;
+            if !uncertain {
+                step.verify(from, &self.files, 1 - side)?;
+                store
+                    .ledger
+                    .pending_skills
+                    .as_mut()
+                    .ok_or(Error::InvalidState)?
+                    .in_flight = Some(i);
+                store.save()?;
+            }
+            if !uncertain || step.verify(to, &self.files, side).is_err() {
+                match step {
+                    Step::Link(id, name, path) => {
+                        self.change_link(*id, name, path, side, uncertain)?
+                    }
+                    _ => step.write_file(self.paths, from, to, &self.files, side)?,
+                }
+            }
+            step.verify(to, &self.files, side)?;
+            store.checkpoint_skills(i, side)?;
+        }
+        for step in steps {
+            step.verify(to, &self.files, side)?
+        }
+        for (id, links) in &to.links {
+            let dir = to.roots.get(id).ok_or(Error::InvalidState)?;
+            for (name, l) in links {
+                l.verify(&dir.join(name))?
+            }
+        }
+        for (name, policies) in &to.policies {
+            for (index, key) in ["SKILL.md", "agents/openai.yaml"].into_iter().enumerate() {
+                if !policies[index].fields.is_empty() {
+                    let path = self.paths.config_dir().join("skills").join(name).join(key);
+                    let bytes = read(&path)?;
+                    Step::Policy(name, index, path).render(self.paths, to, to, bytes.as_deref())?;
+                }
+            }
+        }
+        check_exclusions(self.paths, to, to)?;
+        store.finish_skills(self.tx, applied)
+    }
+}
+
+fn endpoints(journal: &Journal, rollback: bool) -> Result<[&State; 2], Error> {
+    let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
+    Ok(if rollback {
+        [&change.after, &change.before]
+    } else {
+        [&change.before, &change.after]
+    })
+}
+
+pub fn commit(
+    paths: &HostPaths,
+    store: &mut Store<'_>,
+    journal: &Journal,
+    rollback: bool,
+) -> Result<(), Error> {
+    guard_mounts(paths)?;
+    let [old, next] = endpoints(journal, rollback)?;
+    let actions = steps(paths, old, next)?;
+    check_exclusions(paths, old, next)?;
+    let mut files = Images::new();
+    for action in &actions {
+        if matches!(action, Step::Link(..)) {
+            continue;
+        }
+        let raw = read(action.path())?;
+        let expected = action.render(paths, old, next, raw.as_deref())?;
+        files.insert(
+            action.path().to_owned(),
+            [
+                fingerprint(raw.as_deref()),
+                fingerprint(expected.as_deref()),
+            ],
+        );
+    }
+    store.begin_skills(journal, rollback, files.clone(), actions.len())?;
+    Run {
+        paths,
+        tx: &journal.tx_id,
+        states: [old, next],
+        rollback,
+        files,
+    }
+    .execute(store, &actions, true)
+}
+
+pub fn recover(
+    paths: &HostPaths,
+    store: &mut Store<'_>,
+    tx: &str,
+    applied: bool,
+) -> Result<(), Error> {
+    guard_mounts(paths)?;
+    let pending = store
+        .ledger
+        .pending_skills
+        .as_ref()
+        .filter(|p| p.tx_id == tx)
+        .ok_or(Error::UnknownTransaction)?;
+    let journal = store.journal(tx)?;
+    let states = endpoints(&journal, pending.rollback)?;
+    if states[0] != &store.ledger.skills
+        || pending.rollback != store.ledger.active.contains(&pending.tx_id)
+    {
+        return Err(Error::InvalidState);
+    }
+    let actions = steps(paths, states[0], states[1])?;
+    Run {
+        paths,
+        tx,
+        states,
+        rollback: pending.rollback,
+        files: pending.files.clone(),
+    }
+    .execute(store, &actions, applied)
+}
