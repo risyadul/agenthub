@@ -95,8 +95,22 @@ fn sensitive_assignment(input: &str) -> bool {
 // argument can be long enough to trip the generic opaque-token rule.
 fn safe_package(input: &str) -> bool {
     static PACKAGE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$").unwrap());
-    PACKAGE.is_match(input) && !input[1..].split('/').any(sensitive_segment)
+        LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$").unwrap());
+    // Only admit exact numeric pins. A tag or arbitrary suffix could
+    // otherwise smuggle credentials past the package exception.
+    static PIN: LazyLock<Regex> = LazyLock::new(|| {
+        let component = "(?:0|[1-9][0-9]{0,8})";
+        Regex::new(&format!(r"^{component}\.{component}\.{component}$")).unwrap()
+    });
+    let Some(scoped) = input.strip_prefix('@') else {
+        return false;
+    };
+    let package = match scoped.split_once('@') {
+        Some((package, version)) if PIN.is_match(version) => package,
+        Some(_) => return false,
+        None => scoped,
+    };
+    PACKAGE.is_match(package) && !package.split('/').any(sensitive_segment)
 }
 
 pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
