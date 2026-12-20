@@ -3,6 +3,8 @@ import type { Doctor, Exchange, Overview, Session, Tab } from './generated'
 const storageKey = 'agenthub.session'
 export const hasSession = () => !!sessionStorage.getItem(storageKey)
 
+export class StoreBusy extends Error {}
+
 async function request(path: string, body?: Exchange | Tab) {
   const token = sessionStorage.getItem(storageKey)
   const response = await fetch('/api/v1/' + path, {
@@ -18,6 +20,7 @@ async function request(path: string, body?: Exchange | Tab) {
   })
   if (response.status === 401 && token === sessionStorage.getItem(storageKey))
     sessionStorage.removeItem(storageKey)
+  if (response.status === 503) throw new StoreBusy()
   if (!response.ok) throw new Error('Request failed')
   return response
 }

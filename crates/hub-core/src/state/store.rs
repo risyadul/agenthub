@@ -242,7 +242,16 @@ fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Erro
 impl<'a> Store<'a> {
     pub fn open(paths: &'a HostPaths) -> Result<Self, Error> {
         paths.check_secret_paths()?;
-        let lock = ProcessLock::lock(paths)?;
+        Self::load(paths, ProcessLock::lock(paths)?)
+    }
+
+    /// Read-only dashboard requests must not queue behind a transaction.
+    pub fn try_open(paths: &'a HostPaths) -> Result<Self, Error> {
+        paths.check_secret_paths()?;
+        Self::load(paths, ProcessLock::try_lock(paths)?)
+    }
+
+    fn load(paths: &'a HostPaths, lock: ProcessLock) -> Result<Self, Error> {
         let original = read(paths, Path::new("state.json"))?;
         let mut ledger: Ledger = original
             .as_deref()

@@ -1,4 +1,4 @@
-use super::{open_store, Session};
+use super::{recover_store, Session, Store};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use hub_core::{
     config::{effective_name, validate_id, Config, Kind},
@@ -125,10 +125,12 @@ fn overview(paths: &HostPaths) -> Result<Overview, Error> {
     if !file.try_exists()? {
         return Ok(Overview::default());
     }
-    let store = open_store(paths, false)?;
+    hub_adapters::skills::guard_mounts(paths)?;
+    let mut store = Store::try_open(paths)?;
+    recover_store(paths, &mut store, false)?;
     let hub = Config::parse(Kind::Hub, &fs::read_to_string(file)?)?;
     let mut harnesses = vec![];
-    for (session, plan) in Session::plans(paths, &store, &Default::default())? {
+    for (session, plan) in Session::plans(paths, &mut store, &Default::default())? {
         let id = session.adapter.id().name();
         // Use only managed keys and desired collision IDs. Never include
         // arbitrary live server names, native values, or warning strings.

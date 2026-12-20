@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Brand } from './Art'
 import { Dashboard } from './Overview'
-import { exchange, hasSession, overview, registerTab } from './api/client'
+import { exchange, hasSession, overview, registerTab, StoreBusy } from './api/client'
 import type { Overview } from './api/generated'
 import './index.css'
 
@@ -21,18 +21,36 @@ function App() {
     sessionStorage.setItem('theme', dark ? 'dark' : 'light')
   }, [dark])
 
+  // The authenticated document owns the tab, independently of whether
+  // its current snapshot has loaded. Register before starting the read.
+  const unregister = useRef<(() => void) | undefined>(undefined)
+  function disconnect() {
+    unregister.current?.()
+    unregister.current = undefined
+  }
+
   async function load(code?: string | null) {
     setBusy(true)
     setMessage('')
     try {
       if (code) await exchange(code.trim())
-      if (hasSession()) setData(await overview())
-    } catch {
+      if (hasSession()) {
+        unregister.current ??= registerTab(() => {
+          if (!hasSession()) disconnect()
+          setMessage('Disconnected. Run agenthub ui to reconnect.')
+          setData(undefined)
+        })
+        setData(await overview())
+      }
+    } catch (error) {
+      if (!hasSession()) disconnect()
       setData(undefined)
       setMessage(
-        hasSession()
-          ? 'Could not read the configuration. Run agenthub doctor, then try again.'
-          : 'The code is invalid or expired. Request a fresh code.',
+        error instanceof StoreBusy
+          ? 'Another transaction is running. Retry when it finishes.'
+          : hasSession()
+            ? 'Could not read the configuration. Run agenthub doctor, then try again.'
+            : 'The code is invalid or expired. Request a fresh code.',
       )
     } finally {
       setBusy(false)
@@ -40,15 +58,8 @@ function App() {
   }
   useEffect(() => {
     void load(nonce)
+    return disconnect
   }, [])
-  const connected = !!data
-  useEffect(() => {
-    if (connected)
-      return registerTab(() => {
-        setMessage('Disconnected. Run agenthub ui to reconnect.')
-        setData(undefined)
-      })
-  }, [connected])
   if (data)
     return (
       <Dashboard

@@ -10,7 +10,10 @@ type Reply = Result<Json<Value>, StatusCode>;
 
 pub(crate) async fn overview(State(app): State<App>) -> Reply {
     tokio::task::spawn_blocking(move || {
-        let snapshot = (app.overview)(&app.paths).map_err(|_| StatusCode::CONFLICT)?;
+        let snapshot = (app.overview)(&app.paths).map_err(|err| match err {
+            hub_core::Error::LockBusy => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::CONFLICT,
+        })?;
         Ok(Json(redact::json(&json!(snapshot))))
     })
     .await
