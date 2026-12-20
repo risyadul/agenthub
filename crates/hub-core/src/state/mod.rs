@@ -161,6 +161,26 @@ pub struct FilePatch {
     pub codex_layout: Option<CodexLayout>,
 }
 
+fn validate_target(
+    path: &std::path::Path,
+    harness: HarnessId,
+    before: &Ownership,
+    after: &Ownership,
+) -> Result<(), Error> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || [before.harness, after.harness]
+            .into_iter()
+            .flatten()
+            .any(|id| id != harness)
+    {
+        return Err(Error::InvalidState);
+    }
+    Ok(())
+}
+
 impl FilePatch {
     /// Restoring a missing owner without writing its entry is conditional
     /// on that exact spelling staying absent, even if a case variant exists.
@@ -171,25 +191,34 @@ impl FilePatch {
             .filter(|key| !self.before.keys.contains_key(*key) && !self.edits.contains_key(*key))
     }
 
-    pub fn touched_names(&self) -> std::collections::BTreeSet<String> {
-        self.edits
-            .keys()
-            .chain(
-                self.before
-                    .keys
-                    .keys()
-                    .filter(|k| !self.after.keys.contains_key(*k)),
-            )
-            .chain(
-                self.before
-                    .choices
-                    .keys()
-                    .chain(self.after.choices.keys())
-                    .filter(|k| self.before.choices.get(*k) != self.after.choices.get(*k)),
-            )
-            .map(|name| name.to_ascii_lowercase())
-            .collect()
+    pub fn touched_names(&self) -> BTreeSet<String> {
+        touched_names(&self.edits, &self.before, &self.after)
     }
+}
+
+// Shared by an admitted inverse and a metadata-only history record.
+fn touched_names<E>(
+    edits: &BTreeMap<String, E>,
+    before: &Ownership,
+    after: &Ownership,
+) -> BTreeSet<String> {
+    edits
+        .keys()
+        .chain(
+            before
+                .keys
+                .keys()
+                .filter(|key| !after.keys.contains_key(*key)),
+        )
+        .chain(
+            before
+                .choices
+                .keys()
+                .chain(after.choices.keys())
+                .filter(|k| before.choices.get(*k) != after.choices.get(*k)),
+        )
+        .map(|name| name.to_ascii_lowercase())
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +252,7 @@ impl Journal {
 
     pub(super) fn validate(&self) -> Result<(), Error> {
         for file in &self.files {
+            validate_target(&file.path, file.harness, &file.before, &file.after)?;
             for (server, edit) in &file.edits {
                 // Block accidental serialization on either side, including
                 // externally modified managed entries and deletions.

@@ -69,6 +69,17 @@ struct JournalTarget {
     path: PathBuf,
 }
 
+// Only the edit names and ownership changes matter for stale inverses.
+// Ignore the entry payloads and layout, including for the same target.
+#[derive(Deserialize)]
+struct HistoryMetadata {
+    path: PathBuf,
+    harness: HarnessId,
+    edits: BTreeMap<String, IgnoredAny>,
+    before: Ownership,
+    after: Ownership,
+}
+
 // Bound allocations even when an embedded ID, path or map key is hostile.
 // The extra byte detects growth after stat, including trailing whitespace.
 const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -466,6 +477,43 @@ impl<'a> Store<'a> {
         }
         journal.validate()?;
         Ok(journal)
+    }
+
+    /// A deletion has no live owner. Check later transactions for the same
+    /// names, including case variants, without admitting them for replay.
+    pub fn check_rollback_history(&self, tx: &str, patch: &FilePatch) -> Result<(), Error> {
+        let position = self
+            .ledger
+            .active
+            .iter()
+            .position(|id| id == tx)
+            .ok_or(Error::UnknownTransaction)?;
+        let touched = patch.touched_names();
+        for newer in &self.ledger.active[position + 1..] {
+            let path = self.paths.runtime_destination(&journal_path(newer)?)?;
+            let file = platform::open_target(&path, false)?;
+            let [other] = header::<[HistoryMetadata; 1]>(&file, newer)?.files;
+            super::validate_target(&other.path, other.harness, &other.before, &other.after)?;
+            // A retained last_tx reference is independent evidence of the
+            // target and must agree even if the newer entry is not replayed.
+            if self.ledger.targets.iter().any(|(path, owner)| {
+                (path != &other.path || owner.harness.is_some_and(|id| id != other.harness))
+                    && owner.keys.values().any(|key| &key.last_tx == newer)
+            }) {
+                return Err(Error::InvalidState);
+            }
+            if other.path != patch.path {
+                continue;
+            }
+            if other.harness != patch.harness {
+                return Err(Error::InvalidState);
+            }
+            let names = super::touched_names(&other.edits, &other.before, &other.after);
+            if !names.is_disjoint(&touched) {
+                return Err(Error::StaleTransaction);
+            }
+        }
+        Ok(())
     }
 
     /// The hook removes secret://backup/<tx>/... and must be idempotent.

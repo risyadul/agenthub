@@ -346,3 +346,27 @@ fn verified_legacy_codex_upgrade_preserves_live_toggle() {
     );
     assert_eq!(stored["active"], json!([]));
 }
+
+#[test]
+fn invalid_newer_history_identity_prevents_rollback() {
+    let (f, a, b) = later_legacy_url(false);
+    let file = journal_path(&f, &b);
+    let original = read_json(&file);
+    let claude = f.home.path().join(".claude.json");
+    let live = fs::read(&claude).unwrap();
+    for mismatch in ["transaction", "target", "harness", "count"] {
+        let mut journal = original.clone();
+        match mismatch {
+            "transaction" => journal["tx_id"] = "other".into(),
+            "target" => journal["files"][0]["path"] = json!(f.home.path().join("other.toml")),
+            "harness" => journal["files"][0]["harness"] = "claude".into(),
+            _ => journal["files"] = json!([]),
+        }
+        write_private(&file, &journal);
+        let before = snapshot(&f);
+        let output = f.run(&["rollback", "--tx", &a], 1);
+        assert!(output.contains("invalid ownership") && !output.contains(OLD_URL));
+        assert_eq!(fs::read(&claude).unwrap(), live);
+        assert_eq!(snapshot(&f), before);
+    }
+}

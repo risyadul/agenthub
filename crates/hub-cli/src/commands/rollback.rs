@@ -37,19 +37,7 @@ pub fn run(
     let [file] = journal.files.as_slice() else {
         return Err(Error::InvalidState);
     };
-    // A deletion has no live owner. Check chronological history as well,
-    // including later deletions under a different spelling of this name.
-    let touched = file.touched_names();
-    for newer in active.iter().rev().take_while(|id| **id != tx) {
-        let journal = store.journal(newer)?;
-        if journal.files.iter().any(|other| {
-            other.path == file.path
-                && other.harness == file.harness
-                && !other.touched_names().is_disjoint(&touched)
-        }) {
-            return Err(Error::StaleTransaction);
-        }
-    }
+    store.check_rollback_history(&tx, file)?;
     let session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
     for notice in &session.notices {
         eprintln!("{notice}");
