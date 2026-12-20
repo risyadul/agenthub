@@ -140,24 +140,26 @@ impl CasFileWriter {
             std::env::current_dir()?.join(path)
         };
         let mut installed = false;
-        let result = self.apply(
-            || {
-                let path = crate::paths::resolved(&absolute, None)?;
-                if canonical && path != absolute {
-                    return Err(Error::PathChanged);
-                }
-                Ok(path)
-            },
-            None,
-            |raw| patch(raw).map(Some),
-            || {
-                installed = true;
-                #[cfg(feature = "cas-test-hooks")]
-                if let Some(hook) = AFTER_HARNESS_INSTALL.take() {
-                    hook(&absolute);
-                }
-            },
-        );
+        let result = self
+            .apply(
+                || {
+                    let path = crate::paths::resolved(&absolute, None)?;
+                    if canonical && path != absolute {
+                        return Err(Error::PathChanged);
+                    }
+                    Ok(path)
+                },
+                None,
+                |raw| patch(raw).map(Some),
+                || {
+                    installed = true;
+                    #[cfg(feature = "cas-test-hooks")]
+                    if let Some(hook) = AFTER_HARNESS_INSTALL.take() {
+                        hook(&absolute);
+                    }
+                },
+            )
+            .map(drop);
         // Verification, reopening and path checks can all fail after rename.
         // Never report such failures as a definite non-installation.
         if installed {
@@ -176,12 +178,14 @@ impl CasFileWriter {
         if !path.is_absolute() {
             return Err(Error::InvalidDestination);
         }
-        Self::default().apply(
-            || crate::paths::resolved(path, None),
-            None,
-            |raw| validate(raw).map(|()| None),
-            || unreachable!(),
-        )
+        Self::default()
+            .apply(
+                || crate::paths::resolved(path, None),
+                None,
+                |raw| validate(raw).map(|()| None),
+                || unreachable!(),
+            )
+            .map(drop)
     }
 
     /// Runtime files always use restricted permissions and the HostPaths
@@ -192,21 +196,23 @@ impl CasFileWriter {
         mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         paths.create_data_dir()?;
-        Self::new(PermissionMode::EnforceRestricted).apply(
-            || paths.runtime_destination(relative),
-            Some(paths),
-            |raw| patch(raw).map(Some),
-            || {},
-        )
+        Self::new(PermissionMode::EnforceRestricted)
+            .apply(
+                || paths.runtime_destination(relative),
+                Some(paths),
+                |raw| patch(raw).map(Some),
+                || {},
+            )
+            .map(drop)
     }
 
-    fn apply(
+    pub(crate) fn apply(
         &self,
         resolve: impl Fn() -> Result<PathBuf, Error>,
         runtime: Option<&HostPaths>,
         mut patch: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, Error>,
         after_replace: impl FnOnce(),
-    ) -> Result<(), Error> {
+    ) -> Result<Option<File>, Error> {
         let path = resolve()?;
         let directory = path.parent().ok_or(Error::InvalidDestination)?;
         let name = path.file_name().ok_or(Error::InvalidDestination)?;
@@ -300,7 +306,7 @@ impl CasFileWriter {
                 if !same_snapshot(&current, &open(&parent, name, false)?)? {
                     continue;
                 }
-                return Ok(());
+                return Ok(None);
             };
             let sibling = temp_name()?;
             if let Some(paths) = runtime {
@@ -460,10 +466,12 @@ impl CasFileWriter {
                     return Err(Error::VerificationFailed);
                 }
             }
+            // Runtime cleanup may retain this exact handle. Do not adopt
+            // another writer's replacement even when its bytes match.
             return if read(&installed)? == output
                 && parent.matches(name, platform::file_identity(&installed)?)?
             {
-                Ok(())
+                Ok(Some(installed))
             } else {
                 Err(Error::VerificationFailed)
             };
