@@ -468,6 +468,19 @@ pub(super) fn isolate(
 ) -> Result<(), Error> {
     let anchor = Dir::parent(path)?;
     let name = leaf(path)?;
+    if let Some(store) = &tracking {
+        let parent = path.parent().ok_or(Error::InvalidSkill)?;
+        if let Some(expected) = store
+            .ledger
+            .pending_skills
+            .as_ref()
+            .and_then(|p| p.identities.get(parent))
+        {
+            if anchor.identity()? != *expected {
+                return Err(Error::PathChanged);
+            }
+        }
+    }
     let temp = path.with_file_name(sibling()?);
     let mut item = Artifact::new(path, &temp, root)?;
     item.phase = Phase::Isolating;

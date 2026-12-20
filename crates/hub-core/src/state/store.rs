@@ -607,6 +607,21 @@ impl<'a> Store<'a> {
                 identities.insert(path, identity);
             }
         }
+        // Bind parents already owned by the starting state in the same
+        // durable image as the initial cursor. Compensation must never
+        // establish a fresh claim from a matching YAML fingerprint.
+        for (name, policies) in &self.ledger.skills.policies {
+            if policies[1].remove_agents() {
+                crate::skills::validate_name(name)?;
+                let parent = self
+                    .paths
+                    .config_dir()
+                    .join("skills")
+                    .join(name)
+                    .join("agents");
+                identities.insert(parent.clone(), crate::skills::artifact::identity(&parent)?);
+            }
+        }
         self.ledger.pending_skills = Some(crate::skills::Pending {
             identities,
             tx_id: journal.tx_id.clone(),

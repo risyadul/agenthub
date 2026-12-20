@@ -90,6 +90,16 @@ fn steps<'a>(
     Ok(result)
 }
 impl Step<'_> {
+    fn check_binding(&self, store: &Store) -> Result<(), Error> {
+        match self {
+            Self::Link(_, _, path) => artifact::check_claim(store, path),
+            Self::Policy(_, 1, path) => {
+                check_parent(store, path.parent().ok_or(Error::InvalidSkill)?)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Manifest(_, p, _, _) => p,
@@ -172,6 +182,8 @@ impl Step<'_> {
     ) -> Result<(), Error> {
         let path = self.path();
         let pair = images.get(path).ok_or(Error::InvalidState)?;
+        let parent = path.parent().ok_or(Error::InvalidSkill)?;
+        check_parent(store, parent)?;
         let patch = |raw: Option<&[u8]>| {
             if fingerprint(raw) != pair[1 - side] {
                 return Err(Error::ConcurrentWrite);
@@ -187,7 +199,6 @@ impl Step<'_> {
         if raw == output {
             return Ok(());
         }
-        let parent = path.parent().ok_or(Error::InvalidSkill)?;
         if output.is_none() {
             skills::remove_generated(store, path, &raw.ok_or(Error::ConcurrentWrite)?)?;
         } else {
@@ -198,21 +209,65 @@ impl Step<'_> {
                 remember_parent(store, parent)?;
                 store.save()?;
             }
-            CasFileWriter::default()
-                .update(path, |raw| patch(raw)?.ok_or(Error::ConcurrentWrite))?;
+            if let Step::Policy(name, 1, _) = self {
+                if policy(to, name, 1).remove_agents()
+                    && !store
+                        .ledger
+                        .pending_skills
+                        .as_ref()
+                        .ok_or(Error::InvalidState)?
+                        .identities
+                        .contains_key(parent)
+                {
+                    return Err(Error::PathChanged);
+                }
+            }
+            CasFileWriter::default().update(path, |raw| {
+                check_parent(store, parent)?;
+                patch(raw)?.ok_or(Error::ConcurrentWrite)
+            })?;
         }
         Ok(())
     }
 }
 
+fn check_parent(store: &Store, path: &Path) -> Result<(), Error> {
+    let pending = store
+        .ledger
+        .pending_skills
+        .as_ref()
+        .ok_or(Error::InvalidState)?;
+    if let Some(expected) = pending.identities.get(path) {
+        // While an owned directory is isolated its public name is absent.
+        // Artifact recovery independently checks the isolated identity.
+        if store
+            .ledger
+            .skill_artifact
+            .as_ref()
+            .is_some_and(|a| a.destination == path)
+            && !path.try_exists()?
+        {
+            return Ok(());
+        }
+        if artifact::identity(path)? != *expected {
+            return Err(Error::PathChanged);
+        }
+    }
+    Ok(())
+}
+
+// Called only after exclusive directory creation.
 fn remember_parent(store: &mut Store, path: &Path) -> Result<(), Error> {
-    store
+    let identities = &mut store
         .ledger
         .pending_skills
         .as_mut()
         .ok_or(Error::InvalidState)?
-        .identities
-        .insert(path.into(), artifact::identity(path)?);
+        .identities;
+    if identities.contains_key(path) {
+        return Err(Error::PathChanged);
+    }
+    identities.insert(path.into(), artifact::identity(path)?);
     Ok(())
 }
 
@@ -311,9 +366,7 @@ impl Run<'_> {
         // The only admissible public identity was pinned before removal or
         // durably recorded at the private staging name before publication.
         for step in steps {
-            if let Step::Link(_, _, path) = step {
-                artifact::check_claim(store, path)?;
-            }
+            step.check_binding(store)?;
         }
         if let Some(work) = &store.ledger.skill_artifact {
             let step = steps
@@ -381,11 +434,6 @@ impl Run<'_> {
             let uncertain = Some(i) == inflight;
             if !uncertain {
                 step.verify(from, &self.files, 1 - side)?;
-                if let Step::Policy(name, 1, path) = step {
-                    if policy(from, name, 1).remove_agents() {
-                        remember_parent(store, path.parent().ok_or(Error::InvalidSkill)?)?;
-                    }
-                }
                 store
                     .ledger
                     .pending_skills
@@ -394,9 +442,7 @@ impl Run<'_> {
                     .in_flight = Some(i);
                 store.save()?;
             }
-            if let Step::Link(_, _, path) = step {
-                artifact::check_claim(store, path)?;
-            }
+            step.check_binding(store)?;
             if !uncertain || step.verify(to, &self.files, side).is_err() {
                 match step {
                     Step::Link(id, name, path) => {
@@ -416,12 +462,11 @@ impl Run<'_> {
                     }
                 }
             }
-            if let Step::Link(_, _, path) = step {
-                artifact::check_claim(store, path)?;
-            }
+            step.check_binding(store)?;
             store.checkpoint_skills(i, side)?;
         }
         for step in steps {
+            step.check_binding(store)?;
             step.verify(to, &self.files, side)?
         }
         for (id, links) in &to.links {
