@@ -78,13 +78,14 @@ The workflow excludes all v0.1 tags even if credentials exist. Later releases re
 
 ## Local evidence · 2026-12-21
 
-The PR 12 base `6f79158` supplied the CLI and Overview UI. These results cover that build, ahead of the complete six-screen integration.
+The rehearsal used the integrated six-screen Relay stack at `f0236dff`. The browser tests used disposable profiles and synthetic harness data.
 
 | Check | Observed result |
 | --- | --- |
-| macOS 27.2.1 arm64 | Frozen UI build and stripped release passed. The binary was 5,482,736 bytes. Direct and local shell installs reported `agenthub 0.1.0`, clean doctor after fixture setup, and HTTP 200 with 417 bytes of Relay HTML. |
-| Offline Linux arm64 | Colima with networking disabled and executable tmpfs at `/build` and `/tmp`. Rust 1.94.1 built a stripped, statically linked musl binary of 5,457,752 bytes. Alpine installed it over loopback from local assets. Version, initialized doctor and Relay HTTP 200 passed. |
-| Packaging | cargo-dist 0.34.0 exercised all six packaging paths with the two real arm64 binaries and four placeholder inputs. Nine checksums passed on macOS and Linux. Ruby and shell syntax passed. A corrupted macOS archive and a 15,000,001-byte file were rejected. |
-| Icon audit | Reviewed `Art.tsx`, the 13 generic Lucide imports in `Overview.tsx` and the built assets. CL, CX and AG monograms, the AgentHub stack and traces are neutral. All three glyph paths were present in the bundle. Zero vendor trademark SVGs found. |
+| macOS 27.2.1 arm64 | The stripped binary was 8,152,208 bytes. Direct and local shell installs reported `agenthub 0.1.0`, clean doctor after fixture setup and HTTP 200 with 417 bytes of Relay HTML. |
+| Offline Linux arm64 | Colima ran with networking disabled and executable tmpfs at `/build` and `/tmp`. Rust 1.94.1 built a stripped, statically linked musl binary of 8,073,240 bytes. The direct smoke and Alpine loopback installation passed version, initialized doctor and Relay HTTP 200 checks. |
+| Packaging | cargo-dist 0.34.0 packaged the two real arm64 binaries and four fixtures for Intel macOS, x86_64 Linux and both Windows Beta targets. Nine checksums passed on macOS and Linux. Ruby and shell syntax passed. A corrupted macOS archive and a 15,000,001-byte file were rejected. |
+| Embedded dashboard | Chromium passed 48 axe scans across six screens, two themes and four widths. Keyboard navigation, 296 hover checks and 37 browser tests passed. No external requests, vendor logos or canary leaks were detected. |
+| Icon audit | Reviewed `Art.tsx`, 29 distinct generic Lucide icons across eight files and the built assets. The bundle contained the neutral CL, CX and AG monograms. No external image assets or vendor trademark SVGs were found. |
 
-**Pending owner release** includes the integrated six-screen and real-harness passes, native Windows Beta, remaining CPU/OS builds on hosted runners, physical Linux desktop testing, browser quarantine and SmartScreen checks, tag publication, live attestations and Homebrew installation. No release or tap was published during this rehearsal.
+**Pending owner release** includes hosted six-target builds and installer checks, native Windows Beta, real-machine testing with all three harnesses, physical Linux desktop testing, browser quarantine and SmartScreen checks, tag publication, live attestations and Homebrew installation. No release or tap was published during this rehearsal.
