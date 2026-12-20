@@ -75,6 +75,12 @@ pub struct Ledger {
     /// replacement runtime from potentially lossy harness output.
     #[serde(default)]
     pub snapshot_required: bool,
+    /// Backup credentials may have landed before the journal was installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparing: Option<String>,
+    /// No longer eligible for rollback. Resume even if retention changes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retiring: BTreeSet<String>,
     pub targets: BTreeMap<PathBuf, Ownership>,
     pub active: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +89,8 @@ pub struct Ledger {
 
 #[derive(Serialize, Deserialize)]
 pub struct Pending {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_backups: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<AppliedSnapshot>,
     pub tx_id: String,

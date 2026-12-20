@@ -190,6 +190,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
 
     store.flush_changes()?;
     store.resume_prune()?;
+    super::recover_preparation(paths, &mut store)?;
     let mut publish = None;
     for (session, action) in actions {
         match action {
@@ -213,6 +214,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                     takeover,
                 } = *commit;
                 if let Some((_, backups)) = &takeover {
+                    store.prepare_backups(journal.tx_id())?;
                     FileSecretStore::under_lock(paths, store.lock()).set_many(backups)?;
                 }
                 let journal = store.record_prepared(journal)?;

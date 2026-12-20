@@ -29,6 +29,12 @@ fn prune(paths: &HostPaths, store: &mut Store<'_>) -> Result<usize, Error> {
     })
 }
 
+fn recover_preparation(paths: &HostPaths, store: &mut Store<'_>) -> Result<(), Error> {
+    store.recover_preparation(|lock, tx| {
+        FileSecretStore::under_lock(paths, lock).delete_backup_prefix(tx)
+    })
+}
+
 fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
     ADAPTERS
         .iter()
@@ -52,6 +58,7 @@ fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Resul
     }
     if write {
         store.resume_prune()?;
+        recover_preparation(paths, store)?;
     }
     if let Some(id) = store.pending_harness()? {
         let adapter = adapter_for(id)?;
@@ -63,6 +70,9 @@ fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Resul
             adapter.capabilities().app_mutable_subfields,
             write,
         )?;
+        if write && !store.ledger.retiring.is_empty() {
+            prune(paths, store)?;
+        }
     }
     Ok(())
 }
@@ -383,6 +393,9 @@ impl<'a> Session<'a> {
         {
             if !matches!(error, Error::InstallUncertain(_)) {
                 store.finish(false, true)?;
+                if store.ledger.retiring.contains(tx) {
+                    prune(self.paths, store)?;
+                }
             }
             return Err(error);
         }

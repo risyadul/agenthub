@@ -1201,3 +1201,35 @@ fn r1_missing_snapshot_cannot_reconstruct_managed_bindings() {
     assert_eq!(fs::read(&f.target).unwrap(), target);
     assert!(!file.exists());
 }
+
+#[test]
+fn r1_interrupted_backup_preparation_is_recovered_under_lock() {
+    use hub_core::state::{Journal, Store};
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    let active = "secret://demo/KEY";
+    let valid = "secret://backup/kept/claude/demo/KEY";
+    let orphan = "secret://backup/interrupted/claude/demo/KEY";
+    {
+        let mut store = Store::open(&f.paths).unwrap();
+        let mut journal = Journal::new(vec![]).unwrap();
+        journal.tx_id = "kept".into();
+        store.record(&journal).unwrap();
+        store.ledger.active.push(journal.tx_id);
+        store.save().unwrap();
+        store.prepare_backups("interrupted").unwrap();
+        // Drop the lock immediately after the batch, before record().
+        let mut secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        for key in [active, valid, orphan] {
+            secrets
+                .set(key, SecretValue::new("SYNTHETIC").unwrap())
+                .unwrap();
+        }
+    }
+    f.run(&["rollback", "--prune"], 0);
+    let store = Store::open(&f.paths).unwrap();
+    assert!(store.journal("kept").is_ok());
+    let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+    assert_eq!(secrets.list().unwrap(), [valid, active]);
+    f.check_storage();
+}

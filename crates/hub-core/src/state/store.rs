@@ -144,6 +144,12 @@ pub struct PreparedJournal {
     bytes: Vec<u8>,
 }
 
+impl PreparedJournal {
+    pub fn tx_id(&self) -> &str {
+        &self.journal.tx_id
+    }
+}
+
 impl Journal {
     pub fn check_size(&self) -> Result<(), Error> {
         encode_journal(self).map(drop)
@@ -256,6 +262,34 @@ impl<'a> Store<'a> {
                 })
                 .cloned()
                 .collect();
+        }
+        if ledger.pending_skills.is_some()
+            && (ledger.pending.is_some() || ledger.preparing.is_some())
+        {
+            return Err(Error::InvalidState);
+        }
+        // Never infer ownership of a backup prefix from ambiguous state.
+        if ledger
+            .preparing
+            .as_ref()
+            .is_some_and(|tx| ledger.pending.is_some() || ledger.retiring.contains(tx))
+        {
+            return Err(Error::InvalidState);
+        }
+        for tx in ledger.preparing.iter().chain(&ledger.retiring) {
+            if crate::config::validate_id(tx).is_err()
+                || ledger.active.contains(tx)
+                || ledger
+                    .pending_skills
+                    .as_ref()
+                    .is_some_and(|p| p.tx_id == *tx)
+                || ledger
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.tx_id == *tx)
+            {
+                return Err(Error::InvalidState);
+            }
         }
         Ok(Self {
             dirty: false,
@@ -393,8 +427,48 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    /// Persist both images before replacement. Only unambiguous transitions
-    /// of already owned keys can be completed automatically after a crash.
+    /// Save intent before writing any credentials. The pending harness
+    /// intent replaces this marker only after the journal is installed.
+    pub fn prepare_backups(&mut self, tx: &str) -> Result<(), Error> {
+        if self.ledger.pending.is_some()
+            || self.ledger.pending_skills.is_some()
+            || self.ledger.preparing.is_some()
+            || self.ledger.active.iter().any(|id| id == tx)
+            || self.ledger.retiring.contains(tx)
+            || self
+                .paths
+                .runtime_destination(&journal_path(tx)?)?
+                .try_exists()?
+        {
+            return Err(Error::InvalidState);
+        }
+        self.ledger.preparing = Some(tx.to_owned());
+        self.save()
+    }
+
+    /// A failed CAS can have installed its output. A valid journal owns
+    /// its backups even if record() reported failure. Only definite absence
+    /// authorizes cleanup. Corrupt or unreadable journals keep the marker.
+    pub fn recover_preparation(
+        &mut self,
+        mut remove_secrets: impl FnMut(&ProcessLock, &str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(tx) = self.ledger.preparing.as_deref() else {
+            return Ok(());
+        };
+        let path = self.paths.runtime_destination(&journal_path(tx)?)?;
+        if path.try_exists()? {
+            let file = platform::open_target(&path, false)?;
+            header::<Vec<IgnoredAny>>(&file, tx)?;
+        } else {
+            remove_secrets(&self.lock, tx)?;
+        }
+        self.ledger.preparing = None;
+        self.save()
+    }
+
+    /// Write intent before replacing the target. The next lock holder can
+    /// finish the ledger commit if the process died just after replacement.
     pub fn begin(
         &mut self,
         tx: &str,
@@ -426,7 +500,18 @@ impl<'a> Store<'a> {
             }
             after.harness = Some(patch.harness);
         }
+        if self
+            .ledger
+            .preparing
+            .as_deref()
+            .is_some_and(|id| rollback || id != tx)
+            || self.ledger.retiring.contains(tx)
+        {
+            return Err(Error::InvalidState);
+        }
+        let has_backups = self.ledger.preparing.take().is_some();
         self.ledger.pending = Some(Pending {
+            has_backups,
             snapshot,
             tx_id: tx.to_owned(),
             rollback,
@@ -555,10 +640,14 @@ impl<'a> Store<'a> {
             }
         }
         self.dirty = true;
-        // An aborted forward attempt can only be unlinked after the ledger
-        // clearing its intent has reached disk.
+        // Defer cleanup until preflight and ledger publication succeed.
+        // An aborted takeover also needs retryable credential retirement.
         if !applied && !pending.rollback {
-            self.discard_on_save = Some(pending.tx_id);
+            if pending.has_backups {
+                self.ledger.retiring.insert(pending.tx_id);
+            } else {
+                self.discard_on_save = Some(pending.tx_id);
+            }
         }
         if persist {
             self.save()?;
@@ -598,6 +687,8 @@ impl<'a> Store<'a> {
     ) -> Result<(), Error> {
         if self.ledger.pending.is_some()
             || self.ledger.pending_skills.is_some()
+            || self.ledger.preparing.is_some()
+            || self.ledger.retiring.contains(&journal.tx_id)
             || self.ledger.active.contains(&journal.tx_id) != rollback
         {
             return Err(Error::InvalidState);
@@ -858,6 +949,8 @@ impl<'a> Store<'a> {
         if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
+        self.check_retention_sizes()?;
+        self.recover_preparation(&mut remove_secrets)?;
         let Some((dir, parent)) = self.retention_directory()? else {
             return Ok(0);
         };
@@ -900,18 +993,39 @@ impl<'a> Store<'a> {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::InvalidState)?
             .as_secs();
-        let mut count = 0;
+        // Persist retirement and removal from the active set together,
+        // before deleting any secrets. Always retry interrupted retirements,
+        // including those that would now fall inside the retention window.
+        let mut expired = Vec::new();
         for (index, (stamp, tx, name, id, skills)) in journals.into_iter().enumerate() {
-            if index < retention.count && now.saturating_sub(stamp) <= retention.age.as_secs() {
+            if index < retention.count
+                && now.saturating_sub(stamp) <= retention.age.as_secs()
+                && !self.ledger.retiring.contains(&tx)
+            {
                 continue;
             }
             parent.verify(&dir)?;
             if !parent.matches(&name, id)? {
                 return Err(Error::PathChanged);
             }
-            if self.ledger.active.contains(&tx) {
-                self.ledger.active.retain(|s| s != &tx);
-                self.save()?;
+            expired.push((tx, name, id, skills));
+        }
+        if expired.is_empty() && self.ledger.retiring.is_empty() {
+            return Ok(0);
+        }
+        self.ledger
+            .retiring
+            .extend(expired.iter().map(|(tx, ..)| tx.clone()));
+        self.ledger
+            .active
+            .retain(|tx| !self.ledger.retiring.contains(tx));
+        self.save()?;
+
+        let count = expired.len();
+        for (tx, name, id, skills) in expired {
+            parent.verify(&dir)?;
+            if !parent.matches(&name, id)? {
+                return Err(Error::PathChanged);
             }
             remove_secrets(&self.lock, &tx)?;
             if let Some(change) = skills {
@@ -937,8 +1051,11 @@ impl<'a> Store<'a> {
             if !parent.remove(&name, id)? {
                 return Err(Error::PathChanged);
             }
-            count += 1;
         }
+        // A crash after unlink but before this save leaves an already
+        // completed retirement. An absent journal needs no second unlink.
+        self.ledger.retiring.clear();
+        self.save()?;
         Ok(count)
     }
 }
@@ -1075,5 +1192,133 @@ mod tests {
             1
         );
         assert_eq!(removed, ["tx-01", "tx-00", &expired.tx_id]);
+    }
+
+    #[test]
+    fn r1_review_preparation_rechecks_journal_after_ambiguous_install() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let journal = Journal::new(vec![]).unwrap();
+        let mut store = Store::open(&paths).unwrap();
+        store.prepare_backups(&journal.tx_id).unwrap();
+        store.record(&journal).unwrap();
+        drop(store);
+        let path = paths.data_dir().join(journal_path(&journal.tx_id).unwrap());
+        let valid = fs::read(&path).unwrap();
+        fs::write(&path, b"{").unwrap();
+        let mut reopened = Store::open(&paths).unwrap();
+        assert!(matches!(
+            reopened.prune(Retention::default(), |_, _| panic!("ambiguous journal")),
+            Err(Error::InvalidState)
+        ));
+        drop(reopened);
+        fs::write(&path, valid).unwrap();
+        let mut reopened = Store::open(&paths).unwrap();
+        assert_eq!(reopened.ledger.preparing.as_ref(), Some(&journal.tx_id));
+        assert_eq!(
+            reopened
+                .prune(Retention::default(), |_, _| panic!("live journal"))
+                .unwrap(),
+            0
+        );
+        assert!(reopened.ledger.preparing.is_none());
+        assert!(reopened.journal(&journal.tx_id).is_ok());
+    }
+
+    #[test]
+    fn r1_review_preparation_retries_without_a_backups_directory() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let mut store = Store::open(&paths).unwrap();
+        store.prepare_backups("interrupted").unwrap();
+        assert!(matches!(
+            store.prune(Retention::default(), |_, _| Err(Error::InvalidSecretStore)),
+            Err(Error::InvalidSecretStore)
+        ));
+        drop(store);
+        let mut reopened = Store::open(&paths).unwrap();
+        let mut removed = vec![];
+        reopened
+            .prune(Retention::default(), |_, tx| {
+                removed.push(tx.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(removed, ["interrupted"]);
+        drop(reopened);
+        assert!(Store::open(&paths).unwrap().ledger.preparing.is_none());
+    }
+
+    fn expired_fixture(paths: &HostPaths) -> Store<'_> {
+        let mut store = Store::open(paths).unwrap();
+        let mut journal = Journal::new(vec![]).unwrap();
+        journal.created_at = 1;
+        journal.tx_id = "expired".into();
+        store.record(&journal).unwrap();
+        store.ledger.active.push(journal.tx_id);
+        store.save().unwrap();
+        store
+    }
+
+    #[test]
+    fn r1_review_retirement_save_failure_preserves_backups() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let mut store = expired_fixture(&paths);
+        // Inject a ledger CAS conflict without invalidating the on-disk state.
+        let state = paths.data_dir().join("state.json");
+        let mut bytes = fs::read(&state).unwrap();
+        bytes.push(b' ');
+        fs::write(state, bytes).unwrap();
+        let mut removed = false;
+        let result = store.prune(Retention::default(), |_, _| {
+            removed = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::ConcurrentWrite)));
+        assert!(!removed, "cleanup ran before durable retirement");
+        drop(store);
+        let mut reopened = Store::open(&paths).unwrap();
+        assert_eq!(reopened.ledger.active, ["expired"]);
+        assert!(reopened.journal("expired").is_ok());
+        assert_eq!(
+            reopened.prune(Retention::default(), |_, _| Ok(())).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn r1_review_cleanup_failure_leaves_retryable_retirement() {
+        let temp = crate::private_tempdir();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(temp.path())).unwrap();
+        let mut store = expired_fixture(&paths);
+        let result = store.prune(Retention::default(), |_, _| Err(Error::InvalidSecretStore));
+        assert!(matches!(result, Err(Error::InvalidSecretStore)));
+        drop(store);
+        let mut reopened = Store::open(&paths).unwrap();
+        assert!(
+            reopened.ledger.active.is_empty(),
+            "failed cleanup left transaction active"
+        );
+        assert!(reopened.journal("expired").is_ok());
+        let mut removed = Vec::new();
+        let retention = Retention {
+            count: 20,
+            age: Duration::MAX,
+        };
+        assert_eq!(
+            reopened
+                .prune(retention, |_, tx| {
+                    removed.push(tx.to_string());
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(removed, ["expired"]);
+        assert!(matches!(
+            reopened.journal("expired"),
+            Err(Error::UnknownTransaction)
+        ));
     }
 }
