@@ -93,6 +93,7 @@ fn run() -> Result<u8, Error> {
         )
         .subcommand(commands::runtime::command("run-mcp"))
         .subcommand(commands::runtime::command("mcp-headers"))
+        .subcommand(commands::ui::command())
         .subcommand(commands::secret::command());
     let cli = match command.try_get_matches() {
         Ok(cli) => cli,
@@ -135,6 +136,7 @@ fn run() -> Result<u8, Error> {
     }
     let paths = paths?;
     match cli.subcommand() {
+        Some(("ui", args)) => commands::ui::run(paths, args),
         Some(("secret", args)) => commands::secret::run(&paths, args),
         Some(("adopt", args)) => commands::adopt::run(&paths, args.get_flag("dry-run")),
         Some(("init", _)) => commands::init::run(&paths),
