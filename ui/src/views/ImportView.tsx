@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { BookOpen, Boxes, ScanLine, LockKeyhole, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { api } from '../api/client'
-import { failure, HarnessName, useInventory, type Props } from './shared'
+import { api, StoreBusy } from '../api/client'
+import { failure, HarnessName, toggle, useInventory, type Props } from './shared'
 
 const statuses = {
   adopt: 'Ready to import',
@@ -20,6 +20,7 @@ type Discovery = {
   bindings: string[]
 }
 type Plan = {
+  preview_id: string
   servers: Record<string, Discovery[]>
   skills: { name: string; copies: string[]; diffs: string[]; external: boolean }[]
   dangling: [string, string][]
@@ -27,6 +28,8 @@ type Plan = {
 }
 export function ImportView({ refresh }: Props) {
   const { data, loading } = useInventory<Plan>('adopt')
+  const [skipServers, omitServer] = useState<string[]>([])
+  const [skipSkills, omitSkill] = useState<string[]>([])
   const [choices, choose] = useState<Record<string, string>>({})
   const [cleanup, select] = useState<number[]>([])
   const [confirmed, confirm] = useState(false)
@@ -35,12 +38,19 @@ export function ImportView({ refresh }: Props) {
   const [done, finish] = useState(false)
   if (!data) return loading
   const servers = Object.entries(data.servers)
-  const rows = Object.values(data.servers).flat()
-  const keys = rows.reduce((n, d) => n + d.bindings.length, 0)
-  const actionable =
-    rows.some((d) => d.status === 'adopt') ||
-    data.skills.some((s) => !s.diffs.length || Object.hasOwn(choices, s.name)) ||
-    !!cleanup.length
+  const selectedServers = servers
+    .filter(([name, list]) => !skipServers.includes(name) && list.some((d) => d.status === 'adopt'))
+    .map(([name]) => name)
+  const selectedSkills = data.skills
+    .filter(
+      (s) => !skipSkills.includes(s.name) && (!s.diffs.length || Object.hasOwn(choices, s.name)),
+    )
+    .map((s) => s.name)
+  const keys = selectedServers
+    .flatMap((name) => data.servers[name])
+    .reduce((n, d) => n + d.bindings.length, 0)
+  const actionable = selectedServers.length + selectedSkills.length + cleanup.length > 0
+  const cleanupOnly = selectedServers.length + selectedSkills.length === 0
   const rotation = data.rotate && (
     <p className="warning">
       Rotate credentials that were stored in plaintext. Old copies may remain in harness backups.
@@ -49,16 +59,22 @@ export function ImportView({ refresh }: Props) {
   if (done)
     return (
       <section className="panel box" role="status">
-        <h2>Import complete</h2>
-        <p>
-          Restart affected harness sessions to pick up the new connections. Review pending changes
-          in Overview.
-        </p>
-        {rotation}
+        <h2>{cleanupOnly ? 'Cleanup complete' : 'Import complete'}</h2>
+        {cleanupOnly ? (
+          <p>Selected broken links were removed. No servers or skills were imported.</p>
+        ) : (
+          <>
+            <p>
+              Restart affected harness sessions to pick up the new connections. Review pending
+              changes in Overview.
+            </p>
+            {rotation}
+          </>
+        )}
       </section>
     )
   return (
-    <div className="stack">
+    <div className="stack" inert={busy}>
       <section className="scan between">
         <div>
           <h2>
@@ -90,7 +106,21 @@ export function ImportView({ refresh }: Props) {
           <div>
             {servers.map(([name, list]) => (
               <div className="discovery" key={name}>
-                <strong>{name}</strong>
+                {list.some((d) => d.status === 'adopt') ? (
+                  <label className="choice">
+                    <Checkbox
+                      aria-label={'Import server ' + name}
+                      checked={!skipServers.includes(name)}
+                      onCheckedChange={() => {
+                        omitServer(toggle(skipServers, name))
+                        confirm(false)
+                      }}
+                    />
+                    <strong>{name}</strong>
+                  </label>
+                ) : (
+                  <strong>{name}</strong>
+                )}
                 <div className="stack">
                   {list.map((d) => (
                     <div className="origin" key={d.harness}>
@@ -106,7 +136,9 @@ export function ImportView({ refresh }: Props) {
                           }
                         >
                           {d.status === 'locked' && <LockKeyhole className="inline" />}{' '}
-                          {statuses[d.status]}
+                          {d.status === 'adopt' && skipServers.includes(name)
+                            ? 'Leave unmanaged'
+                            : statuses[d.status]}
                         </p>
                         {!!d.bindings.length && (
                           <code>
@@ -142,15 +174,31 @@ export function ImportView({ refresh }: Props) {
           </h2>
           {data.skills.map((s) => (
             <div key={s.name} className="discovery">
-              <strong>{s.name}</strong>
+              {!s.diffs.length ? (
+                <label className="choice">
+                  <Checkbox
+                    aria-label={'Import skill ' + s.name}
+                    checked={!skipSkills.includes(s.name)}
+                    onCheckedChange={() => {
+                      omitSkill(toggle(skipSkills, s.name))
+                      confirm(false)
+                    }}
+                  />
+                  <strong>{s.name}</strong>
+                </label>
+              ) : (
+                <strong>{s.name}</strong>
+              )}
               <div className="stack">
                 <p>
                   {s.copies.join(' · ')} ·{' '}
-                  {s.external
-                    ? 'Read-only mount'
-                    : s.diffs.length
-                      ? 'Different copies'
-                      : 'Ready to import'}
+                  {skipSkills.includes(s.name)
+                    ? 'Leave unmanaged'
+                    : s.external
+                      ? 'Read-only mount'
+                      : s.diffs.length
+                        ? 'Different copies'
+                        : 'Ready to import'}
                 </p>
                 {s.diffs.map((diff) => (
                   <code className="diff" key={diff}>
@@ -208,30 +256,39 @@ export function ImportView({ refresh }: Props) {
         <div className="actions">
           <label className="choice">
             <Checkbox checked={confirmed} onCheckedChange={(v) => confirm(v)} />
-            Import all ready items and apply my selections
+            {cleanupOnly
+              ? 'Remove only the selected broken links'
+              : 'Apply only the selected servers, skills and link removals'}
           </label>
           <Button
             className="primary"
-            disabled={!confirmed || busy}
+            disabled={!confirmed || busy || !!message}
             onClick={async () => {
               lock(true)
               try {
                 await api('adopt', 'POST', {
                   confirmed,
+                  preview_id: data.preview_id,
+                  servers: selectedServers,
+                  skills: selectedSkills,
                   choices,
                   cleanup: cleanup.map((i) => data.dangling[i]),
                 })
                 finish(true)
                 await refresh()
               } catch (e) {
-                notify(failure(e))
+                notify(
+                  e instanceof StoreBusy
+                    ? 'The scan changed or another operation is running. Refresh Import, review the remaining items and broken links, then confirm again.'
+                    : failure(e) + ' Refresh the scan before retrying.',
+                )
                 confirm(false)
               } finally {
                 lock(false)
               }
             }}
           >
-            Confirm import
+            {cleanupOnly ? 'Confirm cleanup' : 'Confirm import'}
           </Button>
         </div>
       ) : (

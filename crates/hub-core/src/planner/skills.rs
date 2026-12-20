@@ -53,8 +53,7 @@ pub fn mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
             }
             let path = if let Ok(rel) = path.strip_prefix(paths.home()?) {
                 let pinned = fs::canonicalize(paths.home()?)?.join(rel);
-                direct(&pinned)?;
-                pinned
+                skills::canonical_direct(&pinned)?
             } else {
                 fs::canonicalize(path)?
             };

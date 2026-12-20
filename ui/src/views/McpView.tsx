@@ -21,6 +21,7 @@ type Connection = {
 type Server = {
   id: string
   editable: boolean
+  revision: string | null
   connection: Connection | null
   harnesses: string[]
   effective: { id: string; state: string; alias: string | null; connection: Connection | null }[]
@@ -32,6 +33,7 @@ const plugin = 'COVERED_BY_PLUGIN'
 
 export function McpView({ refresh }: Props) {
   const { data, loading, set } = useInventory<Inventory>('mcp')
+  const [busy, lock] = useState(false)
   const [selected, select] = useState('')
   const [revision, reset] = useState(0)
   const [message, notify] = useState('')
@@ -44,6 +46,7 @@ export function McpView({ refresh }: Props) {
   }
   async function reload(id: string) {
     const inventory = await api<Inventory>('mcp')
+    await refresh()
     set(inventory)
     open(id)
     notify(
@@ -51,14 +54,13 @@ export function McpView({ refresh }: Props) {
         ? 'Server saved for the next sync.'
         : 'Server removed from mcp.toml. Stored credentials are unchanged.',
     )
-    await refresh()
   }
   return (
     <div className="stack">
       <div className="between flex-wrap">
         <label className="choice">
           Server
-          <select value={selected} onChange={(e) => open(e.target.value)}>
+          <select disabled={busy} value={selected} onChange={(e) => open(e.target.value)}>
             <option value="">Add a server</option>
             {data.servers.map((server, i) => (
               <option key={i} value={server.id}>
@@ -67,7 +69,7 @@ export function McpView({ refresh }: Props) {
             ))}
           </select>
         </label>
-        <Button className="secondary" onClick={() => open('')}>
+        <Button className="secondary" disabled={busy} onClick={() => open('')}>
           <Plus />
           New server
         </Button>
@@ -97,6 +99,8 @@ export function McpView({ refresh }: Props) {
       ) : (
         <Editor
           key={revision}
+          busy={busy}
+          lock={lock}
           current={current}
           inventory={data}
           reload={reload}
@@ -108,11 +112,15 @@ export function McpView({ refresh }: Props) {
 }
 
 function Editor({
+  busy,
+  lock,
   current,
   inventory,
   reload,
   cancel,
 }: {
+  busy: boolean
+  lock: (value: boolean) => void
   current?: Server
   inventory: Inventory
   reload: (id: string) => Promise<void>
@@ -123,7 +131,7 @@ function Editor({
   const [harnesses, target] = useState(current?.harnesses ?? inventory.enabled)
   const [checked, check] = useState<{ key: string; row: Server }>()
   const [message, notify] = useState('')
-  const [busy, lock] = useState(false)
+  const [filled, markFilled] = useState<number[]>([])
   const form = useRef<HTMLFormElement>(null)
   const { transport, auth, bindings, url, command, args = [] } = fields
   const http = transport === 'http'
@@ -138,11 +146,37 @@ function Editor({
       bindings.findIndex((b) => b.key.toLowerCase() === key.toLowerCase()) === i &&
       /^(secret:\/\/[a-z0-9_-]{1,64}\/[a-z0-9_-]{1,64}|env:\/\/[a-z_][a-z0-9_]*)$/i.test(uri),
   )
+  const replacing = filled.map((i) => bindings[i].uri)
+  const duplicate = new Set(replacing).size !== replacing.length
   const valid =
-    identifier.test(id) && !conflict && validEndpoint && validBindings && harnesses.length > 0
-  const payload = { id, ...fields, harnesses }
+    !duplicate &&
+    identifier.test(id) &&
+    !conflict &&
+    validEndpoint &&
+    validBindings &&
+    harnesses.length > 0
+  const baseline = current?.connection
+  const switched = baseline?.transport !== fields.transport
+  const changes = Object.fromEntries(
+    Object.entries(fields).filter(
+      ([field, value]) =>
+        switched || JSON.stringify(value) !== JSON.stringify(baseline?.[field as keyof Connection]),
+    ),
+  )
+  const targetsChanged =
+    !current ||
+    harnesses.length !== current.harnesses.length ||
+    harnesses.some((h) => !current.harnesses.includes(h))
+  // Preview and commit both use the revision loaded when the draft opened.
+  // Never refresh the precondition from an intervening preview.
+  const payload = {
+    id,
+    ...(current && { revision: current.revision }),
+    ...changes,
+    ...(targetsChanged && { harnesses }),
+  }
   const method = current ? 'PUT' : 'POST'
-  const key = JSON.stringify(payload)
+  const key = JSON.stringify({ id, ...fields, harnesses })
   const effective =
     checked?.key === key
       ? checked.row
@@ -158,13 +192,27 @@ function Editor({
         : h === 'antigravity' && http && bindings.length
           ? skip
           : (effective?.effective.find((e) => e.id === h)?.state ?? 'selected')
+  const usable = !!current || ids.some((h) => ['selected', 'active'].includes(status(h)))
+  function addBinding() {
+    const base = http ? 'Authorization' : 'API_KEY'
+    let key = base
+    let index = 2
+    while (
+      bindings.some(
+        (b) => b.key.toLowerCase() === key.toLowerCase() || b.uri === 'secret://' + id + '/' + key,
+      )
+    )
+      key = base + '_' + index++
+    edit({ ...fields, bindings: [...bindings, { key, uri: 'secret://' + id + '/' + key }] })
+  }
   async function preview() {
     const result = await api<Inventory>('mcp?preview', method, payload)
     const row = result.servers.find((s) => s.id === id)
     if (!row) throw new Error()
     check({ key, row })
+    return !!current || row.effective.some((e) => e.state === 'active')
   }
-  async function action(fn: () => Promise<void>) {
+  async function action(fn: () => Promise<unknown>) {
     lock(true)
     notify('')
     try {
@@ -176,6 +224,7 @@ function Editor({
     }
   }
   function bind(i: number, next: Binding) {
+    if (next.uri.startsWith('env://')) markFilled((old) => old.filter((index) => index !== i))
     edit({ ...fields, bindings: bindings.map((b, j) => (i === j ? next : b)) })
   }
   function clear(collect = false) {
@@ -185,27 +234,33 @@ function Editor({
       if (collect && input.value) values.set(Number(input.dataset.index), input.value)
       input.value = ''
     }
+    markFilled([])
     return values
   }
   return (
     <form
       className="editor"
+      inert={busy}
       ref={form}
       onSubmit={(e) => {
         e.preventDefault()
         const values = clear(true)
-        if (!valid || busy) return
+        if (!valid || !usable || busy) return
         void action(async () => {
           try {
-            await preview()
-            for (const [i, value] of values) {
-              const [server, key] = bindings[i].uri.slice(9).split('/')
-              await api('secrets', 'POST', { id: server, key, value })
-            }
-            await api('mcp', method, payload)
+            if (!(await preview())) return
+            if (values.size) {
+              const replacements = Array.from(values, ([i, value]) => ({
+                key: bindings[i].key,
+                value,
+              }))
+              await api('secrets?stage', 'POST', {
+                editor: payload,
+                create: !current,
+                replacements,
+              })
+            } else await api('mcp', method, payload)
             await reload(id)
-          } catch (e) {
-            notify(failure(e) + (values.size ? ' Check saved credentials before retrying.' : ''))
           } finally {
             values.clear()
           }
@@ -252,7 +307,10 @@ function Editor({
                 type="button"
                 aria-pressed={http}
                 onClick={() => {
-                  if (!http) edit(blank)
+                  if (!http) {
+                    clear()
+                    edit(blank)
+                  }
                 }}
               >
                 <Globe />
@@ -262,8 +320,10 @@ function Editor({
                 type="button"
                 aria-pressed={!http}
                 onClick={() => {
-                  if (http)
+                  if (http) {
+                    clear()
                     edit({ transport: 'stdio', command: '', args: [], auth: null, bindings: [] })
+                  }
                 }}
               >
                 <SquareTerminal />
@@ -333,18 +393,7 @@ function Editor({
                 type="button"
                 className="text-action"
                 disabled={!identifier.test(id)}
-                onClick={() =>
-                  edit({
-                    ...fields,
-                    bindings: [
-                      ...bindings,
-                      {
-                        key: http ? 'Authorization' : 'API_KEY',
-                        uri: 'secret://' + id + '/' + (http ? 'Authorization' : 'API_KEY'),
-                      },
-                    ],
-                  })
-                }
+                onClick={addBinding}
               >
                 <Plus />
                 Add binding
@@ -404,6 +453,14 @@ function Editor({
                           <Input
                             type="password"
                             data-index={i}
+                            onInput={(e) => {
+                              const present = !!e.currentTarget.value
+                              markFilled((old) =>
+                                present
+                                  ? [...old.filter((x) => x !== i), i]
+                                  : old.filter((x) => x !== i),
+                              )
+                            }}
                             autoComplete="new-password"
                             placeholder="Leave blank to keep"
                           />
@@ -455,13 +512,20 @@ function Editor({
                   </fieldset>
                 )
               })}
+              {duplicate && (
+                <p role="alert">
+                  Use distinct secret keys for replacement values. Leave values blank to reuse a
+                  reference.
+                </p>
+              )}
               {!validBindings && (
                 <p role="alert">Check the key format and use a unique name for each binding.</p>
               )}
               <p>
                 Local secrets are write-only in secrets.json. Environment variables must be
                 available to the harness.{' '}
-                {bindings.length > 0 && 'New values are stored before saving the server.'}
+                {bindings.length > 0 &&
+                  'New values get fresh references. Live credentials stay unchanged until sync.'}
               </p>
             </>
           )}
@@ -493,6 +557,11 @@ function Editor({
             ))}
           </div>
           <div role="status">
+            {!usable && (
+              <p className="warning">
+                Choose at least one enabled target that can run this server.
+              </p>
+            )}
             {status('antigravity') === skip && (
               <p className="warning">
                 Antigravity v0.1 has no dynamic headers helper. This server will be skipped to keep
@@ -538,7 +607,7 @@ function Editor({
               if (confirm('Remove this definition from mcp.toml?'))
                 void action(async () => {
                   clear()
-                  await api('mcp', 'DELETE', { id })
+                  await api('mcp', 'DELETE', { id, revision: current.revision })
                   await reload('')
                 })
             }}
@@ -557,7 +626,7 @@ function Editor({
         >
           Cancel
         </Button>
-        <Button className="primary" type="submit" disabled={!valid || busy}>
+        <Button className="primary" type="submit" disabled={!valid || !usable || busy}>
           {current ? 'Save changes' : 'Add server'}
         </Button>
       </div>

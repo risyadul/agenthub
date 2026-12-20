@@ -455,6 +455,96 @@ mod tests {
     }
 
     #[cfg(windows)]
+    mod dangling_junctions {
+        use crate::{
+            adopt::skills::Skills,
+            config::{Config, Kind},
+            skills::canonical_direct,
+            state::HarnessId,
+            Error, HostEnv, HostPaths,
+        };
+        use std::{
+            fs,
+            io::ErrorKind,
+            path::{Component, Path, PathBuf, Prefix},
+        };
+
+        fn dangling(root: &Path, name: &str) -> PathBuf {
+            let target = root.join(name);
+            let dir = root.join(".claude").join("skills");
+            let link = dir.join(name);
+            fs::create_dir_all(dir).unwrap();
+            fs::create_dir(&target).unwrap();
+            junction::create(&target, &link).unwrap();
+            fs::remove_dir(&target).unwrap();
+
+            // Exercise the short DOS spelling returned by read_link, even
+            // though discovery stores a verbatim path for the missing leaf.
+            let raw = fs::read_link(&link).unwrap();
+            assert!(raw.is_absolute());
+            assert!(matches!(raw.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))));
+            let canonical = canonical_direct(&raw).unwrap();
+            assert!(matches!(canonical.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_))));
+            assert_eq!(canonical.as_os_str(), target.as_os_str());
+            assert!(crate::paths::same_root(&raw, &canonical));
+            link
+        }
+
+        fn scan(paths: &HostPaths) -> Skills {
+            let mut hub = Config::parse(Kind::Hub, "schema_version = 1").unwrap();
+            Skills::plan(paths, &mut hub, &[HarnessId::Claude].into()).unwrap()
+        }
+
+        #[test]
+        fn cleanup_removes_only_the_selected_junction() {
+            let home = crate::private_tempdir();
+            let root = fs::canonicalize(home.path()).unwrap();
+            let paths = HostPaths::resolve(&HostEnv::isolated(&root)).unwrap();
+            let one = dangling(&root, "one");
+            let two = dangling(&root, "two");
+            let remaining = fs::read_link(&two).unwrap();
+            let mut plan = scan(&paths);
+            assert_eq!(
+                plan.dangling,
+                [("claude", "one".into()), ("claude", "two".into())].into()
+            );
+            plan.cleanup(&paths, &[("claude".into(), "one".into())])
+                .unwrap();
+            assert_eq!(
+                fs::symlink_metadata(one).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(fs::read_link(two).unwrap(), remaining);
+            for name in ["one", "two"] {
+                assert_eq!(
+                    fs::symlink_metadata(root.join(name)).unwrap_err().kind(),
+                    ErrorKind::NotFound
+                );
+            }
+            assert_eq!(scan(&paths).dangling, [("claude", "two".into())].into());
+        }
+
+        #[test]
+        fn cleanup_refuses_a_repaired_junction() {
+            let home = crate::private_tempdir();
+            let root = fs::canonicalize(home.path()).unwrap();
+            let paths = HostPaths::resolve(&HostEnv::isolated(&root)).unwrap();
+            let link = dangling(&root, "one");
+            let mut plan = scan(&paths);
+            assert_eq!(plan.dangling, [("claude", "one".into())].into());
+            fs::create_dir(root.join("one")).unwrap();
+            assert!(matches!(
+                plan.cleanup(&paths, &[("claude".into(), "one".into())]),
+                Err(Error::SkillConflict)
+            ));
+            assert!(junction::exists(&link).unwrap());
+            assert_eq!(fs::canonicalize(link).unwrap(), root.join("one"));
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn ntfs_junction_remove_directory_w_keeps_source() {
         roundtrip(Some(Tier::Junction))

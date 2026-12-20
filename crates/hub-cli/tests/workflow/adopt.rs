@@ -312,3 +312,77 @@ fn adopt_byte_drift_in_assets_or_line_endings_blocks_merge() {
 
 #[path = "adopt_r1.rs"]
 mod round_one;
+
+// The link payload and canonical path can spell the same directory
+// differently. Require the exact canonical spelling on disk, not just
+// Path equality, which ignores interior "." components on Unix.
+#[test]
+fn adopt_external_link_uses_canonical_source_through_rollback() {
+    use hub_core::{
+        config::{Config, Kind},
+        skills::linker::{Link, Tier},
+        state::{HarnessId, Ledger},
+    };
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    let hub = f.paths.config_dir().join("hub.toml");
+    write(
+        hub.clone(),
+        "schema_version=1\nenabled_harnesses=['claude']\n",
+    );
+    let root = fs::canonicalize(f.home.path()).unwrap();
+    let source = root.join("kit/skills/demo");
+    write(source.join("SKILL.md"), "external body");
+    let source = fs::canonicalize(source).unwrap();
+    let dest = root.join(".claude/skills/demo");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    // Windows read_link normally returns the DOS spelling of a junction.
+    // On Unix exercise the same ingestion boundary with an interior dot.
+    #[cfg(windows)]
+    let tier = Tier::Junction;
+    #[cfg(unix)]
+    let tier = Tier::Symlink;
+    Link {
+        source: root.join("kit/./skills/demo"),
+        tier: tier.clone(),
+    }
+    .install(&dest)
+    .unwrap();
+    assert_eq!(fs::canonicalize(&dest).unwrap(), source);
+    let check_claim = || {
+        let ledger: Ledger =
+            serde_json::from_slice(&fs::read(f.paths.data_dir().join("state.json")).unwrap())
+                .unwrap();
+        let link = &ledger.skills.links[&HarnessId::Claude]["demo"];
+        assert_eq!(link.tier, tier);
+        assert_eq!(link.source.as_os_str(), source.as_os_str());
+        link.verify(&dest).unwrap();
+    };
+    f.run(&["adopt", "--dry-run"], 0);
+    f.run(&["adopt"], 0);
+    check_claim();
+    let adopted = fs::read_to_string(&hub).unwrap();
+    let mut config = Config::parse(Kind::Hub, &adopted).unwrap();
+    assert_eq!(
+        config.document()["skills"]["external_sources"][0]["path"].as_str(),
+        source.parent().unwrap().to_str()
+    );
+    f.run(&["status"], 0);
+    f.run(&["sync", "--dry-run"], 0);
+    config
+        .edit(|doc| {
+            doc["skills"]["overrides"]["demo"]["harnesses"]
+                .as_array_mut()
+                .unwrap()
+                .clear()
+        })
+        .unwrap();
+    write(hub.clone(), &config.document().to_string());
+    f.run(&["sync"], 0);
+    assert!(fs::symlink_metadata(&dest).is_err());
+    f.run(&["rollback"], 0);
+    check_claim();
+    write(hub, &adopted);
+    f.run(&["status"], 0);
+    assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), b"external body");
+}

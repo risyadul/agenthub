@@ -56,6 +56,11 @@ pub(crate) struct Tab {
 #[serde(deny_unknown_fields)]
 pub struct Adoption {
     pub confirmed: bool,
+    pub preview_id: String,
+    pub servers: std::collections::BTreeSet<String>,
+    pub skills: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    pub review: hub_core::adopt::Review,
     #[serde(default)]
     pub choices: std::collections::BTreeMap<String, String>,
     #[serde(default)]

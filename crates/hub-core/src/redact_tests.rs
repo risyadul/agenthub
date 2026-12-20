@@ -325,3 +325,77 @@ fn adopt_r1_block_001_single_dash_values() {
         assert!(!safe_inline(flag, true));
     }
 }
+
+#[test]
+fn r1_block_004_long_option_separator_needs_a_value() {
+    for arg in ["--abc2_defghijkl_mnopqs=", "--abc2_defghijkl_mnopqs=="] {
+        assert!(!super::safe_inline(arg, true));
+        assert!(text(arg) != arg);
+    }
+    let assigned = "--abc2_defghijkl_mnopqs=4096";
+    assert!(super::safe_inline(assigned, true));
+    assert_eq!(text(assigned), assigned);
+}
+
+#[test]
+fn r2_block_004_assignment_values_are_checked_independently() {
+    for arg in [
+        "--abc2_defghijkl_mnopqs=",
+        "--abc2_defghijkl_mnopqs==",
+        "--diagnostic_output_directory=abcd_EFGH_12345678901234",
+        "--diagnostic_output_directory=-pfixture",
+        "--diagnostic_threshold_offset=--token",
+    ] {
+        assert!(!safe_inline(arg, true));
+        assert!(text(arg) != arg);
+        assert!(!json(&json!({"args":[arg]})).to_string().contains(arg));
+    }
+    for arg in [
+        "--max_old_space_size=4096",
+        "--diagnostic_output_directory=/tmp",
+        "--diagnostic_threshold_offset=-1",
+    ] {
+        assert!(safe_inline(arg, true));
+        assert_eq!(text(arg), arg);
+        assert_eq!(json(&json!({"args":[arg]})), json!({"args":[arg]}));
+    }
+}
+
+fn check_assigned_credentials(option: &str) {
+    for value in [
+        "-pfixture",
+        "-ufixture",
+        "-Hfixture",
+        "PWD=fixture",
+        "--arg=-pfixture",
+    ] {
+        let arg = format!("{option}={value}");
+        assert_hidden_everywhere(&arg, "fixture");
+        assert!(!safe_inline(&arg, true));
+    }
+    for value in ["/tmp", "-1"] {
+        let arg = format!("{option}={value}");
+        assert!(safe_inline(&arg, true));
+        assert_eq!(text(&arg), arg);
+    }
+}
+
+#[test]
+fn r3_block_004_one_word_assignment() {
+    check_assigned_credentials("--arg");
+}
+
+#[test]
+fn r3_block_004_two_component_assignment() {
+    check_assigned_credentials("--extra-arg");
+    check_assigned_credentials("--Extra_Arg2");
+}
+
+#[test]
+fn r3_block_004_checks_both_sides_for_opaque_tokens() {
+    let opaque = "abcd_EFGH_12345678901234";
+    for arg in [format!("--{opaque}=/tmp"), format!("--arg={opaque}")] {
+        assert!(!safe_inline(&arg, true));
+        assert_hidden_everywhere(&arg, opaque);
+    }
+}

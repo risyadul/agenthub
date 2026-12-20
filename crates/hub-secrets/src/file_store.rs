@@ -96,6 +96,40 @@ impl<'a> FileSecretStore<'a> {
         })
     }
 
+    /// Insert a complete draft or nothing, including on CAS retries. This
+    /// operation intentionally has no overwrite mode for existing live keys.
+    pub fn create_many(&mut self, values: &BTreeMap<String, SecretValue>) -> Result<(), Error> {
+        self.update(|map| {
+            for (key, value) in values {
+                uri::validate(key)?;
+                if map.contains_key(key) {
+                    return Err(Error::InvalidCollision);
+                }
+                map.insert(key.clone(), SecretValue::new(value.expose())?);
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove only untouched values installed by this caller. Check the
+    /// current config again on every retry, while still holding process.lock.
+    pub fn discard_draft(
+        &mut self,
+        values: &BTreeMap<String, SecretValue>,
+        mut referenced: impl FnMut() -> Result<std::collections::BTreeSet<String>, Error>,
+    ) -> Result<(), Error> {
+        self.update(|map| {
+            let keep = referenced()?;
+            for (key, value) in values {
+                if !keep.contains(key) && map.get(key).is_some_and(|v| v.expose() == value.expose())
+                {
+                    map.remove(key);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_many(&mut self, values: &BTreeMap<String, SecretValue>) -> Result<(), Error> {
         self.update(|map| {
             for (key, value) in values {
