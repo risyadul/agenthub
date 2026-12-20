@@ -22,6 +22,11 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     }
     let mut store = super::open_store(paths, !dry)?;
     let mut plans = Session::plans(paths, &store, &choices)?;
+    for (session, _) in &plans {
+        for notice in &session.notices {
+            eprintln!("{notice}");
+        }
+    }
     if !dry {
         // The store holds the process lock. Revalidate all paths before
         // sweeping any of them. A first sync can have no Codex home yet.

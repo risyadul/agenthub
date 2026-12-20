@@ -9,6 +9,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
     for (session, plan) in Session::plans(paths, &store, &Default::default())? {
         let name = match session.adapter.id() {
             hub_adapters::HarnessId::Claude => "Claude Code",
+            hub_adapters::HarnessId::Antigravity => "Antigravity",
             _ => session.adapter.binary(),
         };
         let names = planner::DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
@@ -31,6 +32,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         };
         if as_json {
             reports.push(json!({
+                "notices":session.notices,
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
                 "drift":drift,"collisions":collisions,
@@ -39,6 +41,9 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
                 "unsafe_for_backup":plan.unsafe_for_backup(),
             }));
         } else {
+            for notice in &session.notices {
+                println!("{notice}");
+            }
             println!(
                 "{name} — {}",
                 if clean { "clean" } else { "pending changes" }

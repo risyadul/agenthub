@@ -262,9 +262,13 @@ pub(crate) fn redacted_entry(entry: &Value) -> Value {
                     }
                 }
             }
-            "command" | "url" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
+            "command" | "url" | "serverUrl" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
             "type" if matches!(value.as_str(), Some("stdio" | "http" | "sse")) => (),
-            "timeout" | "startup_timeout_sec" | "tool_timeout_sec" if value.is_number() => (),
+            "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec"
+                if value.is_number() =>
+            {
+                ()
+            }
             "auth" if value.as_str() == Some("oauth") => (),
             "enabled" | "disabled" if value.is_boolean() => (),
             _ => *value = redact::MASK.into(),
@@ -280,13 +284,15 @@ pub fn safe_entry(entry: &Value) -> bool {
         return false;
     };
     obj.iter().all(|(k, v)| match k.as_str() {
-        "command" | "url" | "cwd" => v.as_str().is_some_and(|s| redact::safe_inline(s, false)),
+        "command" | "url" | "serverUrl" | "cwd" => {
+            v.as_str().is_some_and(|s| redact::safe_inline(s, false))
+        }
         "type" => matches!(v.as_str(), Some("stdio" | "http" | "sse")),
         "args" => v.as_array().is_some_and(|args| {
             args.iter()
                 .all(|arg| arg.as_str().is_some_and(|s| redact::safe_inline(s, true)))
         }),
-        "timeout" | "startup_timeout_sec" | "tool_timeout_sec" => v.is_number(),
+        "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec" => v.is_number(),
         "auth" => v.as_str() == Some("oauth"),
         "enabled" | "disabled" => v.is_boolean(),
         "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),

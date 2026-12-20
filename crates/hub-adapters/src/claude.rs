@@ -1,13 +1,11 @@
+use crate::json;
 use crate::{AdapterCapabilities, HarnessAdapter, HarnessId, ReloadRequirement, Server};
 use hub_core::{
-    planner,
     state::{Entries, FilePatch},
     Error, HostPaths,
 };
-use serde::Serialize;
-use serde_json::{json, ser::PrettyFormatter, Serializer, Value};
+use serde_json::{json, Value};
 use std::path::PathBuf;
-use toml_edit::Item;
 
 pub struct ClaudeAdapter;
 
@@ -38,19 +36,6 @@ fn document(raw: Option<&[u8]>) -> Result<Value, Error> {
     Ok(root)
 }
 
-fn indent(bytes: &[u8]) -> &[u8] {
-    for line in bytes.split(|b| *b == b'\n') {
-        let n = line
-            .iter()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        if n > 0 && line.get(n) == Some(&b'"') {
-            return &line[..n];
-        }
-    }
-    b"  "
-}
-
 impl HarnessAdapter for ClaudeAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Claude
@@ -69,88 +54,17 @@ impl HarnessAdapter for ClaudeAdapter {
         paths.harness_destination(&paths.home()?.join(".claude.json"))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
-        let mut root = document(raw)?;
-        match root.get_mut("mcpServers") {
-            None => Ok(Entries::new()),
-            Some(v) => serde_json::from_value(v.take()).map_err(|_| Error::UnsupportedTargetShape),
-        }
+        json::entries(document(raw)?)
     }
 
     fn render_entry(&self, server: &Server<'_>) -> Result<Value, Error> {
-        let transport = |table: &dyn toml_edit::TableLike| {
-            table
-                .get("transport")
-                .or_else(|| table.get("type"))
-                .and_then(Item::as_str)
-                .map(|s| s != "stdio")
-        };
-        let http = server
-            .overrides
-            .and_then(transport)
-            .or_else(|| transport(server.base))
-            .unwrap_or_else(|| server.get("url").is_some());
-        let required = |key| {
-            server
-                .get(key)
-                .and_then(Item::as_str)
-                .filter(|v| !v.trim().is_empty())
-                .ok_or(Error::InvalidServer)
-        };
-        let mut value = if http {
-            // Native OAuth uses the URL alone. Never synthesize auth headers.
-            let url = required("url")?;
-            if !url.starts_with("https://") && !url.starts_with("http://") {
-                return Err(Error::InvalidServer);
-            }
-            json!({"type":"http","url":url})
+        let mut value = if server.is_http() {
+            json!({"type":"http","url":server.http_url()?})
         } else {
-            let mut entry = json!({"command":required("command")?});
-            if let Some(args) = server
-                .get("args")
-                .and_then(Item::as_array)
-                .filter(|a| !a.is_empty())
-            {
-                entry["args"] = json!(args.iter().map(|v| v.as_str()).collect::<Vec<_>>());
-            }
-            if let Some(cwd) = server
-                .get("cwd")
-                .and_then(Item::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                entry["cwd"] = cwd.into();
-            }
-            entry
+            json::stdio(server)?
         };
-        for field in [
-            "env",
-            "headers",
-            "http_headers",
-            "secret_env",
-            "secret_headers",
-        ] {
-            if let Some(map) = server
-                .get(field)
-                .and_then(Item::as_table_like)
-                .filter(|t| !t.is_empty())
-            {
-                // Keep unsafe desired values only for the redacted preview.
-                // The planner and journal both refuse to commit them.
-                value[field] = Value::Object(
-                    map.iter()
-                        .map(|(k, v)| (k.into(), json!(v.as_str())))
-                        .collect(),
-                );
-            }
-        }
-        if let Some(seconds) = [
-            "timeout_sec",
-            "timeout_seconds",
-            "startup_timeout_sec",
-            "timeout",
-        ]
-        .iter()
-        .find_map(|key| server.get(key))
-        {
+        json::add_maps(&mut value, server);
+        if let Some(seconds) = server.timeout_seconds() {
             let ms = seconds
                 .as_integer()
                 .filter(|n| *n > 0)
@@ -162,36 +76,9 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn render_patch(&self, raw: Option<&[u8]>, patch: &FilePatch) -> Result<Vec<u8>, Error> {
-        let mut root = document(raw)?;
-        let after = planner::patched(self.read_entries(raw)?, patch, &[])?;
-        let servers = root
-            .as_object_mut()
-            .unwrap()
-            .entry("mcpServers")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .unwrap();
-        for key in patch.edits.keys() {
-            match after.get(key) {
-                Some(entry) => {
-                    servers.insert(key.clone(), entry.clone());
-                }
-                None => {
-                    servers.shift_remove(key);
-                }
-            }
-        }
-        let mut bytes = vec![];
-        let formatter = PrettyFormatter::with_indent(indent(raw.unwrap_or_default()));
-        root.serialize(&mut Serializer::with_formatter(&mut bytes, formatter))
-            .map_err(|_| Error::UnsupportedTargetShape)?;
-        if raw.is_none_or(|s| s.ends_with(b"\n")) {
-            bytes.push(b'\n');
-        }
-        // Removing a key can promote a reserved numeric marker to first
-        // position. Never install a document the adapter cannot reopen.
-        self.validate_target_shape(&bytes)?;
-        Ok(bytes)
+        let output = json::render_patch(document(raw)?, raw, patch, &[])?;
+        self.validate_target_shape(&output)?;
+        Ok(output)
     }
 }
 

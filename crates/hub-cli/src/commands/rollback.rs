@@ -51,6 +51,9 @@ pub fn run(
         }
     }
     let session = Session::open(paths, &store, super::adapter_for(file.harness)?)?;
+    for notice in &session.notices {
+        eprintln!("{notice}");
+    }
     let plan = session
         .adapter
         .target(session.path.clone(), &session.entries, &session.ownership)

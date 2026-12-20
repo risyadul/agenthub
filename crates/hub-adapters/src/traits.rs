@@ -23,6 +23,16 @@ pub struct AdapterCapabilities {
     pub reload_requirement: ReloadRequirement,
 }
 
+impl AdapterCapabilities {
+    pub fn minimum_version(&self, entries: &Entries) -> Option<Version> {
+        self.min_versions
+            .iter()
+            .filter(|(field, _)| entries.values().any(|v| v.get(*field).is_some()))
+            .map(|(_, version)| *version)
+            .max()
+    }
+}
+
 pub trait VersionProbe {
     fn probe(&self, binary: &Path) -> Result<Version, Error>;
 }
@@ -86,6 +96,42 @@ impl Server<'_> {
             .and_then(|t| t.get(key))
             .or_else(|| self.base.get(key))
     }
+    pub fn is_http(&self) -> bool {
+        let transport = |table: &dyn toml_edit::TableLike| {
+            table
+                .get("transport")
+                .or_else(|| table.get("type"))
+                .and_then(Item::as_str)
+                .map(|s| s != "stdio")
+        };
+        self.overrides
+            .and_then(transport)
+            .or_else(|| transport(self.base))
+            .unwrap_or_else(|| self.get("url").is_some())
+    }
+    pub fn required(&self, key: &str) -> Result<&str, Error> {
+        self.get(key)
+            .and_then(Item::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(Error::InvalidServer)
+    }
+    pub fn http_url(&self) -> Result<&str, Error> {
+        let url = self.required("url")?;
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(Error::InvalidServer);
+        }
+        Ok(url)
+    }
+    pub fn timeout_seconds(&self) -> Option<&Item> {
+        [
+            "timeout_sec",
+            "timeout_seconds",
+            "startup_timeout_sec",
+            "timeout",
+        ]
+        .iter()
+        .find_map(|key| self.get(key))
+    }
 }
 
 /// Only profile names and server keys leave the parsed document. None
@@ -112,6 +158,13 @@ pub trait HarnessAdapter {
         Ok((self.read_entries(raw)?, ProfileKeys::new()))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error>;
+    fn read_with_notices(
+        &self,
+        raw: Option<&[u8]>,
+        _notices: &mut Vec<String>,
+    ) -> Result<Entries, Error> {
+        self.read_entries(raw)
+    }
     fn validate_target_shape(&self, raw: &[u8]) -> Result<(), Error> {
         self.read_entries(Some(raw)).map(drop)
     }
@@ -141,15 +194,26 @@ pub trait HarnessAdapter {
             .transpose()
     }
     fn check_version(&self, version: DetectedVersion, entries: &Entries) -> Result<(), Error> {
-        for &(field, minimum) in self.capabilities().min_versions {
-            if version.version < minimum && entries.values().any(|entry| entry.get(field).is_some())
-            {
-                return Err(Error::UnsupportedVersion);
-            }
+        if self
+            .capabilities()
+            .minimum_version(entries)
+            .is_some_and(|min| version.version < min)
+        {
+            return Err(Error::UnsupportedVersion);
         }
         Ok(())
     }
     fn desired(&self, config: &Config) -> Result<Entries, Error> {
+        self.desired_with_notices(config, &mut Vec::new())
+    }
+    fn skip_reason(&self, _server: &Server<'_>) -> Option<&'static str> {
+        None
+    }
+    fn desired_with_notices(
+        &self,
+        config: &Config,
+        notices: &mut Vec<String>,
+    ) -> Result<Entries, Error> {
         let doc = config.document();
         let mut entries = Entries::new();
         let harness = self.id().name();
@@ -165,6 +229,10 @@ pub trait HarnessAdapter {
                     .and_then(Item::as_table_like);
                 let server = Server { base, overrides };
                 if server.get("enabled").and_then(Item::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(reason) = self.skip_reason(&server) {
+                    notices.push(format!("{} {reason}", hub_core::redact::text(name)));
                     continue;
                 }
                 entries.insert(name.into(), self.render_entry(&server)?);

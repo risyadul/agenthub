@@ -1,0 +1,16 @@
+{
+    // Keep the original ordering on disk.
+    "mcpServers": {
+        "sentry": {
+            "serverUrl": "https://sentry.example.invalid/a//b",
+            "disabled": false
+        },
+        /* legacy block
+           with a "quote" */
+        "github": {
+            "command": "github",
+            "args": ["\"//quoted\"", "/* literal */", "\\"],
+            "tools": {"search": {"eager": true}}
+        }
+    }
+}

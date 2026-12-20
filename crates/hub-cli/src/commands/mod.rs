@@ -4,8 +4,8 @@ pub mod status;
 pub mod sync;
 
 use hub_adapters::{
-    ClaudeAdapter, CodexAdapter, CommandProbe, HarnessAdapter, HarnessId, ReloadRequirement,
-    VersionCache,
+    AntigravityAdapter, ClaudeAdapter, CodexAdapter, CommandProbe, HarnessAdapter, HarnessId,
+    ReloadRequirement, VersionCache,
 };
 use hub_core::{
     config::{Config, Kind},
@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
 };
 
-const ADAPTERS: &[&dyn HarnessAdapter] = &[&ClaudeAdapter, &CodexAdapter];
+const ADAPTERS: &[&dyn HarnessAdapter] = &[&ClaudeAdapter, &CodexAdapter, &AntigravityAdapter];
 
 fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
     ADAPTERS
@@ -64,6 +64,7 @@ struct Session<'a> {
     paths: &'a HostPaths,
     adapter: &'static dyn HarnessAdapter,
     path: PathBuf,
+    notices: Vec<String>,
     raw: Option<Vec<u8>>,
     entries: Entries,
     profiles: hub_adapters::ProfileKeys,
@@ -104,11 +105,11 @@ impl<'a> Session<'a> {
             .collect::<Vec<_>>();
         let multiple = adapters.len() > 1;
         for &adapter in adapters {
-            let session = Self::open(paths, store, adapter)?;
+            let mut session = Self::open(paths, store, adapter)?;
             if !targets.insert(session.path.clone()) {
                 return Err(Error::InvalidDestination);
             }
-            let desired = adapter.desired(&config)?;
+            let desired = adapter.desired_with_notices(&config, &mut session.notices)?;
             // Resolve persisted aliases and exclusions before assigning an
             // unqualified CLI choice. An already resolved target cannot
             // claim a later collision in another harness.
@@ -164,7 +165,15 @@ impl<'a> Session<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let (entries, profiles) = adapter.read_snapshot(raw.as_deref())?;
+        let mut notices = Vec::new();
+        let (entries, profiles) = if adapter.id() == HarnessId::Antigravity {
+            (
+                adapter.read_with_notices(raw.as_deref(), &mut notices)?,
+                Default::default(),
+            )
+        } else {
+            adapter.read_snapshot(raw.as_deref())?
+        };
         let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
         Ok(Self {
             paths,
@@ -172,6 +181,7 @@ impl<'a> Session<'a> {
             path,
             raw,
             profiles,
+            notices,
             entries,
             ownership,
         })
@@ -203,7 +213,7 @@ impl<'a> Session<'a> {
                     if version.version < minimum && entries.values().any(|v| v.get(field).is_some())
                     {
                         let (a, b, c) = minimum;
-                        eprintln!("warning: {name} version {major}.{minor}.{patch} is too old for {field} (requires {a}.{b}.{c} or later).");
+                        eprintln!("warning: {name} version {major}.{minor}.{patch} is too old for {field} (requires {name} {a}.{b}.{c} or later).");
                     }
                 }
                 return Err(error);
@@ -240,7 +250,7 @@ impl<'a> Session<'a> {
                     println!("Restart Needed. Restart Codex CLI / Desktop session.")
                 }
                 ReloadRequirement::RestartPanel => {
-                    println!("Restart Needed. Click Restart in /mcp.")
+                    println!("Antigravity — Restart Needed. Click Restart in the /mcp panel.")
                 }
             }
         }
