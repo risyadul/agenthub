@@ -105,7 +105,7 @@ pub struct HostPaths {
     data_source: PathBuf,
     config: PathBuf,
     data: PathBuf,
-    codex: PathBuf,
+    codex: Option<PathBuf>,
 }
 
 impl HostPaths {
@@ -122,30 +122,37 @@ impl HostPaths {
     }
 
     fn build(env: &HostEnv, explicit: Option<&Path>) -> Result<Self, Error> {
-        let home = match env.platform {
-            Platform::Windows => {
-                absolute(&env.home).ok_or(Error::MissingDirectory("USERPROFILE"))?
-            }
-            _ => env.required(&env.home, Folder::UnixHome, "HOME")?,
-        };
-        let config_source = match env.platform {
-            Platform::Linux => absolute(&env.xdg_config)
-                .unwrap_or_else(|| home.join(".config"))
-                .join("agenthub"),
-            Platform::Mac => home.join(".config/agenthub"),
-            Platform::Windows => env
+        let (config_source, data_source, home) = if matches!(env.platform, Platform::Windows) {
+            let config = env
                 .required(&env.roaming, Folder::Roaming, "APPDATA")?
-                .join("agenthub/config"),
-        };
-        let data_source = match (explicit, env.platform) {
-            (Some(path), _) => path.to_owned(),
-            (_, Platform::Linux) => absolute(&env.xdg_data)
-                .unwrap_or_else(|| home.join(".local/share"))
-                .join("agenthub"),
-            (_, Platform::Mac) => home.join("Library/Application Support/agenthub"),
-            (_, Platform::Windows) => env
-                .required(&env.local, Folder::Local, "LOCALAPPDATA")?
-                .join("agenthub"),
+                .join("agenthub/config");
+            let data = match explicit {
+                Some(path) => path.to_owned(),
+                None => env
+                    .required(&env.local, Folder::Local, "LOCALAPPDATA")?
+                    .join("agenthub"),
+            };
+            (config, data, absolute(&env.home))
+        } else {
+            let home = env.required(&env.home, Folder::UnixHome, "HOME")?;
+            let (config, data) = if matches!(env.platform, Platform::Linux) {
+                (
+                    absolute(&env.xdg_config).unwrap_or_else(|| home.join(".config")),
+                    absolute(&env.xdg_data).unwrap_or_else(|| home.join(".local/share")),
+                )
+            } else {
+                (
+                    home.join(".config"),
+                    home.join("Library/Application Support"),
+                )
+            };
+            (
+                config.join("agenthub"),
+                explicit
+                    .map(Path::to_owned)
+                    .unwrap_or_else(|| data.join("agenthub")),
+                Some(home),
+            )
         };
         let (config, data) = checked_roots(&config_source, &data_source)?;
         if data.parent().is_none() || (data.try_exists()? && !data.is_dir()) {
@@ -156,7 +163,7 @@ impl HostPaths {
             data_source,
             config,
             data,
-            codex: absolute(&env.codex).unwrap_or_else(|| home.join(".codex")),
+            codex: absolute(&env.codex).or_else(|| home.map(|h| h.join(".codex"))),
         })
     }
 
@@ -166,8 +173,10 @@ impl HostPaths {
     pub fn data_dir(&self) -> &Path {
         &self.data
     }
-    pub fn codex_home(&self) -> &Path {
-        &self.codex
+    pub fn codex_home(&self) -> Result<&Path, Error> {
+        self.codex
+            .as_deref()
+            .ok_or(Error::MissingDirectory("USERPROFILE"))
     }
 
     fn recheck(&self) -> Result<(), Error> {
@@ -180,7 +189,9 @@ impl HostPaths {
 
     pub fn create_data_dir(&self) -> Result<(), Error> {
         self.recheck()?;
-        permissions::create_private_dir(&self.data)?;
+        #[cfg(test)]
+        tests::run_before_create();
+        permissions::create_private_dir(&self.data, &self.config)?;
         self.recheck()
     }
 
@@ -208,23 +219,6 @@ fn checked_roots(config: &Path, data: &Path) -> Result<(PathBuf, PathBuf), Error
     Ok((config, data))
 }
 
-fn contains(root: &Path, path: &Path) -> bool {
-    // Err on the side of refusing case aliases on macOS and Windows, even
-    // when a particular volume supports case-sensitive names.
-    if cfg!(any(windows, target_os = "macos")) {
-        let mut candidate = path.components();
-        root.components().all(|a| {
-            candidate.next().is_some_and(|b| {
-                a == b
-                    || a.as_os_str().to_string_lossy().to_lowercase()
-                        == b.as_os_str().to_string_lossy().to_lowercase()
-            })
-        })
-    } else {
-        path.starts_with(root)
-    }
-}
-
 fn existing(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
     let error = match fs::canonicalize(path) {
         Ok(real) => return Ok(real),
@@ -235,7 +229,7 @@ fn existing(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
     if let (Some(root), Some(parent), Ok(target)) = (forbidden, path.parent(), fs::read_link(path))
     {
         let target = parent.join(target);
-        if target.is_absolute() && contains(root, &resolved(&target, None)?) {
+        if target.is_absolute() && permissions::overlaps(root, &resolved(&target, None)?)? {
             return Err(Error::UnsafeDataDirOverlap);
         }
     }
@@ -274,8 +268,10 @@ fn resolved(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
             }
         }
     }
-    if forbidden.is_some_and(|root| contains(root, &result)) {
-        return Err(Error::UnsafeDataDirOverlap);
+    if let Some(root) = forbidden {
+        if permissions::overlaps(root, &result)? {
+            return Err(Error::UnsafeDataDirOverlap);
+        }
     }
     Ok(result)
 }

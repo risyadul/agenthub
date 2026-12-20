@@ -1,28 +1,179 @@
 use crate::Error;
 use std::{
-    fs, io,
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io,
     mem::size_of,
-    os::windows::ffi::OsStrExt,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::Path,
-    ptr::{addr_of_mut, null_mut},
+    ptr::{addr_of_mut, null, null_mut},
 };
-use windows_sys::Win32::{
-    Foundation::CloseHandle,
-    Security::*,
-    Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS},
-    System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
-        Threading::{GetCurrentProcess, OpenProcessToken},
+use windows_sys::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+        },
+    },
+    Win32::{
+        Foundation::{
+            CloseHandle, RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            UNICODE_STRING,
+        },
+        Security::*,
+        Storage::FileSystem::*,
+        System::{
+            SystemServices::{
+                ACCESS_ALLOWED_ACE_TYPE, FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+                SECURITY_DESCRIPTOR_REVISION,
+            },
+            Threading::{GetCurrentProcess, OpenProcessToken},
+            IO::IO_STATUS_BLOCK,
+        },
     },
 };
 
-fn wide(path: &Path) -> io::Result<Vec<u16>> {
-    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
-    if name.contains(&0) {
+#[derive(Clone, Copy)]
+enum Kind {
+    File,
+    Directory,
+}
+
+impl Kind {
+    fn flags(self) -> u32 {
+        match self {
+            Kind::Directory => OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            Kind::File => 0,
+        }
+    }
+}
+
+fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut data = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed handle and output structure are live throughout.
+    unsafe {
+        succeeded(GetFileInformationByHandle(file.as_raw_handle(), &mut data))?;
+    }
+    if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    name.push(0);
-    Ok(name)
+    Ok(data)
+}
+
+pub(super) fn identity(dir: &File) -> io::Result<(u32, u32, u32)> {
+    let data = info(dir)?;
+    if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || (data.nFileIndexHigh == 0 && data.nFileIndexLow == 0)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((
+        data.dwVolumeSerialNumber,
+        data.nFileIndexHigh,
+        data.nFileIndexLow,
+    ))
+}
+
+pub(super) fn case_sensitive(dir: &File) -> bool {
+    let mut flags = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: the supplied class, buffer type and byte count agree.
+    unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            addr_of_mut!(flags).cast(),
+            size_of_val(&flags) as u32,
+        ) != 0
+            && flags.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0
+    }
+}
+
+pub(super) fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+// Use a single relative NT name. Opening never follows a reparse point,
+// creating never opens an existing entry, and neither shares delete access.
+fn relative(
+    parent: &File,
+    name: &OsStr,
+    descriptor: Option<&SECURITY_DESCRIPTOR>,
+) -> io::Result<File> {
+    let mut units: Vec<_> = name.encode_wide().collect();
+    if units.iter().any(|u| matches!(*u, 0 | 47 | 92 | 58)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = u16::try_from(units.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let string = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: units.as_mut_ptr(),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &string,
+        Attributes: OBJ_DONT_REPARSE
+            | if case_sensitive(parent) {
+                0
+            } else {
+                OBJ_CASE_INSENSITIVE
+            },
+        SecurityDescriptor: descriptor.map_or(null(), std::ptr::from_ref),
+        ..Default::default()
+    };
+    let (how, options) = if descriptor.is_some() {
+        (FILE_CREATE, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+    };
+    let mut handle = null_mut();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: all buffers, the descriptor and parent handle live through
+    // this synchronous request. Only success transfers an owned handle.
+    unsafe {
+        let result = NtCreateFile(
+            &mut handle,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            &attrs,
+            &mut status,
+            null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            how,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        );
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(result) as i32
+            ));
+        }
+        let file = File::from_raw_handle(handle);
+        identity(&file)?;
+        Ok(file)
+    }
+}
+
+pub(super) fn child(parent: &File, name: &OsStr) -> Result<File, Error> {
+    match relative(parent, name, None) {
+        Ok(file) => return Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    with_descriptor(Kind::Directory.flags(), |sd, _| {
+        Ok(relative(parent, name, Some(sd))?)
+    })
 }
 
 fn succeeded(result: i32) -> io::Result<()> {
@@ -60,9 +211,10 @@ fn current_user() -> io::Result<Box<[usize]>> {
     Ok(buffer)
 }
 
-pub(super) fn create(path: &Path) -> Result<(), Error> {
-    let name = wide(path)?;
-    fs::create_dir_all(path.parent().ok_or(Error::InvalidDataDir)?)?;
+fn with_descriptor<T>(
+    flags: u32,
+    action: impl FnOnce(&mut SECURITY_DESCRIPTOR, PSID) -> Result<T, Error>,
+) -> Result<T, Error> {
     let user = current_user()?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let mut storage = [0u32;
@@ -71,7 +223,7 @@ pub(super) fn create(path: &Path) -> Result<(), Error> {
     let acl = storage.as_mut_ptr().cast();
     let sd = addr_of_mut!(descriptor).cast();
     // SAFETY: the SID, DWORD-aligned ACL and descriptor all outlive the
-    // synchronous CreateDirectoryW call. Never create with an inherited ACL.
+    // synchronous descriptor callback. Never create with an inherited ACL.
     unsafe {
         let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         succeeded(InitializeAcl(
@@ -82,7 +234,7 @@ pub(super) fn create(path: &Path) -> Result<(), Error> {
         succeeded(AddAccessAllowedAceEx(
             acl,
             ACL_REVISION,
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            flags,
             FILE_ALL_ACCESS,
             sid,
         ))?;
@@ -96,78 +248,143 @@ pub(super) fn create(path: &Path) -> Result<(), Error> {
             SE_DACL_PROTECTED,
             SE_DACL_PROTECTED,
         ))?;
-        let attrs = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
-        if let Err(e) = succeeded(CreateDirectoryW(name.as_ptr(), &attrs)) {
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e.into());
-            }
-        }
+        succeeded(SetSecurityDescriptorOwner(sd, sid, 0))?;
+        action(&mut descriptor, sid)
     }
-    Ok(())
 }
 
-pub(super) fn verify(path: &Path) -> Result<(), Error> {
-    let name = wide(path)?;
+pub(super) fn verify_directory(dir: &File) -> Result<(), Error> {
+    verify(dir, Kind::Directory)
+}
+
+pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
+    let file = open(path)?;
+    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(Error::InsecurePermissions);
+    }
+    verify(&file, Kind::File)
+}
+
+fn verify(file: &File, kind: Kind) -> Result<(), Error> {
+    const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let user = current_user()?;
     let mut needed = 0;
-    // SAFETY: read the self-relative descriptor into aligned storage sized by
-    // Windows. The DACL and its sole ACE borrow that buffer until comparison.
+    // SAFETY: request the size first, then read into an aligned buffer
+    // that stays live for the owner and ACL comparisons.
     unsafe {
-        GetFileSecurityW(
-            name.as_ptr(),
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            0,
-            &mut needed,
-        );
+        GetKernelObjectSecurity(file.as_raw_handle(), REQUEST, null_mut(), 0, &mut needed);
         if needed == 0 {
             return Err(io::Error::last_os_error().into());
         }
         let mut storage = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
         let sd = storage.as_mut_ptr().cast();
-        succeeded(GetFileSecurityW(
-            name.as_ptr(),
-            DACL_SECURITY_INFORMATION,
+        succeeded(GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            REQUEST,
             sd,
             needed,
             &mut needed,
         ))?;
-        let (mut control, mut revision) = (0, 0);
-        succeeded(GetSecurityDescriptorControl(
-            sd,
-            &mut control,
-            &mut revision,
-        ))?;
-        let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
-        succeeded(GetSecurityDescriptorDacl(
-            sd,
-            &mut present,
-            &mut acl,
-            &mut defaulted,
-        ))?;
-        if control & SE_DACL_PROTECTED == 0 || present == 0 || acl.is_null() || (*acl).AceCount != 1
-        {
-            return Err(Error::InsecurePermissions);
-        }
-        let mut raw = null_mut();
-        succeeded(GetAce(acl, 0, &mut raw))?;
-        let header = &*raw.cast::<ACE_HEADER>();
-        if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE
-            || header.AceFlags as u32 & (INHERITED_ACE | INHERIT_ONLY_ACE) != 0
-        {
-            return Err(Error::InsecurePermissions);
-        }
-        let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
-        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if (*ace).Mask != FILE_ALL_ACCESS
-            || EqualSid(addr_of_mut!((*ace).SidStart).cast(), sid) == 0
-        {
-            return Err(Error::InsecurePermissions);
-        }
+        verify_descriptor(sd, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, kind)
+    }
+}
+
+// SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.
+unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> Result<(), Error> {
+    let mut owner = null_mut();
+    let mut owner_defaulted = 0;
+    succeeded(GetSecurityDescriptorOwner(
+        sd,
+        &mut owner,
+        &mut owner_defaulted,
+    ))?;
+    if owner.is_null() || EqualSid(owner, sid) == 0 {
+        return Err(Error::InsecurePermissions);
+    }
+    let (mut control, mut revision) = (0, 0);
+    succeeded(GetSecurityDescriptorControl(
+        sd,
+        &mut control,
+        &mut revision,
+    ))?;
+    let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+    succeeded(GetSecurityDescriptorDacl(
+        sd,
+        &mut present,
+        &mut acl,
+        &mut defaulted,
+    ))?;
+    if control & SE_DACL_PROTECTED == 0 || present == 0 || acl.is_null() || (*acl).AceCount != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    let mut raw = null_mut();
+    succeeded(GetAce(acl, 0, &mut raw))?;
+    let header = &*raw.cast::<ACE_HEADER>();
+    if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE || header.AceFlags as u32 != kind.flags() {
+        return Err(Error::InsecurePermissions);
+    }
+    let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+
+    if (*ace).Mask != FILE_ALL_ACCESS || EqualSid(addr_of_mut!((*ace).SidStart).cast(), sid) == 0 {
+        return Err(Error::InsecurePermissions);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_must_match_even_with_private_dacl() {
+        with_descriptor(Kind::Directory.flags(), |descriptor, sid| {
+            let mut world = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+            let mut len = size_of_val(&world) as u32;
+            let foreign = world.as_mut_ptr().cast();
+            let sd = std::ptr::from_mut(descriptor).cast();
+            // SAFETY: descriptor and world SID storage outlive both checks.
+            unsafe {
+                verify_descriptor(sd, sid, Kind::Directory)?;
+                succeeded(CreateWellKnownSid(
+                    WinWorldSid,
+                    null_mut(),
+                    foreign,
+                    &mut len,
+                ))?;
+                succeeded(SetSecurityDescriptorOwner(sd, foreign, 0))?;
+                assert!(matches!(
+                    verify_descriptor(sd, sid, Kind::Directory),
+                    Err(Error::InsecurePermissions)
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn require_exact_propagation_for_each_object_kind() {
+        let both = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        for flags in [
+            0,
+            OBJECT_INHERIT_ACE,
+            CONTAINER_INHERIT_ACE,
+            both,
+            both | NO_PROPAGATE_INHERIT_ACE,
+        ] {
+            with_descriptor(flags, |descriptor, sid| {
+                let sd = std::ptr::from_mut(descriptor).cast();
+                // SAFETY: all referenced storage is live during this callback.
+                unsafe {
+                    assert_eq!(
+                        verify_descriptor(sd, sid, Kind::Directory).is_ok(),
+                        flags == both
+                    );
+                    assert_eq!(verify_descriptor(sd, sid, Kind::File).is_ok(), flags == 0);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
 }

@@ -32,10 +32,10 @@ fn split_roots_and_codex_home_on_each_platform() {
         let paths = HostPaths::resolve(&env).unwrap();
         assert_eq!(paths.config_dir(), home.join(config));
         assert_eq!(paths.data_dir(), home.join(data));
-        assert_eq!(paths.codex_home(), home.join(".codex"));
+        assert_eq!(paths.codex_home().unwrap(), home.join(".codex"));
         env.codex = Some(home.join("custom"));
         assert_eq!(
-            HostPaths::resolve(&env).unwrap().codex_home(),
+            HostPaths::resolve(&env).unwrap().codex_home().unwrap(),
             home.join("custom")
         );
         assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
@@ -113,6 +113,8 @@ fn stripped_or_invalid_home_and_known_folders_require_absolute_fallbacks() {
 #[test]
 fn explicit_data_dir_still_requires_current_roaming_config() {
     let (_temp, home, mut env) = fixture(Platform::Windows);
+    env.home = None;
+    env.codex = None;
     env.roaming = None;
     env.local = None;
     let data = home.join("runtime");
@@ -236,12 +238,67 @@ fn refuse_unresolved_links_and_destinations_outside_data() {
     ));
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+thread_local! {
+    static BEFORE_CREATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn run_before_create() {
+    if let Some(hook) = BEFORE_CREATE.take() {
+        hook();
+    }
+}
+
 #[test]
-fn refuse_case_aliases_even_for_missing_components() {
+fn swap_after_validation_cannot_redirect_mkdir() {
     let (_temp, home, env) = fixture(Platform::Linux);
-    assert_overlap(HostPaths::with_data_dir(
-        &env,
-        &home.join(".CONFIG/AGENTHUB/new"),
+    let config = home.join(".config/agenthub");
+    fs::create_dir_all(&config).unwrap();
+    let shared = home.join("shared");
+    fs::create_dir(&shared).unwrap();
+    let paths = HostPaths::with_data_dir(&env, &shared.join("new/data")).unwrap();
+    let target = config.clone();
+    BEFORE_CREATE.set(Some(Box::new(move || {
+        fs::remove_dir(&shared).unwrap();
+        link_dir(target, shared).unwrap();
+    })));
+    assert!(matches!(
+        paths.create_data_dir(),
+        Err(Error::Io(_) | Error::UnsafeDataDirOverlap | Error::PathChanged)
     ));
+    assert_eq!(fs::read_dir(config).unwrap().count(), 0);
+}
+
+#[test]
+fn linux_casefold_parent_and_distinct_siblings() {
+    let (_temp, home, mut env) = fixture(Platform::Linux);
+    env.xdg_config = Some(home.clone());
+    let alias = home.join("AGENTHUB/local");
+    permissions::CASE_OVERRIDE.set(Some(false));
+    assert_overlap(HostPaths::with_data_dir(&env, &alias));
+    HostPaths::with_data_dir(&env, &home.join("agenthub-other")).unwrap();
+    permissions::CASE_OVERRIDE.set(Some(true));
+    HostPaths::with_data_dir(&env, &alias).unwrap();
+    permissions::CASE_OVERRIDE.set(None);
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+}
+
+#[test]
+fn native_case_lookup_for_missing_and_existing_roots() {
+    let (_temp, home, mut env) = fixture(Platform::Linux);
+    env.xdg_config = Some(home.clone());
+    fs::create_dir(home.join("canary")).unwrap();
+    let folding = home.join("CANARY").exists();
+    let candidate = home.join("AGENTHUB/local");
+    if folding {
+        assert_overlap(HostPaths::with_data_dir(&env, &candidate));
+        assert!(!home.join("agenthub").exists());
+    }
+    let config = home.join("agenthub");
+    fs::create_dir(&config).unwrap();
+    if folding {
+        assert_overlap(HostPaths::with_data_dir(&env, &candidate));
+    } else {
+        HostPaths::with_data_dir(&env, &candidate).unwrap();
+    }
+    assert_eq!(fs::read_dir(config).unwrap().count(), 0);
 }
