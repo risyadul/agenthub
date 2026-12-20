@@ -103,14 +103,7 @@ fn inventory(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
             if !runtime.contains_key(key) {
                 return Err(Error::InvalidState);
             }
-            let name = owner
-                .choices
-                .iter()
-                .find_map(|(name, choice)| {
-                    matches!(choice,Choice::Rename(alias) if alias.eq_ignore_ascii_case(key))
-                        .then_some(name)
-                })
-                .unwrap_or(key);
+            let name = hub_core::eject::logical_name(owner, key);
             validate_id(name)?;
             names.insert(redact::text(name));
         }
@@ -121,6 +114,7 @@ fn inventory(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
 }
 
 pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Review, Error> {
+    let paths = &paths.for_dashboard();
     let dry = matches!(
         operation,
         Operation::Sync { dry: true, .. } | Operation::Eject { dry: true, .. }
@@ -191,7 +185,6 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                 if dry && matches!(result, Err(Error::UnsupportedBinding)) {
                     report.harnesses.clear();
                     report.blocked = true;
-                    report.notices.push("This credential policy cannot represent all selected bindings. Choose another server or remove secret-bearing entries.".into());
                 } else {
                     result?;
                 }

@@ -18,11 +18,21 @@ pub enum Policy {
     Plaintext,
 }
 
+/// Resolve the native spelling in this harness before comparing scopes.
+/// An alias can be a different server's logical name on another harness.
+pub fn logical_name<'a>(owner: &'a Ownership, key: &'a str) -> &'a str {
+    owner
+        .choices
+        .iter()
+        .find_map(|(name, choice)| match choice {
+            Choice::Rename(alias) if alias.eq_ignore_ascii_case(key) => Some(name.as_str()),
+            _ => None,
+        })
+        .unwrap_or(key)
+}
+
 pub fn selected(owner: &Ownership, key: &str, server: Option<&str>) -> bool {
-    server.is_none_or(|id| {
-        key.eq_ignore_ascii_case(id)
-            || matches!(owner.choices.get(&id.to_ascii_lowercase()), Some(Choice::Rename(alias)) if alias.eq_ignore_ascii_case(key))
-    })
+    server.is_none_or(|id| logical_name(owner, key).eq_ignore_ascii_case(id))
 }
 
 pub fn native(

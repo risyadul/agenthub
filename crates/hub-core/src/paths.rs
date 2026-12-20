@@ -99,8 +99,9 @@ fn absolute(value: &Option<PathBuf>) -> Option<PathBuf> {
     value.as_ref().filter(|p| p.is_absolute()).cloned()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HostPaths {
+    dashboard: bool,
     home: Option<PathBuf>,
     config_source: PathBuf,
     data_source: PathBuf,
@@ -161,6 +162,7 @@ impl HostPaths {
             return Err(Error::InvalidDataDir);
         }
         Ok(Self {
+            dashboard: false,
             config_source,
             data_source,
             explicit_data: explicit.is_some(),
@@ -175,12 +177,49 @@ impl HostPaths {
         self.home.as_deref().ok_or(Error::MissingDirectory("home"))
     }
 
+    /// Keep CLI support for user-linked files. Dashboard writes only target
+    /// the configured harness file, even during later CAS retries.
+    pub fn for_dashboard(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.dashboard = true;
+        scoped
+    }
+
+    fn check_dashboard_target(&self, path: &Path, target: &Path) -> Result<(), Error> {
+        let home = self.home()?;
+        let codex = self.codex_home()?;
+        let expected = if path == codex.join("config.toml") {
+            let root = if let Ok(rel) = codex.strip_prefix(home) {
+                fs::canonicalize(home)?.join(rel)
+            } else {
+                resolved(codex, None)?
+            };
+            root.join("config.toml")
+        } else if let Some(relative) = [".claude.json", ".gemini/config/mcp_config.json"]
+            .into_iter()
+            .find(|s| path == home.join(s))
+        {
+            fs::canonicalize(home)?.join(relative)
+        } else {
+            // Skill paths have their own direct-link and mount validation.
+            // The legacy Antigravity path is checked by validate_links.
+            return Ok(());
+        };
+        if target != expected {
+            return Err(Error::InvalidDestination);
+        }
+        Ok(())
+    }
+
     pub fn harness_destination(&self, path: &Path) -> Result<PathBuf, Error> {
         self.recheck()?;
         if !path.is_absolute() {
             return Err(Error::InvalidDestination);
         }
         let target = resolved(path, None)?;
+        if self.dashboard {
+            self.check_dashboard_target(path, &target)?;
+        }
         // A harness symlink must not designate a file the stale sweep
         // could remove while this same session still plans against it.
         if target

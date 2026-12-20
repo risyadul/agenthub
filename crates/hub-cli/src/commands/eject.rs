@@ -193,6 +193,11 @@ pub(super) fn execute(
                 } else {
                     stored(&files, uri)
                 }
+            }).inspect_err(|err|{
+                if dry && matches!(err,Error::UnsupportedBinding){
+                    let label=match id { HarnessId::Claude=>"Claude Code", HarnessId::Codex=>"Codex", HarnessId::Antigravity=>"Antigravity" };
+                    report.notices.push(format!("{label} cannot represent these environment bindings. Choose another server or remove secret-bearing entries."));
+                }
             })?;
             session.runtime_before.insert(key.clone(), spec);
             patch.after.keys.remove(key);
