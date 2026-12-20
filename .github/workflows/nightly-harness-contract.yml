@@ -44,6 +44,43 @@ jobs:
           claude mcp get contract > claude.txt
           grep -Fq 'Command: hub-fixture' claude.txt
 
+  codex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: cargo build --locked -p hub-cli
+      - name: Check the generated Codex MCP entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          hub="$PWD/target/debug/agenthub"
+          HOME="$(mktemp -d)"
+          export HOME
+          trap 'rm -rf "$HOME"' EXIT
+          unset XDG_CONFIG_HOME XDG_DATA_HOME
+          export CODEX_HOME="$HOME/.codex"
+          export PATH="$HOME/bin:$PATH"
+          cd "$HOME"
+          mkdir -p "$CODEX_HOME"
+          npm install --global --prefix "$HOME" --no-fund --no-audit @openai/codex@latest
+          codex --version
+          "$hub" init
+          printf '%s\n' 'enabled_harnesses = ["codex"]' >> .config/agenthub/hub.toml
+          printf '%s\n' '[servers.contract]' 'command = "hub-fixture"' >> .config/agenthub/mcp.toml
+          "$hub" sync
+          "$hub" status
+          codex mcp list --json > codex.json
+          jq -e 'any(.[]; .name == "contract" and .transport.command == "hub-fixture")' codex.json
+
   parsers:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -59,23 +96,14 @@ jobs:
           HOME="$(mktemp -d)"
           export HOME
           trap 'rm -rf "$HOME"' EXIT
-          export CODEX_HOME="$HOME/.codex"
           export PATH="$HOME/bin:$PATH"
           cd "$HOME"
-          mkdir -p "$CODEX_HOME"
-          npm install --global --prefix "$HOME" --no-fund --no-audit @openai/codex@latest
           curl -fsSL https://antigravity.google/cli/install.sh -o install.sh
           bash install.sh --dir "$HOME/bin"
           agy --version
-          codex --version
 
           # Synthetic parser fixtures use a deliberately nonexistent command.
-          printf '%s\n' '[mcp_servers.contract]' 'command = "agenthub-contract-fixture"' > "$CODEX_HOME/config.toml"
-
           mkdir -p .gemini/config
           printf '%s\n' '{"mcpServers":{"contract":{"command":"agenthub-contract-fixture","args":[]}}}' > .gemini/config/mcp_config.json
           agy mcp list > agy.txt
           grep -Eq '^contract[[:space:]]+stdio[[:space:]]+enabled[[:space:]]+agenthub-contract-fixture' agy.txt
-
-          codex mcp list --json > codex.json
-          jq -e 'any(.[]; .name == "contract" and .transport.command == "agenthub-contract-fixture")' codex.json
