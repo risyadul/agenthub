@@ -53,6 +53,13 @@ pub struct Collision {
     live: String,
 }
 
+impl Collision {
+    /// For routing a CLI choice only. Use DisplayNames for user-facing labels.
+    pub fn source_key(&self) -> String {
+        self.source.to_ascii_lowercase()
+    }
+}
+
 #[derive(Serialize)]
 pub struct CollisionLabels<'a> {
     pub source: &'a str,
@@ -103,6 +110,8 @@ fn preserve_mutable(new: &mut Value, live: Option<&Value>, mutable: &[&str]) {
         for key in mutable {
             if let Some(v) = live.get(key) {
                 obj.insert(key.to_string(), v.clone());
+            } else {
+                obj.shift_remove(*key);
             }
         }
     }
@@ -234,6 +243,7 @@ impl Target<'_> {
                 edits,
                 before: self.ownership.clone(),
                 after,
+                codex_layout: None,
             },
             collisions,
             reload: self.reload,
@@ -324,6 +334,10 @@ impl Target<'_> {
                 edits,
                 before: self.ownership.clone(),
                 after,
+                codex_layout: patch.codex_layout.clone().map(|mut layout| {
+                    layout.restoring = true;
+                    layout
+                }),
             },
             collisions: vec![],
             reload: self.reload,

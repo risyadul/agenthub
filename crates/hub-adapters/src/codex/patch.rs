@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::ops::Range;
 use toml_edit::{Array, Document, InlineTable, Item, Key, Value as Toml};
 
-fn encode(value: &Value) -> Result<Toml, Error> {
+pub(super) fn encode(value: &Value) -> Result<Toml, Error> {
     Ok(match value {
         Value::String(s) => Toml::from(s.as_str()),
         Value::Bool(b) => Toml::from(*b),
@@ -27,7 +27,7 @@ fn encode(value: &Value) -> Result<Toml, Error> {
     })
 }
 
-type Changes = Vec<(Range<usize>, String)>;
+pub(super) type Changes = Vec<(Range<usize>, String)>;
 
 fn line_end(text: &str, pos: usize) -> usize {
     text[pos..].find('\n').map_or(text.len(), |i| pos + i + 1)
@@ -136,58 +136,16 @@ fn update_inline(
     Ok(())
 }
 
-// An inline table is sealed by TOML. New child tables cannot be appended
-// to the document, so edit only the inline container at its original span.
-fn inline_servers(
-    text: &str,
-    servers: &Item,
-    patch: &FilePatch,
-    after: &Entries,
-) -> Result<Vec<u8>, Error> {
-    let span = servers.span().ok_or(Error::UnsupportedTargetShape)?;
-    let mut value = text[span.clone()]
-        .parse::<Toml>()
-        .map_err(|_| Error::UnsupportedTargetShape)?;
-    let inline = value
-        .as_inline_table_mut()
-        .ok_or(Error::UnsupportedTargetShape)?;
-    for id in patch.edits.keys() {
-        match (servers.get(id), after.get(id)) {
-            (Some(old), Some(new)) => update_inline(
-                text,
-                inline.get_mut(id).ok_or(Error::UnsupportedTargetShape)?,
-                table(old)?,
-                new.as_object().ok_or(Error::UnsupportedTargetShape)?,
-            )?,
-            (None, Some(new)) => {
-                inline.insert(id, encode(new)?);
-            }
-            (Some(old), None) if old.get("tools").is_some() => {
-                return Err(Error::UnsupportedTargetShape)
-            }
-            (_, None) => {
-                inline.remove(id);
-            }
-        }
-    }
-    let mut out = text.to_owned();
-    out.replace_range(span, &value.to_string());
-    Ok(out.into_bytes())
-}
-
-pub(super) fn render(
+pub(super) fn changes(
     doc: &Document<&str>,
     patch: &FilePatch,
     after: &Entries,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Changes, Error> {
     let text = doc.raw();
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut changes = Changes::new();
     let mut append = String::new();
     let servers = doc.get("mcp_servers");
-    if let Some(root) = servers.filter(|root| root.is_inline_table()) {
-        return inline_servers(text, root, patch, after);
-    }
     for id in patch.edits.keys() {
         let next = after
             .get(id)
@@ -218,6 +176,12 @@ pub(super) fn render(
                 update_inline(text, &mut inline, fields, next)?;
                 changes.push((header, inline.to_string()));
             } else {
+                // A multiline array can carry comments anywhere inside an
+                // inline child. A whole-child delete has no safe anchor
+                // for them. Refuse conservatively, including quoted '#'.
+                if text[header.clone()].contains('#') {
+                    return Err(Error::UnsupportedTargetShape);
+                }
                 remove(text, header, &mut changes);
             }
             continue;
@@ -278,6 +242,11 @@ pub(super) fn render(
         changes.push((text.len()..text.len(), append));
     }
     changes.sort_by_key(|(span, _)| (span.start, span.end));
+    changes.retain(|(span, value)| text[span.clone()] != *value);
+    Ok(changes)
+}
+
+pub(super) fn apply(text: &str, changes: &Changes) -> Result<String, Error> {
     let mut output = String::new();
     let mut cursor = 0;
     for (span, replacement) in changes {
@@ -285,9 +254,9 @@ pub(super) fn render(
             text.get(cursor..span.start)
                 .ok_or(Error::UnsupportedTargetShape)?,
         );
-        output.push_str(&replacement);
+        output.push_str(replacement);
         cursor = span.end;
     }
     output.push_str(&text[cursor..]);
-    Ok(output.into_bytes())
+    Ok(output)
 }

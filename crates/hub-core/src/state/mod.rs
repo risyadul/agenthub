@@ -107,6 +107,35 @@ pub struct Edit {
     pub secret_refs: Vec<BackupSecretUri>,
 }
 
+/// A reversible CST edit stores positions and indices only. No free-form
+/// text from the harness or comments can be serialized in this metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutPiece {
+    Token(usize),
+    Comment(std::ops::Range<usize>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutPosition {
+    Field { server: usize, key: usize },
+    Line { line: usize, column: usize },
+    Tail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutEdit {
+    pub position: LayoutPosition,
+    pub written: usize,
+    pub original: Vec<LayoutPiece>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexLayout {
+    pub edits: Vec<LayoutEdit>,
+    #[serde(skip)]
+    pub restoring: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FilePatch {
     pub harness: HarnessId,
@@ -114,6 +143,8 @@ pub struct FilePatch {
     pub edits: BTreeMap<String, Edit>,
     pub before: Ownership,
     pub after: Ownership,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_layout: Option<CodexLayout>,
 }
 
 impl FilePatch {

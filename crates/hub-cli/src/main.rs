@@ -3,6 +3,8 @@ use clap::{Arg, ArgAction, Command};
 use hub_core::{Error, HostEnv, HostPaths};
 use std::{path::PathBuf, process::ExitCode};
 
+const PROFILE_SCOPE: &str = "Codex profile checks inspect configuration files only. Launch-time overrides are unavailable without launch context.";
+
 fn run() -> Result<u8, Error> {
     let cli = Command::new("agenthub")
         .version(env!("CARGO_PKG_VERSION"))
@@ -23,11 +25,13 @@ fn run() -> Result<u8, Error> {
         .subcommand(
             Command::new("status")
                 .about("Report drift and preview pending changes")
+                .after_help(PROFILE_SCOPE)
                 .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
         )
         .subcommand(
             Command::new("sync")
                 .about("Reconcile managed MCP servers")
+                .after_help(PROFILE_SCOPE)
                 .arg(
                     Arg::new("dry-run")
                         .long("dry-run")

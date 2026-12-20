@@ -154,9 +154,10 @@ fn old_codex_warns_and_never_writes_unsupported_fields() {
 }
 
 #[test]
-fn codex_edits_managed_fields_without_losing_adjacent_comments() {
-    let f = Fixture::codex("[servers.github]\ncommand='new'\nargs=['one']\ncwd='example'");
-    let initial = "# before
+fn r1_block_003_exact_double_rollback() {
+    for crlf in [false, true] {
+        let f = Fixture::codex("[servers.github]\ncommand='new'\nargs=['one']\ncwd='example'");
+        let initial = "# before
 [mcp_servers.github] # header
 command='old' # value
 args=[
@@ -168,30 +169,41 @@ tool_timeout_sec=15 # timeout
 [features]
 example=true
 ";
-    f.seed_codex(initial);
-    f.run(&["sync", "--collision", "github=takeover"], 0);
-    let edited = f.toml();
-    assert!(edited.contains("cwd = \"example\""));
-    f.run(&["status"], 0);
-    f.servers("");
-    f.run(&["sync"], 0);
-    let deleted = f.toml();
-    for comment in [
-        "# before",
-        "# header",
-        "# value",
-        "# docs, with punctuation",
-        "# first",
-        "# second",
-        "# end",
-        "# timeout",
-    ] {
-        assert!(edited.contains(comment), "{edited}");
-        assert!(deleted.contains(comment), "{deleted}");
+        let initial = if crlf {
+            initial.trim_end().replace('\n', "\r\n")
+        } else {
+            initial.to_owned()
+        };
+        f.seed_codex(&initial);
+        f.run(&["sync", "--collision", "github=takeover"], 0);
+        let edited = f.toml();
+        assert!(edited.contains("cwd = \"example\""));
+        f.run(&["status"], 0);
+        f.servers("");
+        f.run(&["sync"], 0);
+        let deleted = f.toml();
+        for comment in [
+            "# before",
+            "# header",
+            "# value",
+            "# docs, with punctuation",
+            "# first",
+            "# second",
+            "# end",
+            "# timeout",
+        ] {
+            assert!(edited.contains(comment), "{edited}");
+            assert!(deleted.contains(comment), "{deleted}");
+        }
+        f.run(&["rollback"], 0);
+        assert_eq!(f.toml(), edited);
+        f.run(&["rollback"], 0);
+        assert_eq!(f.toml(), initial);
+        for journal in fs::read_dir(f.paths.data_dir().join("backups")).unwrap() {
+            let stored = fs::read_to_string(journal.unwrap().path()).unwrap();
+            assert!(!stored.contains("#") && !stored.contains("features"));
+        }
     }
-    f.run(&["rollback"], 0);
-    f.run(&["rollback"], 0);
-    assert!(f.toml().contains("[features]\nexample=true"));
 }
 
 #[test]
@@ -222,20 +234,6 @@ fn codex_rejects_a_config_link_to_a_profile_or_private_storage() {
         assert_eq!(fs::read_to_string(&file).unwrap(), PROFILE);
         fs::remove_file(&f.target).unwrap();
     }
-}
-
-#[test]
-fn codex_inline_container_retains_unmanaged_entries() {
-    let f = Fixture::codex("[servers.github]\ncommand='new'\n[servers.linear]\ncommand='other'");
-    let raw = "mcp_servers = { github = { command = \"old\", enabled = false }, node_repl = { command='fixture' } } # inline\n";
-    f.seed_codex(raw);
-    f.run(&["sync", "--collision", "github=takeover"], 0);
-    let edited = f.toml();
-    assert!(edited.contains("node_repl = { command='fixture' }"));
-    assert!(edited.contains("enabled = false"));
-    f.run(&["status"], 0);
-    f.run(&["rollback"], 0);
-    assert_eq!(f.toml(), raw);
 }
 
 #[test]
@@ -279,4 +277,29 @@ fn codex_preserves_existing_mode() {
         );
     }
     assert_eq!(f.toml(), CODEX);
+}
+
+fn no_writes(f: &Fixture, raw: &str) {
+    assert_eq!(f.toml(), raw);
+    assert!(!f.paths.data_dir().join("state.json").exists());
+    assert!(!f.paths.data_dir().join("backups").exists());
+    assert!(!f.home.path().join(".claude.json").exists());
+}
+
+fn inline_root(raw: &str) {
+    let f = Fixture::codex("[servers.linear]\ncommand='fixture'");
+    f.enable("['claude','codex']");
+    f.seed_codex(raw);
+    assert!(f.run(&["sync"], 1).contains("UnsupportedTargetShape"));
+    no_writes(&f, raw);
+}
+
+#[test]
+fn r1_block_001_empty_root() {
+    inline_root("mcp_servers = {} # empty\n");
+}
+
+#[test]
+fn r1_block_001_populated_root() {
+    inline_root("mcp_servers = { github = { command = 'fixture' } }\n");
 }

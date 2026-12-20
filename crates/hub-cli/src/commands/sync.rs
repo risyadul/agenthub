@@ -21,7 +21,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         }
     }
     let mut store = super::open_store(paths, !dry)?;
-    let plans = Session::plans(paths, &store, &choices)?;
+    let mut plans = Session::plans(paths, &store, &choices)?;
     if !dry {
         // The store holds the process lock. Revalidate all paths before
         // sweeping any of them. A first sync can have no Codex home yet.
@@ -70,7 +70,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     }
     let mut versions = hub_adapters::VersionCache::default();
     // Preflight every destination before recording the first transaction.
-    for (session, plan) in &plans {
+    for (session, plan) in &mut plans {
         print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
         session.check_version(&plan.patch, &mut versions)?;
         if plan.unsafe_for_backup() {
@@ -80,7 +80,11 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
             }
             return Err(Error::UnsafeJournal);
         }
-        session.validate_patch(&plan.patch)?;
+        if !plan.patch.edits.is_empty() {
+            session
+                .adapter
+                .prepare_patch(session.raw.as_deref(), &mut plan.patch)?;
+        }
     }
     let changed = plans.iter().any(|(_, plan)| plan.changed());
     if dry {

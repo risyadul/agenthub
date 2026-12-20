@@ -377,6 +377,7 @@ mod tests {
             path: path.clone(),
             before: owner.clone(),
             after: owner,
+            codex_layout: None,
             edits: [(
                 "demo".to_string(),
                 Edit {
@@ -428,6 +429,7 @@ mod tests {
             edits: [("demo".into(), edit)].into(),
             before: Ownership::default(),
             after: Ownership::default(),
+            codex_layout: None,
         });
         store.record(&journal).unwrap();
         let mut read = store.journal(&journal.tx_id).unwrap();

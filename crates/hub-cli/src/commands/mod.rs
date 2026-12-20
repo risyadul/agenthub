@@ -66,6 +66,7 @@ struct Session<'a> {
     path: PathBuf,
     raw: Option<Vec<u8>>,
     entries: Entries,
+    profiles: hub_adapters::ProfileKeys,
     ownership: Ownership,
 }
 
@@ -108,25 +109,31 @@ impl<'a> Session<'a> {
                 return Err(Error::InvalidDestination);
             }
             let desired = adapter.desired(&config)?;
+            // Resolve persisted aliases and exclusions before assigning an
+            // unqualified CLI choice. An already resolved target cannot
+            // claim a later collision in another harness.
             let mut selected = BTreeMap::new();
-            for key in desired.keys() {
-                let id = key.to_ascii_lowercase();
-                if let Some(choice) = choices.get(&id) {
-                    // In a multi-harness sync, resolve the actual collision.
-                    // Never let a choice for one target rename or claim another.
-                    if multiple
-                        && !session.entries.keys().any(|live| {
-                            live.eq_ignore_ascii_case(&id)
-                                && !session.ownership.keys.contains_key(live)
-                        })
-                    {
+            if multiple && !choices.is_empty() {
+                let unresolved = adapter
+                    .target(session.path.clone(), &session.entries, &session.ownership)
+                    .sync(desired.clone(), &BTreeMap::new())?
+                    .collisions;
+                for collision in unresolved {
+                    let id = collision.source_key();
+                    // Multiple live spellings in one target share one source.
+                    if selected.contains_key(&id) {
                         continue;
                     }
-                    if !used.insert(id.clone()) {
-                        return Err(Error::InvalidCollision);
+                    if let Some(choice) = choices.get(&id) {
+                        if !used.insert(id.clone()) {
+                            return Err(Error::InvalidCollision);
+                        }
+                        selected.insert(id, choice.clone());
                     }
-                    selected.insert(id, choice.clone());
                 }
+            } else {
+                selected.clone_from(choices);
+                used.extend(choices.keys().cloned());
             }
             let plan = adapter.plan(
                 session.path.clone(),
@@ -135,7 +142,7 @@ impl<'a> Session<'a> {
                 desired,
                 &selected,
             )?;
-            for warning in adapter.warnings(paths, &plan.patch.after)? {
+            for warning in adapter.warnings(paths, &session.profiles, &plan.patch.after)? {
                 eprintln!("warning: {warning}");
             }
             plans.push((session, plan));
@@ -157,13 +164,14 @@ impl<'a> Session<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let entries = adapter.read_entries(raw.as_deref())?;
+        let (entries, profiles) = adapter.read_snapshot(raw.as_deref())?;
         let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
         Ok(Self {
             paths,
             adapter,
             path,
             raw,
+            profiles,
             entries,
             ownership,
         })
