@@ -109,7 +109,11 @@ async function fixture(movedCodex: boolean) {
   const auth = async (nonce: string) => {
     const r = await fetch(url + 'api/v1/auth/exchange', {
       method: 'POST',
-      headers: { Origin: new URL(url).origin, 'Content-Type': 'application/json' },
+      headers: {
+        Origin: new URL(url).origin,
+        'Content-Type': 'application/json',
+        'X-AgentHub-CSRF': '1',
+      },
       body: JSON.stringify({ nonce }),
     })
     check(r.ok, 'session exchange')
