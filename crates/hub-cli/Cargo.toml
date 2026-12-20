@@ -21,4 +21,5 @@ hub-server = { path = "../hub-server" }
 headless-no-ui = ["hub-server/headless-no-ui"]
 
 [dev-dependencies]
+hub-core = { path = "../hub-core", features = ["cas-test-hooks"] }
 tempfile.workspace = true

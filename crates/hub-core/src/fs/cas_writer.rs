@@ -16,6 +16,14 @@ use std::{
 const PREFIX: &str = ".agenthub-tmp-";
 const RETRIES: usize = 3;
 
+#[cfg(feature = "cas-test-hooks")]
+thread_local! {
+    /// One-shot hook for the public harness writer. Runtime ledger and
+    /// journal writes use update_data and never consume this hook.
+    pub static AFTER_HARNESS_INSTALL: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PermissionMode {
     #[default]
@@ -50,7 +58,13 @@ impl CasFileWriter {
             || crate::paths::resolved(&absolute, None),
             None,
             |raw| patch(raw).map(Some),
-            || installed = true,
+            || {
+                installed = true;
+                #[cfg(feature = "cas-test-hooks")]
+                if let Some(hook) = AFTER_HARNESS_INSTALL.take() {
+                    hook(&absolute);
+                }
+            },
         );
         // Verification, reopening and path checks can all fail after rename.
         // Never report such failures as a definite non-installation.

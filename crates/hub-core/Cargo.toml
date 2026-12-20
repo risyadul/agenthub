@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Enabled by the CLI dev-dependency to exercise real post-install races.
+cas-test-hooks = []
+
 [dependencies]
 serde.workspace = true
 similar = "2"

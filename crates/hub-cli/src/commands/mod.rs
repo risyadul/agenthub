@@ -131,3 +131,56 @@ impl<'a> Session<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_core::{fs::cas_writer::AFTER_HARNESS_INSTALL, state::Journal, HostEnv};
+
+    #[test]
+    fn r2_verification_failure_preserves_pending_across_session_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = HostPaths::resolve(&HostEnv::isolated(home.path())).unwrap();
+        init::run(&paths).unwrap();
+        fs::write(
+            paths.config_dir().join("mcp.toml"),
+            "schema_version=1\n[servers.demo]\ncommand='planned'",
+        )
+        .unwrap();
+        let mut session = Session::enabled(&paths, true).unwrap().unwrap();
+        let plan = session.plan(&BTreeMap::new()).unwrap();
+        let journal = Journal::new(vec![plan.patch]).unwrap();
+        session.store.record(&journal).unwrap();
+
+        // Replace the actual installed bytes before the public writer's
+        // verification read. The session must see the mapped error.
+        const EXTERNAL: &[u8] = br#"{"mcpServers":{"demo":{"command":"external"}}}"#;
+        AFTER_HARNESS_INSTALL.set(Some(|path| {
+            let installed: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(installed["mcpServers"]["demo"]["command"], "planned");
+            fs::write(path, EXTERNAL).unwrap();
+        }));
+        let error = session
+            .commit(&journal.tx_id, false, &journal.files[0], plan.reload)
+            .unwrap_err();
+        assert!(
+            matches!(error,Error::InstallUncertain(ref source) if matches!(**source,Error::VerificationFailed))
+        );
+        let target = session.path.clone();
+        drop(session);
+        assert!(
+            matches!(Session::enabled(&paths,true),Err(Error::RecoveryRequired(id)) if id==journal.tx_id)
+        );
+        let store = Store::open(&paths).unwrap();
+        assert!(store.ledger.active.is_empty() && store.ledger.targets.is_empty());
+        assert_eq!(store.ledger.pending.as_ref().unwrap().tx_id, journal.tx_id);
+        assert!(store.journal(&journal.tx_id).is_ok());
+        assert_eq!(fs::read(target).unwrap(), EXTERNAL);
+    }
+}
