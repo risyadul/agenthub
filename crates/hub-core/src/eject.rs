@@ -9,6 +9,7 @@ use crate::{
     Error,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
@@ -75,6 +76,10 @@ pub fn native(
     if policy == Policy::Omit && spec.has_secrets() {
         return Ok(None);
     }
+    // Reserve every fixed name before allocating templates. A later explicit
+    // environment binding must not silently supply a different credential.
+    let mut used: BTreeMap<String, &SecretUri> = BTreeMap::new();
+    let mut templates = Vec::new();
     for (headers, refs) in [(false, &spec.secret_env), (true, &spec.secret_headers)] {
         for (key, uri) in refs {
             let field = match (headers, harness) {
@@ -82,7 +87,10 @@ pub fn native(
                 (true, HarnessId::Codex) => "http_headers",
                 (true, _) => "headers",
             };
-            let synthesized;
+            if harness == HarnessId::Antigravity && !inherit && policy == Policy::Environment {
+                entry[field][key] = PLACEHOLDER.into();
+                continue;
+            }
             let name = match uri {
                 SecretUri::Secret {
                     server,
@@ -94,21 +102,39 @@ pub fn native(
                 }
                 // Templates may reference a different name. Inherited STDIO
                 // variables must keep the exact key the child expects.
-                SecretUri::Secret { key: store_key, .. }
-                    if headers || (harness == HarnessId::Claude && !valid_env_name(key)) =>
-                {
-                    synthesized = placeholder_name(store_key);
-                    &synthesized
+                SecretUri::Secret {
+                    server,
+                    key: store_key,
+                } if headers || (harness == HarnessId::Claude && !valid_env_name(key)) => {
+                    templates.push((field, key, uri, server, store_key));
+                    continue;
                 }
                 SecretUri::Secret { .. } => key,
                 SecretUri::Env(name) => name,
             };
-            if harness == HarnessId::Antigravity && !inherit && policy == Policy::Environment {
-                entry[field][key] = PLACEHOLDER.into();
-            } else {
-                environment(&mut entry, harness, field, key, name, inherit)?;
+            if used
+                .insert(name.clone(), uri)
+                .is_some_and(|prior| prior != uri)
+            {
+                return Err(Error::UnsupportedBinding);
+            }
+            environment(&mut entry, harness, field, key, name, inherit)?;
+        }
+    }
+    for (field, key, uri, server, store_key) in templates {
+        let taken = |name: &str| used.get(name).is_some_and(|prior| *prior != uri);
+        let mut name = placeholder_name(store_key);
+        if taken(&name) {
+            let scoped = placeholder_name(&format!("{server}_{store_key}"));
+            name = scoped.clone();
+            let mut suffix = 2;
+            while taken(&name) {
+                name = format!("{scoped}_{suffix}");
+                suffix += 1;
             }
         }
+        environment(&mut entry, harness, field, key, &name, inherit)?;
+        used.insert(name, uri);
     }
     Ok(Some(entry))
 }
