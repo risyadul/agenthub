@@ -122,7 +122,12 @@ impl HarnessAdapter for AntigravityAdapter {
         })
     }
     fn skip_reason(&self, server: &Server<'_>) -> Option<&'static str> {
-        (server.is_http() && server.get("secret_headers").is_some()).then_some(SKIP)
+        (server.is_http()
+            && server
+                .get("secret_headers")
+                .and_then(|item| item.as_table_like())
+                .is_some_and(|map| !map.is_empty()))
+        .then_some(SKIP)
     }
     fn render_entry(&self, server: &Server<'_>) -> Result<Value, Error> {
         if self.skip_reason(server).is_some() {

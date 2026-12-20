@@ -35,6 +35,9 @@ impl HarnessAdapter for ClaudeAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Claude
     }
+    fn headers_helper(&self) -> Option<&'static str> {
+        Some("headersHelper")
+    }
     fn binary(&self) -> &'static str {
         "claude"
     }

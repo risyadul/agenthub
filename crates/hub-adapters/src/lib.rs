@@ -2,6 +2,8 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+mod helpers;
+pub use helpers::bind_helpers;
 mod json;
 pub mod traits;
 pub use antigravity::AntigravityAdapter;

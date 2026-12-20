@@ -156,6 +156,9 @@ pub trait HarnessAdapter {
 
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> AdapterCapabilities;
+    fn headers_helper(&self) -> Option<&'static str> {
+        None
+    }
     fn binary(&self) -> &'static str;
     fn is_app_managed_mcp(&self, _id: &str, _entry: &Value) -> bool {
         false
