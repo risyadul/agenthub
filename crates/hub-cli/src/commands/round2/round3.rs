@@ -187,7 +187,9 @@ fn r3_block_010_copy() {
 #[test]
 fn r3_block_009_empty_area_restart() {
     for applied in [false, true] {
-        created("area-created", applied)
+        // Automatic cleanup requires a recorded identity. Round 4 covers
+        // refusal at the earlier area-created boundary.
+        created("area-bound", applied)
     }
 }
 #[test]

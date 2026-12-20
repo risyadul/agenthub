@@ -148,9 +148,18 @@ fn r4_block_012_gemini_abort() {
 
 #[test]
 fn r4_warn_007_empty_reservation_replacement() {
+    replacement_at("area-created");
+}
+
+#[test]
+fn r4_warn_007_bound_reservation_replacement() {
+    replacement_at("area-bound");
+}
+
+fn replacement_at(point: &'static str) {
     let c = Case::new();
     let link = c.link(true);
-    skills::FAIL_AT.set(Some("area-created"));
+    skills::FAIL_AT.set(Some(point));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.install(&link))).is_err());
     let area = sibling(c.live.parent().unwrap());
     let saved = area.with_file_name("moved");
@@ -165,4 +174,21 @@ fn r4_warn_007_empty_reservation_replacement() {
         assert_eq!(c.pending(), tx);
         assert!(saved.is_dir());
     }
+    fs::rename(&area, area.with_file_name("independent")).unwrap();
+    if point == "area-bound" {
+        fs::rename(saved, &area).unwrap();
+    } else {
+        // Even the original reservation is ambiguous before its identity
+        // checkpoint. Recovery may proceed once that name is vacated.
+        fs::rename(&saved, &area).unwrap();
+        assert!(c.recover(false).is_err());
+        assert!(area.is_dir());
+        fs::rename(&area, saved).unwrap();
+    }
+    c.recover(false).unwrap();
+    assert!(Store::open(&c.paths)
+        .unwrap()
+        .ledger
+        .pending_skills
+        .is_none());
 }

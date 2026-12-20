@@ -175,6 +175,10 @@ impl Artifact {
             anchor.unlink(&name, area)?;
             return Err(error);
         }
+        // Creation is complete only after the new directory identity is
+        // durable. The earlier, unbound crash window must fail closed.
+        #[cfg(feature = "cas-test-hooks")]
+        super::fail_at("area-bound").expect("simulate restart");
         Ok(work)
     }
 
@@ -379,21 +383,11 @@ impl Artifact {
     pub(super) fn cleanup(&mut self, tracking: &mut Tracking<'_, '_>) -> Result<(), Error> {
         let sibling = self.sibling_path()?;
         if self.phase == Phase::Reserving {
-            // Only an empty, private reservation is possible before the
-            // workspace identity checkpoint. Never descend into it here.
-            if present(&sibling)? {
-                let parent = Dir::parent(&sibling)?;
-                if parent.identity()? != self.root {
-                    return Err(Error::PathChanged);
-                }
-                let area = Dir::new(&sibling)?;
-                crate::permissions::check_private_directory(area.pin.dir())?;
-                if !area.names()?.is_empty() {
-                    return Err(Error::SkillConflict);
-                }
-                let id = area.identity()?;
-                drop(area);
-                parent.unlink(leaf(&sibling)?, id)?;
+            // Before the area identity is durable, even an empty 0700
+            // directory could be another writer's replacement. Never adopt
+            // its current identity for cleanup. An absent name is safe.
+            if Dir::parent(&sibling)?.identity()? != self.root || present(&sibling)? {
+                return Err(Error::SkillConflict);
             }
             return self.clear(tracking);
         }
