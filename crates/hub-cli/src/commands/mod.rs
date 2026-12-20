@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod doctor;
 pub mod eject;
 pub mod init;
 mod mcp_headers;

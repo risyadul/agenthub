@@ -33,6 +33,12 @@ fn run() -> Result<u8, Error> {
                 .about("Create missing configuration files and private runtime storage"),
         )
         .subcommand(
+            Command::new("doctor")
+                .about("Check skills, commands, secrets and legacy backups without changing files")
+                .after_help(PROFILE_SCOPE)
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
             Command::new("status")
                 .about("Report drift and preview pending changes")
                 .after_help(PROFILE_SCOPE)
@@ -103,6 +109,10 @@ fn run() -> Result<u8, Error> {
             eprintln!("Invalid MCP helper command. See agenthub run-mcp --help or agenthub mcp-headers --help.");
             return Ok(2);
         }
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "doctor") => {
+            eprintln!("Invalid doctor command. See agenthub doctor --help.");
+            return Ok(2);
+        }
         Err(error) => error.exit(),
     };
     let env = HostEnv::from_process();
@@ -114,9 +124,17 @@ fn run() -> Result<u8, Error> {
         return commands::runtime::run(&paths, name, args);
     }
     let paths = match cli.get_one::<PathBuf>("data-dir") {
-        Some(dir) => HostPaths::with_data_dir(&env, dir)?,
-        None => HostPaths::resolve(&env)?,
+        Some(dir) => HostPaths::with_data_dir(&env, dir),
+        None => HostPaths::resolve(&env),
     };
+    if let Some(("doctor", args)) = cli.subcommand() {
+        return Ok(commands::doctor::run(
+            paths.as_ref().ok(),
+            cli.get_one::<PathBuf>("data-dir").map(PathBuf::as_path),
+            args.get_flag("json"),
+        ));
+    }
+    let paths = paths?;
     match cli.subcommand() {
         Some(("secret", args)) => commands::secret::run(&paths, args),
         Some(("adopt", args)) => commands::adopt::run(&paths, args.get_flag("dry-run")),
