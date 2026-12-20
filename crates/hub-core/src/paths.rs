@@ -267,6 +267,22 @@ impl HostPaths {
         self.recheck()
     }
 
+    /// Check both credential destinations before creating even the lock.
+    /// Refuse dangling links as well as redirects to an existing target.
+    pub fn check_secret_paths(&self) -> Result<(), Error> {
+        for name in ["secrets.json", "applied-mcp.json"] {
+            if fs::symlink_metadata(self.data.join(name)).is_ok_and(|m| m.is_symlink()) {
+                return Err(Error::UnsafeDataDirOverlap);
+            }
+            self.runtime_destination(Path::new(name))
+                .map_err(|error| match error {
+                    Error::InvalidDestination => Error::UnsafeDataDirOverlap,
+                    other => other,
+                })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_lock(&self) -> Result<fs::File, Error> {
         let name = Path::new(crate::fs::lock::LOCK_NAME);
         let expected = self.data.join(name);

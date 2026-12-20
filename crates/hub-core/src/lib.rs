@@ -51,6 +51,12 @@ pub enum Error {
     PathChanged,
     #[error("local storage permissions are not private to the current user")]
     InsecurePermissions,
+    #[error("InsecureSecretStorePermissions: private data directory and secret file required")]
+    InsecureSecretStorePermissions,
+    #[error("invalid secret store or secret value")]
+    InvalidSecretStore,
+    #[error("secret is missing or empty")]
+    MissingSecret,
     #[error("another process holds the lock")]
     LockBusy,
     #[error("file kept changing during update")]

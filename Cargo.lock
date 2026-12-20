@@ -246,6 +246,11 @@ dependencies = [
 [[package]]
 name = "hub-secrets"
 version = "0.1.0"
+dependencies = [
+ "hub-core",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "hub-server"
