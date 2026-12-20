@@ -188,10 +188,11 @@ impl HostPaths {
     }
 
     pub fn create_data_dir(&self) -> Result<(), Error> {
+        let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
         self.recheck()?;
         #[cfg(test)]
         tests::run_before_create();
-        permissions::create_private_dir(&self.data, &self.config)?;
+        permissions::create_private_dir(&self.data, &binding)?;
         self.recheck()
     }
 
@@ -238,7 +239,7 @@ fn existing(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
 
 /// Follow links before processing '..'. After a missing component, continue
 /// checking each prefix so '..' can return to a real (possibly linked) path.
-fn resolved(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
+pub(crate) fn resolved(path: &Path, forbidden: Option<&Path>) -> Result<PathBuf, Error> {
     debug_assert!(path.is_absolute());
     let mut result = PathBuf::new();
     for part in path.components() {

@@ -6,7 +6,7 @@ use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
 use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
 
 fn fixture(platform: Platform) -> (tempfile::TempDir, PathBuf, HostEnv) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir();
     let home = temp.path().canonicalize().unwrap();
     let mut env = HostEnv::isolated(&home);
     env.platform = platform;
@@ -200,6 +200,11 @@ fn config_symlink_and_linked_destinations_are_resolved_separately() {
     let config = home.join("tracked");
     fs::create_dir(&config).unwrap();
     fs::create_dir(home.join(".config")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(home.join(".config"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     link_dir(&config, home.join(".config/agenthub")).unwrap();
     assert_overlap(HostPaths::with_data_dir(&env, &config));
     let paths = HostPaths::resolve(&env).unwrap();
@@ -301,4 +306,82 @@ fn native_case_lookup_for_missing_and_existing_roots() {
         HostPaths::with_data_dir(&env, &candidate).unwrap();
     }
     assert_eq!(fs::read_dir(config).unwrap().count(), 0);
+}
+
+#[test]
+fn config_link_swap_before_mkdir_leaves_both_targets_empty() {
+    let (_temp, home, env) = fixture(Platform::Linux);
+    let a = home.join("A");
+    let b = home.join("B");
+    let source = home.join(".config/agenthub");
+    fs::create_dir(home.join(".config")).unwrap();
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    link_dir(&a, &source).unwrap();
+    let paths = HostPaths::with_data_dir(&env, &b.join("new")).unwrap();
+    let new_target = b.clone();
+    BEFORE_CREATE.set(Some(Box::new(move || {
+        #[cfg(unix)]
+        fs::remove_file(&source).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&source).unwrap();
+        link_dir(new_target, source).unwrap();
+    })));
+    assert_overlap(paths.create_data_dir());
+    assert!(!b.join("new").exists(), "B/new was created before refusal");
+    assert_eq!(fs::read_dir(a).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(b).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn search_only_ancestor_allows_disjoint_storage() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = crate::private_tempdir();
+    let ancestor = temp.path().join("search");
+    let home = ancestor.join("private");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    // As the owner, use 0111 to get the same search-only access as a
+    // non-owner below a 0711 parent. Linux CI also supplies the latter.
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111)).unwrap();
+    let result =
+        HostPaths::resolve(&HostEnv::isolated(&home)).and_then(|paths| paths.create_data_dir());
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert!(home.join(".local/share/agenthub").is_dir());
+    assert!(!home.join(".config").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_config_parent_is_refused_before_data_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, home, env) = fixture(Platform::Linux);
+    let parent = home.join(".config");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let paths = HostPaths::resolve(&env).unwrap();
+    assert!(matches!(
+        paths.create_data_dir(),
+        Err(Error::InsecurePermissions)
+    ));
+    assert!(!home.join(".local").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn same_name_config_replacement_changes_identity() {
+    let (_temp, home, env) = fixture(Platform::Linux);
+    let parent = home.join(".config");
+    fs::create_dir(&parent).unwrap();
+    let paths = HostPaths::resolve(&env).unwrap();
+    BEFORE_CREATE.set(Some(Box::new(move || {
+        fs::rename(&parent, parent.with_extension("old")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    })));
+    assert!(matches!(paths.create_data_dir(), Err(Error::PathChanged)));
+    assert!(!home.join(".local").exists());
 }

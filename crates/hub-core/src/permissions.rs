@@ -22,6 +22,7 @@ thread_local! {
 // recycled. Missing names inherit that directory's lookup rules.
 struct Boundary<'a> {
     anchor: fs::File,
+    anchor_path: &'a Path,
     suffix: &'a Path,
 }
 
@@ -31,6 +32,7 @@ impl<'a> Boundary<'a> {
             if ancestor.try_exists()? {
                 return Ok(Self {
                     anchor: platform::open(ancestor)?,
+                    anchor_path: ancestor,
                     suffix: config
                         .strip_prefix(ancestor)
                         .map_err(|_| Error::PathChanged)?,
@@ -84,8 +86,61 @@ pub(crate) fn overlaps(config: &Path, path: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-pub(crate) fn create_private_dir(path: &Path, config: &Path) -> Result<(), Error> {
-    let boundary = Boundary::new(config)?;
+/// Hold the initial config identity across validation and the entire data walk.
+/// A canonical path alone loses the link that selected that directory.
+pub(crate) struct ConfigBinding<'a> {
+    source: &'a Path,
+    config: &'a Path,
+    initial: Boundary<'a>,
+}
+
+impl<'a> ConfigBinding<'a> {
+    pub(crate) fn pin(source: &'a Path, config: &'a Path) -> Result<Self, Error> {
+        Ok(Self {
+            source,
+            config,
+            initial: Boundary::new(config)?,
+        })
+    }
+
+    fn before_create(
+        &self,
+        parent: &fs::File,
+        remaining: &Path,
+        destination: &Path,
+    ) -> Result<Vec<fs::File>, Error> {
+        let live = crate::paths::resolved(self.source, None)?;
+        if live != self.config {
+            return Err(
+                if Boundary::new(&live)?.conflicts(parent, remaining)?
+                    || overlaps(&live, destination)?
+                {
+                    Error::UnsafeDataDirOverlap
+                } else {
+                    Error::PathChanged
+                },
+            );
+        }
+
+        let pins = platform::guard_config(self.source, &live)?;
+        // Newly created shared ancestors can shorten the missing suffix.
+        // The original anchor itself must still name the pinned directory.
+        let current = platform::open(self.initial.anchor_path)?;
+        if platform::identity(&current)? != platform::identity(&self.initial.anchor)? {
+            return Err(Error::PathChanged);
+        }
+        let boundary = Boundary::new(&live)?;
+        if boundary.conflicts(parent, remaining)? {
+            return Err(Error::UnsafeDataDirOverlap);
+        }
+        if crate::paths::resolved(self.source, None)? != live {
+            return Err(Error::PathChanged);
+        }
+        Ok(pins)
+    }
+}
+
+pub(crate) fn create_private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<(), Error> {
     let root = path.ancestors().last().ok_or(Error::InvalidDataDir)?;
     let mut dir = platform::open(root)?;
     let mut parts = path
@@ -93,11 +148,14 @@ pub(crate) fn create_private_dir(path: &Path, config: &Path) -> Result<(), Error
         .map_err(|_| Error::InvalidDataDir)?
         .components();
     loop {
-        if boundary.conflicts(&dir, parts.as_path())? {
+        let remaining = parts.as_path();
+        if binding.initial.conflicts(&dir, remaining)? {
             return Err(Error::UnsafeDataDirOverlap);
         }
         match parts.next() {
-            Some(std::path::Component::Normal(name)) => dir = platform::child(&dir, name)?,
+            Some(std::path::Component::Normal(name)) => {
+                dir = platform::child(&dir, name, || binding.before_create(&dir, remaining, path))?
+            }
             Some(_) => return Err(Error::InvalidDataDir),
             None => break,
         }
@@ -134,15 +192,19 @@ mod tests {
     use super::*;
     use crate::{HostEnv, HostPaths};
 
+    fn create(path: &Path, config: &Path) -> Result<(), Error> {
+        create_private_dir(path, &ConfigBinding::pin(config, config)?)
+    }
+
     #[test]
     fn private_directory_can_be_reopened_but_a_file_cannot() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
         paths.create_data_dir().unwrap();
         paths.create_data_dir().unwrap();
         let file = paths.destination(Path::new("process.lock")).unwrap();
         fs::write(&file, "").unwrap();
-        assert!(create_private_dir(&file, paths.config_dir()).is_err());
+        assert!(create(&file, paths.config_dir()).is_err());
         assert!(assert_private_file(paths.data_dir()).is_err());
     }
 
@@ -150,7 +212,7 @@ mod tests {
     #[test]
     fn requires_owner_only_modes() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
         paths.create_data_dir().unwrap();
         let dir = paths.data_dir();
@@ -177,14 +239,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn protected_current_user_dacl_and_inherited_dacl_refusal() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir();
         let paths = HostPaths::resolve(&HostEnv::isolated(temp.path())).unwrap();
         paths.create_data_dir().unwrap();
         windows::verify_directory(&windows::open(paths.data_dir()).unwrap()).unwrap();
         let child = paths.data_dir().join("inherited");
         fs::create_dir(&child).unwrap();
         assert!(matches!(
-            create_private_dir(&child, paths.config_dir()),
+            create(&child, paths.config_dir()),
             Err(Error::InsecurePermissions)
         ));
         assert!(windows::verify_file(&child.join("absent")).is_err());

@@ -22,14 +22,14 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            CloseHandle, RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
-            UNICODE_STRING,
+            CloseHandle, RtlNtStatusToDosError, GENERIC_ALL, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
+            OBJ_DONT_REPARSE, UNICODE_STRING,
         },
         Security::*,
         Storage::FileSystem::*,
         System::{
             SystemServices::{
-                ACCESS_ALLOWED_ACE_TYPE, FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+                ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, FILE_CS_FLAG_CASE_SENSITIVE_DIR,
                 SECURITY_DESCRIPTOR_REVISION,
             },
             Threading::{GetCurrentProcess, OpenProcessToken},
@@ -107,12 +107,14 @@ fn relative(
     parent: &File,
     name: &OsStr,
     descriptor: Option<&SECURITY_DESCRIPTOR>,
-) -> io::Result<File> {
+    before_call: impl FnOnce() -> Result<Vec<File>, Error>,
+) -> Result<File, Error> {
     let mut units: Vec<_> = name.encode_wide().collect();
     if units.iter().any(|u| matches!(*u, 0 | 47 | 92 | 58)) {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
-    let bytes = u16::try_from(units.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let bytes =
+        u16::try_from(units.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let string = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -138,6 +140,7 @@ fn relative(
     };
     let mut handle = null_mut();
     let mut status = IO_STATUS_BLOCK::default();
+    let _pins = before_call()?;
     // SAFETY: all buffers, the descriptor and parent handle live through
     // this synchronous request. Only success transfers an owned handle.
     unsafe {
@@ -155,9 +158,7 @@ fn relative(
             0,
         );
         if result != 0 {
-            return Err(io::Error::from_raw_os_error(
-                RtlNtStatusToDosError(result) as i32
-            ));
+            return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32).into());
         }
         let file = File::from_raw_handle(handle);
         identity(&file)?;
@@ -165,14 +166,18 @@ fn relative(
     }
 }
 
-pub(super) fn child(parent: &File, name: &OsStr) -> Result<File, Error> {
-    match relative(parent, name, None) {
+pub(super) fn child(
+    parent: &File,
+    name: &OsStr,
+    before_create: impl FnOnce() -> Result<Vec<File>, Error>,
+) -> Result<File, Error> {
+    match relative(parent, name, None, || Ok(Vec::new())) {
         Ok(file) => return Ok(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
     }
     with_descriptor(Kind::Directory.flags(), |sd, _| {
-        Ok(relative(parent, name, Some(sd))?)
+        relative(parent, name, Some(sd), before_create)
     })
 }
 
@@ -265,9 +270,8 @@ pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
     verify(&file, Kind::File)
 }
 
-fn verify(file: &File, kind: Kind) -> Result<(), Error> {
+fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
     const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    let user = current_user()?;
     let mut needed = 0;
     // SAFETY: request the size first, then read into an aligned buffer
     // that stays live for the owner and ACL comparisons.
@@ -285,8 +289,110 @@ fn verify(file: &File, kind: Kind) -> Result<(), Error> {
             needed,
             &mut needed,
         ))?;
-        verify_descriptor(sd, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, kind)
+        Ok(storage)
     }
+}
+
+fn verify(file: &File, kind: Kind) -> Result<(), Error> {
+    let user = current_user()?;
+    let mut storage = security_descriptor(file)?;
+    // SAFETY: both aligned buffers stay live through the comparison.
+    unsafe {
+        verify_descriptor(
+            storage.as_mut_ptr().cast(),
+            (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            kind,
+        )
+    }
+}
+
+// Reject parents where an unrelated principal can replace a config entry
+// or claim a missing name. This permits ordinary inherited read access.
+fn check_parent(parent: &File) -> Result<(), Error> {
+    let user = current_user()?;
+    let mut storage = security_descriptor(parent)?;
+    let sd = storage.as_mut_ptr().cast();
+    const MUTATE: u32 = GENERIC_WRITE
+        | GENERIC_ALL
+        | WRITE_DAC
+        | WRITE_OWNER
+        | DELETE
+        | FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | FILE_DELETE_CHILD;
+    // SAFETY: the owner, DACL and ACEs borrow the OS descriptor buffer.
+    // Only standard allow ACEs are cast to ACCESS_ALLOWED_ACE.
+    unsafe {
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let trusted = |who: PSID| {
+            !who.is_null()
+                && (EqualSid(who, sid) != 0
+                    || IsWellKnownSid(who, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(who, WinBuiltinAdministratorsSid) != 0)
+        };
+        let (mut owner, mut defaulted) = (null_mut(), 0);
+        succeeded(GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted))?;
+        let (mut present, mut acl) = (0, null_mut());
+        succeeded(GetSecurityDescriptorDacl(
+            sd,
+            &mut present,
+            &mut acl,
+            &mut defaulted,
+        ))?;
+        if !trusted(owner) || present == 0 || acl.is_null() {
+            return Err(Error::InsecurePermissions);
+        }
+        for index in 0..(*acl).AceCount {
+            let mut raw = null_mut();
+            succeeded(GetAce(acl, index.into(), &mut raw))?;
+            let header = &*raw.cast::<ACE_HEADER>();
+            if header.AceFlags as u32 & INHERIT_ONLY_ACE != 0
+                || header.AceType as u32 == ACCESS_DENIED_ACE_TYPE
+            {
+                continue;
+            }
+            if header.AceType as u32 != ACCESS_ALLOWED_ACE_TYPE {
+                return Err(Error::InsecurePermissions);
+            }
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            if (*ace).Mask & MUTATE != 0 && !trusted(addr_of_mut!((*ace).SidStart).cast()) {
+                return Err(Error::InsecurePermissions);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Pin every existing component against rename and reparse updates until
+// NtCreateFile completes, including the link itself, not just its target.
+pub(super) fn guard_config(source: &Path, resolved: &Path) -> Result<Vec<File>, Error> {
+    let mut pins = Vec::new();
+    for path in [source, resolved] {
+        let mut need_parent = true;
+        for entry in path.ancestors() {
+            let file = match OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(entry)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if need_parent && entry != path {
+                let parent = open(&std::fs::canonicalize(entry)?)?;
+                check_parent(&parent)?;
+                pins.push(parent);
+                need_parent = false;
+            }
+            pins.push(file);
+        }
+        if source == resolved {
+            break;
+        }
+    }
+    Ok(pins)
 }
 
 // SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.

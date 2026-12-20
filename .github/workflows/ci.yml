@@ -19,6 +19,15 @@ jobs:
       # rustup reads the version and components from rust-toolchain.toml.
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test Linux traversal below a root-owned search-only parent
+        if: runner.os == 'Linux'
+        run: |
+          parent=$(mktemp -d /tmp/agenthub.XXXXXXXX)
+          mkdir -m 0700 "$parent/private"
+          sudo chown root:root "$parent"
+          sudo chmod 0711 "$parent"
+          test ! -r "$parent"
+          echo "TMPDIR=$parent/private" >> "$GITHUB_ENV"
       - run: cargo test --workspace
 
   public-hygiene:
