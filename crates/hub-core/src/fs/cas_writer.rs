@@ -210,7 +210,15 @@ impl CasFileWriter {
                     }
                     snapshot.apply(&file)?;
                     sync_restored_metadata(&file)?;
-                    if !snapshot.still_matches(live)? {
+                    // The first handle is at EOF. Reopen at offset zero to
+                    // detect in-place saves during the blocking metadata sync.
+                    let Some(fresh) = open(&parent, name, false)? else {
+                        continue;
+                    };
+                    if platform::file_identity(&fresh)? != id
+                        || Some(Sha256::digest(read(&fresh)?)) != expected
+                        || !snapshot.still_matches(&fresh)?
+                    {
                         continue;
                     }
                     if !parent.matches(&sibling, temp.id)? {
@@ -264,6 +272,8 @@ fn sync_restored_metadata(file: &File) -> io::Result<()> {
     if tests::FAIL_METADATA_SYNC.take() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
+    #[cfg(test)]
+    tests::during_metadata_sync();
     file.sync_all()
 }
 

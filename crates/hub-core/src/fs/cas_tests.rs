@@ -577,6 +577,14 @@ thread_local! {
     static BEFORE_READ:std::cell::RefCell<Option<Box<dyn FnOnce()+Send>>>=const{std::cell::RefCell::new(None)};
     static OBSERVATIONS:std::cell::RefCell<Option<Vec<Observation>>>=const{std::cell::RefCell::new(None)};
     pub(super) static FAIL_METADATA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DURING_METADATA_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+pub(super) fn during_metadata_sync() {
+    if let Some(action) = DURING_METADATA_SYNC.take() {
+        thread::spawn(action).join().unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -722,4 +730,36 @@ fn r3_warn_002_metadata_sync_failure_discards_edit() {
         platform::file_identity(&original).unwrap(),
         platform::file_identity(&File::open(&path).unwrap()).unwrap()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_block_010_rebases_in_place_save_during_metadata_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::private_tempdir();
+    let path = dir.path().join("target");
+    fs::write(&path, "old").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    xattr::set(&path, "user.agenthub", b"preserved").unwrap();
+    let access = platform::Access::snapshot(&File::open(&path).unwrap()).unwrap();
+
+    // Overwrite the same three bytes without truncating or replacing the inode.
+    let mut harness = File::options().write(true).open(&path).unwrap();
+    DURING_METADATA_SYNC.set(Some(Box::new(move || harness.write_all(b"new").unwrap())));
+    let mut calls = 0;
+    CasFileWriter::default()
+        .update(&path, |input| {
+            calls += 1;
+            let mut output = input.unwrap().to_vec();
+            output.push(b'!');
+            Ok(output)
+        })
+        .unwrap();
+
+    assert_eq!(
+        (calls, fs::read_to_string(&path).unwrap()),
+        (2, "new!".to_owned())
+    );
+    assert!(access.still_matches(&File::open(&path).unwrap()).unwrap());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
