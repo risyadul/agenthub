@@ -45,10 +45,32 @@ impl std::str::FromStr for Resolution {
     }
 }
 
+pub struct Collision {
+    /// Choices are keyed by the desired server ID, even after a rename.
+    source: String,
+    /// Exact spelling in the harness, used for preview correlation.
+    live: String,
+}
+
+#[derive(Serialize)]
+pub struct CollisionLabels<'a> {
+    pub source: &'a str,
+    pub live: &'a str,
+}
+
+impl std::fmt::Display for CollisionLabels<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FIRST_SYNC_COLLISION {} (source {})",
+            self.live, self.source
+        )
+    }
+}
+
 pub struct Plan {
     pub patch: FilePatch,
-    /// Exact live spellings so diagnostics can share preview labels.
-    pub collisions: Vec<String>,
+    pub collisions: Vec<Collision>,
     pub reload: ReloadRequirement,
 }
 
@@ -150,8 +172,12 @@ impl Target<'_> {
                     && !matches!(resolution, Some(Resolution::Takeover)))
             {
                 unresolved.insert(name.to_ascii_lowercase());
-                collisions.push(key);
-                collisions.extend(matches.cloned());
+                for live in std::iter::once(key).chain(matches.cloned()) {
+                    collisions.push(Collision {
+                        source: source.clone(),
+                        live,
+                    });
+                }
                 continue;
             }
             preserve_mutable(&mut value, live, self.mutable);
@@ -341,11 +367,12 @@ pub fn patched(
 pub struct DisplayNames(BTreeMap<String, String>);
 
 impl DisplayNames {
-    pub fn new(entries: &Entries, patch: &FilePatch) -> Self {
+    pub fn new(entries: &Entries, patch: &FilePatch, collisions: &[Collision]) -> Self {
         let keys: BTreeSet<_> = entries
             .keys()
             .chain(patch.edits.keys())
             .chain(patch.before.keys.keys())
+            .chain(collisions.iter().map(|c| &c.source))
             .collect();
         let mut index = 0;
         Self(
@@ -361,6 +388,13 @@ impl DisplayNames {
                 })
                 .collect(),
         )
+    }
+
+    pub fn collision(&self, collision: &Collision) -> CollisionLabels<'_> {
+        CollisionLabels {
+            source: self.get(&collision.source),
+            live: self.get(&collision.live),
+        }
     }
 
     pub fn get(&self, key: &str) -> &str {

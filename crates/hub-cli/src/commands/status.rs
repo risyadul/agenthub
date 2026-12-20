@@ -15,7 +15,8 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         return Ok(0);
     };
     let plan = session.plan(&Default::default())?;
-    let names = planner::DisplayNames::new(&session.entries, &plan.patch);
+    let names = planner::DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
+    let collisions: Vec<_> = plan.collisions.iter().map(|c| names.collision(c)).collect();
     let drift: std::collections::BTreeMap<_, _> = session
         .ownership
         .drift(
@@ -37,7 +38,8 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             json!({
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
-                "drift":drift,"FIRST_SYNC_COLLISION":plan.collisions.iter().map(|id| names.get(id)).collect::<Vec<_>>(),
+                "drift":drift,"collisions":collisions,
+                "FIRST_SYNC_COLLISION":collisions.iter().map(|c| c.live).collect::<Vec<_>>(),
                 "preview":names.preview(&session.entries),"diff":diff,
                 "unsafe_for_backup":plan.unsafe_for_backup(),
             })
@@ -56,8 +58,8 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
                 println!("Close or reload Claude Code, then run agenthub sync.");
             }
         }
-        for id in &plan.collisions {
-            println!("FIRST_SYNC_COLLISION {}", names.get(id));
+        for collision in collisions {
+            println!("{collision}");
         }
         print!("{diff}");
         if plan.unsafe_for_backup() {

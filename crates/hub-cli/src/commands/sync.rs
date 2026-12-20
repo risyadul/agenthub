@@ -41,9 +41,18 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     }
     let plan = session.plan(&choices)?;
     if !plan.collisions.is_empty() {
-        let names = DisplayNames::new(&session.entries, &plan.patch);
-        for id in &plan.collisions {
-            eprintln!("FIRST_SYNC_COLLISION {}. Use --collision SERVER=takeover, rename:ALIAS or exclude.",names.get(id));
+        let names = DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
+        for collision in &plan.collisions {
+            let labels = names.collision(collision);
+            let source = if validate_id(labels.source).is_ok() {
+                labels.source
+            } else {
+                "SERVER"
+            };
+            eprintln!(
+                "{labels}. Use --collision {source}=rename:ALIAS or --collision {source}=exclude. \
+                 To replace the entry named {source}, use --collision {source}=takeover."
+            );
         }
         return Ok(2);
     }

@@ -202,7 +202,11 @@ pub trait HarnessAdapter {
             patch,
             self.capabilities().app_mutable_subfields,
         )?;
-        Ok(planner::DisplayNames::new(entries, patch).json_diff(entries, &after, self.id().name()))
+        Ok(planner::DisplayNames::new(entries, patch, &[]).json_diff(
+            entries,
+            &after,
+            self.id().name(),
+        ))
     }
 
     fn check_absence(
