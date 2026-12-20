@@ -241,7 +241,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
 
 /// Keep the original preimage for the harness CAS only. Validate the entire
 /// sanitized inverse before storing even one backup credential.
-fn prepare_takeover(
+pub(super) fn prepare_takeover(
     journal: &mut Journal,
     live: &mut FilePatch,
     choices: &BTreeMap<String, Resolution>,

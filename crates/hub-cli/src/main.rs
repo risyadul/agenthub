@@ -19,6 +19,16 @@ fn run() -> Result<u8, Error> {
                 .help("Absolute path to private runtime data"),
         )
         .subcommand(
+            Command::new("adopt")
+                .about("Import existing MCP servers and skills by exact name")
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview without creating files or acquiring a lock"),
+                ),
+        )
+        .subcommand(
             Command::new("init")
                 .about("Create missing configuration files and private runtime storage"),
         )
@@ -99,6 +109,7 @@ fn run() -> Result<u8, Error> {
     };
     match cli.subcommand() {
         Some(("secret", args)) => commands::secret::run(&paths, args),
+        Some(("adopt", args)) => commands::adopt::run(&paths, args.get_flag("dry-run")),
         Some(("init", _)) => commands::init::run(&paths),
         Some(("status", args)) => commands::status::run(&paths, args.get_flag("json")),
         Some(("sync", args)) => commands::sync::run(

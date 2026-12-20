@@ -1,3 +1,4 @@
+pub mod adopt;
 pub mod init;
 mod mcp_headers;
 pub mod rollback;
