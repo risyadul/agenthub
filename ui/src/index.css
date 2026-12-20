@@ -5,6 +5,7 @@
 @import './relay.css';
 @import './small.css';
 @import './views.css';
+@import './review.css';
 @layer base {
   :root {
     --mono: 'IBM Plex Mono', monospace;
