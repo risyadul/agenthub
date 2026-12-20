@@ -313,6 +313,15 @@ impl HostPaths {
         self.recheck()
     }
 
+    /// A lock verifier may run during preview. If the root disappeared
+    /// after locking, never recreate any component on the way to the check.
+    pub(crate) fn verify_data_dir(&self) -> Result<(), Error> {
+        let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
+        self.recheck()?;
+        permissions::private_dir(&self.data, &binding, false)?;
+        self.recheck()
+    }
+
     pub fn create_data_dir(&self) -> Result<(), Error> {
         let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
         self.recheck()?;

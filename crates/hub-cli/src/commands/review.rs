@@ -20,7 +20,21 @@ pub(super) fn summary(session: &Session<'_>, patch: &FilePatch, applied: bool) -
         native: String::new(),
         changed: session.rewrite || !patch.edits.is_empty() || patch.before != patch.after,
         collisions: Vec::new(),
-        notices: session.notices.iter().map(|s| redact::text(s)).collect(),
+        notices: session
+            .notices
+            .iter()
+            .map(|s| {
+                // Keep known reason codes outside the opaque-value filter.
+                if let Some((name, _)) = s.split_once(" SKIPPED_NO_HEADERS_HELPER ") {
+                    format!(
+                        "{} SKIPPED_NO_HEADERS_HELPER — Antigravity cannot supply secret headers.",
+                        redact::text(name)
+                    )
+                } else {
+                    redact::text(s.strip_prefix(&format!("{} ", id.name())).unwrap_or(s))
+                }
+            })
+            .collect(),
         restart: (applied && (session.rewrite || !patch.edits.is_empty())).then(|| restart.into()),
     }
 }
@@ -57,6 +71,15 @@ fn history(store: &Store<'_>, report: &mut Review) -> Result<(), Error> {
     for id in store.ledger.active.iter().rev() {
         let journal = store.journal(id)?;
         let file = journal.files.first();
+        // Don't offer an older inverse that overlaps newer edits.
+        let available = match file {
+            Some(file) => store.check_rollback_history(id, file),
+            None => store.check_skill_history(id),
+        };
+        if matches!(available, Err(Error::StaleTransaction)) {
+            continue;
+        }
+        available?;
         report.rollback.push(Transaction {
             id: id.clone(),
             target: file.map_or("skills", |f| f.harness.name()).into(),
@@ -102,6 +125,11 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
         operation,
         Operation::Sync { dry: true, .. } | Operation::Eject { dry: true, .. }
     );
+    paths.check_config_dir()?;
+    hub_core::skills::direct(&paths.config_dir().join("hub.toml"))?;
+    if matches!(operation, Operation::Sync { .. }) {
+        hub_core::skills::direct(&paths.config_dir().join("mcp.toml"))?;
+    }
     hub_adapters::skills::guard_mounts(paths)?;
     let mut store = if dry {
         Store::try_preview(paths)?
@@ -144,18 +172,29 @@ pub(super) fn dashboard(paths: &HostPaths, operation: Operation) -> Result<Revie
                         return Err(Error::NotSynced);
                     }
                 }
-                eject::execute(
+                let result = eject::execute(
                     paths,
                     store,
                     eject::Options {
                         server: server.as_deref(),
                         policy,
                         copy,
-                        inherit: false,
+                        // Matching env:// keys must remain inherited on
+                        // Antigravity. Never read the dashboard environment.
+                        inherit: policy == hub_core::eject::Policy::Plaintext,
                         dry,
                     },
                     &mut report,
-                )?;
+                );
+                // A binding that cannot be expressed in one target must
+                // not prevent choosing a different scope or the omit policy.
+                if dry && matches!(result, Err(Error::UnsupportedBinding)) {
+                    report.harnesses.clear();
+                    report.blocked = true;
+                    report.notices.push("This credential policy cannot represent all selected bindings. Choose another server or remove secret-bearing entries.".into());
+                } else {
+                    result?;
+                }
             } else if server.is_some() {
                 return Err(Error::NotSynced);
             }
@@ -297,6 +336,21 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_redirected_config_before_creating_a_lock() {
+        let (home, paths) = fixture();
+        let mcp = paths.config_dir().join("mcp.toml");
+        let outside = home.path().join("outside");
+        fs::rename(&mcp, &outside).unwrap();
+        std::os::unix::fs::symlink(outside, mcp).unwrap();
+        for dry in [true, false] {
+            assert!(dashboard(&paths, sync(dry, None)).is_err());
+        }
+        assert!(!paths.data_dir().join("process.lock").exists());
+        assert!(!home.path().join(".claude.json").exists());
+    }
+
     #[test]
     fn scoped_collisions_and_placeholder_inverse() {
         for choice in ["exclude", "rename:guide", "takeover"] {
@@ -310,7 +364,7 @@ mod tests {
             let preview = dashboard(&paths, sync(true, None)).unwrap();
             assert_eq!(preview.harnesses[0].collisions, ["docs"]);
             let preview = dashboard(&paths, sync(true, Some(choice))).unwrap();
-            assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+            assert!(fs::read_to_string(&target).unwrap() == raw);
             assert!(!paths.data_dir().join("process.lock").exists());
             let diff = &preview.harnesses[0].diff;
             assert!(!diff.contains("//") && !diff.contains(&secret));

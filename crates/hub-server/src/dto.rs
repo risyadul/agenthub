@@ -129,6 +129,7 @@ pub struct Review {
     pub transactions: Vec<String>,
     pub servers: Vec<String>,
     pub managed_skills: bool,
+    pub blocked: bool,
 }
 
 #[derive(Serialize)]

@@ -185,18 +185,22 @@ pub(crate) fn prepare_harness_parent(
 }
 
 pub(crate) fn create_private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<(), Error> {
-    private_dir(path, binding).map(drop)
+    private_dir(path, binding, true).map(drop)
 }
 
 pub(crate) fn lock_file(path: &Path, binding: &ConfigBinding<'_>) -> Result<fs::File, Error> {
     let parent = path.parent().ok_or(Error::InvalidDestination)?;
-    let dir = private_dir(parent, binding)?;
+    let dir = private_dir(parent, binding, true)?;
     let name = Path::new("process.lock");
     let _pins = binding.before_create(&dir, name, path)?;
     platform::lock_file(&dir)
 }
 
-fn private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<fs::File, Error> {
+pub(crate) fn private_dir(
+    path: &Path,
+    binding: &ConfigBinding<'_>,
+    create: bool,
+) -> Result<fs::File, Error> {
     let root = path.ancestors().last().ok_or(Error::InvalidDataDir)?;
     let mut dir = platform::open(root)?;
     let mut parts = path
@@ -210,7 +214,12 @@ fn private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<fs::File, Err
         }
         match parts.next() {
             Some(std::path::Component::Normal(name)) => {
-                dir = platform::child(&dir, name, || binding.before_create(&dir, remaining, path))?
+                dir = platform::child(&dir, name, || {
+                    if !create {
+                        return Err(Error::PathChanged);
+                    }
+                    binding.before_create(&dir, remaining, path)
+                })?
             }
             Some(_) => return Err(Error::InvalidDataDir),
             None => break,
