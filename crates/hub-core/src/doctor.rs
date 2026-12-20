@@ -3,7 +3,7 @@
 use crate::{
     config::{effective_name, validate_id, Config, Kind, SecretUri},
     permissions::platform::{self, Parent},
-    redact,
+    redact, skills,
     state::{AppliedSnapshot, BackupSecretUri, HarnessId, Journal, Ledger, RuntimeSpec},
     Error, HostPaths,
 };
@@ -105,7 +105,7 @@ fn open(path: &Path) -> Result<fs::File, Error> {
     let name = path.file_name().ok_or(Error::InvalidDestination)?;
     let parent = Parent::pin(dir)?;
     let file = parent.target(name, false)?;
-    platform::check_plugin_file(&file)?;
+    platform::require_single_link(&file)?;
     #[cfg(windows)]
     platform::check_single_stream(&file)?;
     parent.verify(dir)?;
@@ -222,7 +222,7 @@ impl Checks {
 
     fn storage(&mut self, paths: &HostPaths) {
         let dir = match Parent::pin(paths.data_dir()) {
-            Ok(dir) if private_dir(dir.dir()) => dir,
+            Ok(dir) if crate::permissions::check_private_directory(dir.dir()).is_ok() => dir,
             Err(e) if missing(&e) => {
                 self.report.issue(
                     "data_missing",
@@ -374,76 +374,6 @@ impl Checks {
                 "Missing rollback key in secrets.json.",
             );
         }
-    }
-}
-
-#[cfg(unix)]
-fn private_dir(dir: &fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions. Parent::pin also checks macOS ACLs.
-    dir.metadata()
-        .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700)
-}
-
-#[cfg(windows)]
-fn private_dir(dir: &fs::File) -> bool {
-    use std::{
-        mem::size_of,
-        ptr::{addr_of_mut, null_mut},
-    };
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        Security::*,
-        Storage::FileSystem::FILE_ALL_ACCESS,
-        System::{
-            SystemServices::ACCESS_ALLOWED_ACE_TYPE,
-            Threading::{GetCurrentProcess, OpenProcessToken},
-        },
-    };
-    // The storage initializer's directory check is private to the creating
-    // walk. Inspect the existing descriptor without entering that walk.
-    let Ok(mut descriptor) = platform::security_descriptor(dir) else {
-        return false;
-    };
-    let sd = descriptor.as_mut_ptr().cast();
-    let bytes = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
-    let mut user = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let (mut token, mut owner, mut acl, mut raw) = (null_mut(), null_mut(), null_mut(), null_mut());
-    let (mut written, mut defaulted, mut present, mut control, mut revision) = (0, 0, 0, 0, 0);
-    // SAFETY: kernel-provided descriptors and token data stay aligned and
-    // live until both SID comparisons finish. Check each output before use.
-    unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            bytes as u32,
-            &mut written,
-        );
-        CloseHandle(token);
-        if ok == 0
-            || GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
-            || owner.is_null()
-            || GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
-            || control & SE_DACL_PROTECTED == 0
-            || GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0
-            || present == 0
-            || acl.is_null()
-            || (*acl).AceCount != 1
-            || GetAce(acl, 0, &mut raw) == 0
-        {
-            return false;
-        }
-        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
-        EqualSid(owner, sid) != 0
-            && (*ace).Header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE
-            && (*ace).Header.AceFlags as u32 == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-            && (*ace).Mask == FILE_ALL_ACCESS
-            && EqualSid(addr_of_mut!((*ace).SidStart).cast(), sid) != 0
     }
 }
 
@@ -709,7 +639,7 @@ fn open_backup(path: &Path) -> Result<fs::File, Error> {
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidDestination);
     }
-    platform::check_plugin_file(&file)?;
+    platform::require_single_link(&file)?;
     Ok(file)
 }
 
@@ -738,6 +668,50 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, Error> {
         .collect::<Vec<_>>();
     files.sort();
     Ok(files)
+}
+
+// An adopted mount grants access only to the named children. Never
+// enumerate the whole mount as a fallback for an empty or invalid filter.
+fn external_roots(paths: &HostPaths, source: &toml_edit::Table) -> Result<Vec<PathBuf>, Error> {
+    let raw = source
+        .get("path")
+        .and_then(Item::as_str)
+        .ok_or(Error::InvalidSkill)?;
+    let root = match raw.strip_prefix("~/") {
+        Some(suffix) => paths.home()?.join(suffix),
+        None => PathBuf::from(raw),
+    };
+    let root = home_path(paths, &root);
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || !skills::plain(&fs::symlink_metadata(&root)?)
+        || !root.is_dir()
+    {
+        return Err(Error::InvalidSkill);
+    }
+    skills::disjoint(&root, paths.config_dir())?;
+    skills::disjoint(&root, paths.data_dir())?;
+    let Some(include) = source.get("include") else {
+        return Ok(vec![root]);
+    };
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in include.as_array().ok_or(Error::InvalidSkill)? {
+        let name = entry.as_str().ok_or(Error::InvalidSkill)?;
+        skills::validate_name(name)?;
+        let child = root.join(name);
+        if !seen.insert(name.to_ascii_lowercase())
+            || !skills::plain(&fs::symlink_metadata(&child)?)
+            || !child.is_dir()
+            || child.join("SKILL.md").symlink_metadata().is_err()
+        {
+            return Err(Error::InvalidSkill);
+        }
+        selected.push(child);
+    }
+    Ok(selected)
 }
 
 impl Checks {
@@ -769,25 +743,22 @@ impl Checks {
         }) {
             for (i, source) in sources.iter().enumerate() {
                 let label = format!("skills.external_sources #{}", i + 1);
-                let path = source
-                    .get("path")
-                    .and_then(Item::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|raw| {
-                        if let (Some(suffix), Ok(home)) = (raw.strip_prefix("~/"), paths.home()) {
-                            home.join(suffix)
-                        } else {
-                            paths.config_dir().join(raw)
+                match external_roots(paths, source) {
+                    Ok(dirs) => {
+                        for (index, dir) in dirs.into_iter().enumerate() {
+                            let source = if source.contains_key("include") {
+                                format!("{label} include #{}", index + 1)
+                            } else {
+                                label.clone()
+                            };
+                            roots.push((source, dir));
                         }
-                    });
-                if let Some(dir) = path.filter(|p| p.is_dir() && !p.is_symlink()) {
-                    roots.push((label, home_path(paths, &dir)));
-                } else {
-                    self.report.issue(
+                    }
+                    Err(_) => self.report.issue(
                         "skill_source",
                         &label,
-                        "External skills directory is missing or invalid.",
-                    );
+                        "External skills directory or include list is missing or invalid.",
+                    ),
                 }
             }
         }
@@ -798,8 +769,10 @@ impl Checks {
             let mut stack = vec![root];
             let mut ordinal = 0;
             while let Some(path) = stack.pop() {
-                if path.is_symlink() {
-                    if fs::metadata(&path).is_err() {
+                // Windows junctions are also managed skill links. Check their
+                // targets for liveness without descending through reparse points.
+                if path.symlink_metadata().is_ok_and(|m| !skills::plain(&m)) {
+                    if skills::linker::live_tier(&path).is_err() || fs::metadata(&path).is_err() {
                         self.report.issue(
                             "skill_dangling",
                             &label,
@@ -1180,6 +1153,24 @@ fn secret_pattern(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn doctor_r4_managed_junction_is_checked_without_descending() {
+        let tmp = crate::private_tempdir();
+        let home = tmp.path().canonicalize().unwrap();
+        let paths = HostPaths::resolve(&crate::HostEnv::isolated(&home)).unwrap();
+        let source = home.join("kit/demo");
+        let link = home.join(".claude/skills/demo");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(source.join("SKILL.md"), "Outside the scanned roots").unwrap();
+        junction::create(&source, &link).unwrap();
+        let mut checks = Checks::default();
+        checks.skills(&paths, None);
+        assert!(checks.report.diagnostics.is_empty());
+        assert!(junction::exists(&link).unwrap());
+    }
 
     #[test]
     fn doctor_r1_block_003_open_handle_growth_stops_after_one_extra_byte() {

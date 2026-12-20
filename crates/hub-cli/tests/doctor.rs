@@ -81,6 +81,28 @@ impl Home {
             .unwrap();
     }
 
+    fn command(&self) -> Command {
+        let root = self.root.path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agenthub"));
+        cmd.current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("APPDATA", root.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", root.join("AppData/Local"))
+            .env("CODEX_HOME", root.join("custom"))
+            .env("PATH", root.join("bin"))
+            .env("EMPTY", "")
+            .env("PRESENT", "SYNTHETIC");
+        cmd
+    }
+
+    // Wait for each writer to release its process lock before inspecting files.
+    fn prepare(&self, args: &[&str]) {
+        let result = self.command().args(args).output().unwrap();
+        assert!(result.status.success(), "fixture command failed: {args:?}");
+    }
+
     fn check(&self, expected: &[&str]) -> Value {
         self.run(expected, &[])
     }
@@ -95,19 +117,8 @@ impl Home {
         let before = snapshot(root);
         let mut report = Value::Null;
         for json in [false, true] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_agenthub"));
-            cmd.current_dir(root)
-                .env_clear()
-                .env("HOME", root)
-                .env("USERPROFILE", root)
-                .env("APPDATA", root.join("AppData/Roaming"))
-                .env("LOCALAPPDATA", root.join("AppData/Local"))
-                .env("CODEX_HOME", root.join("custom"))
-                .env("PATH", root.join("bin"))
-                .env("EMPTY", "")
-                .env("PRESENT", "SYNTHETIC")
-                .arg("doctor")
-                .args(extra);
+            let mut cmd = self.command();
+            cmd.arg("doctor").args(extra);
             if json {
                 cmd.arg("--json");
             }
@@ -724,4 +735,125 @@ fn doctor_r2_warn_003_empty_and_unterminated_quotes() {
             check_description(description, newline, false);
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_r4_adopted_mount_checks_only_included_skills() {
+    use std::os::unix::fs::symlink;
+    let home = Home::configured();
+    let root = home.root.path().canonicalize().unwrap();
+    let skills = root.join(".claude/skills");
+    fs::create_dir_all(&skills).unwrap();
+    let selected = root.join("kit/selected");
+    write(
+        selected.join("SKILL.md"),
+        "---\nname: selected\ndescription: Example\n---\n",
+    );
+    write(root.join("kit/other/SKILL.md"), "Unrelated file");
+    symlink(root.join("missing"), root.join("kit/other/broken")).unwrap();
+    symlink(&selected, skills.join("selected")).unwrap();
+    symlink(root.join("missing"), skills.join("broken")).unwrap();
+    home.prepare(&["adopt"]);
+    let hub = fs::read_to_string(home.paths.config_dir().join("hub.toml")).unwrap();
+    assert!(hub.contains("include") && hub.contains("selected"));
+    assert!(home.paths.data_dir().join("dangling-skills.json").is_file());
+    let report = home.check(&["skill_dangling"]);
+    assert_eq!(count(&report, "skill_dangling"), 1);
+    assert_eq!(count(&report, "skill_frontmatter"), 0);
+    fs::remove_file(skills.join("broken")).unwrap();
+    home.check(&[]);
+    write(selected.join("SKILL.md"), "Missing header");
+    assert_eq!(
+        count(&home.check(&["skill_frontmatter"]), "skill_frontmatter"),
+        1
+    );
+}
+
+#[test]
+fn doctor_r4_include_cannot_expand_to_siblings_or_escape_the_mount() {
+    let home = Home::configured();
+    let root = home.root.path();
+    write(root.join("kit/other/SKILL.md"), "Unrelated");
+    write(root.join("outside/SKILL.md"), "Unrelated");
+    let config = home.paths.config_dir().join("hub.toml");
+    for include in ["[]", "['../outside']", "[false]", "'other'", "['missing']"] {
+        write(&config,format!("schema_version=1\n[[skills.external_sources]]\nid='kit'\npath='~/kit'\ninclude={include}\n"));
+        if include == "[]" {
+            home.check(&[]);
+        } else {
+            let report = home.check(&["skill_source"]);
+            assert_eq!(count(&report, "skill_frontmatter"), 0);
+        }
+    }
+}
+
+#[test]
+fn doctor_r4_sync_and_eject_journals_remain_readable() {
+    let home = Home::configured();
+    let config = home.paths.config_dir();
+    write(config.join("hub.toml"),"schema_version=1\nenabled_harnesses=['claude']\n[skills.overrides.guide]\nmanual_only=true\nhide_from_menu=true\n");
+    let markdown = config.join("skills/guide/SKILL.md");
+    write(&markdown, "---\nname: guide\ndescription: Example\n---\n");
+    write(
+        config.join("mcp.toml"),
+        r#"schema_version=1
+[servers.direct]
+url="https://example.invalid/direct"
+[servers.private]
+url="https://example.invalid/service"
+secret_headers={Input="env://PRESENT"}
+[servers.other]
+url="https://example.invalid/other"
+"#,
+    );
+    let target = home
+        .root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".claude.json");
+    CasFileWriter::default()
+        .update(&target, |_| {
+            Ok(br#"{"mcpServers":{"other":{"command":"external"}}}"#.to_vec())
+        })
+        .unwrap();
+    home.prepare(&["sync", "--collision", "other=exclude"]);
+    assert!(fs::read_to_string(&markdown)
+        .unwrap()
+        .contains("disable-model-invocation: true"));
+    assert!(home
+        .root
+        .path()
+        .join(".claude/skills/guide/SKILL.md")
+        .is_file());
+    home.check(&[]);
+    home.prepare(&["eject", "other"]);
+    home.check(&[]);
+    home.prepare(&["eject", "--all", "--secrets", "omit", "--copy-skills"]);
+    home.check(&[]);
+    let data = home.paths.data_dir();
+    let ledger: hub_core::state::Ledger =
+        serde_json::from_slice(&fs::read(data.join("state.json")).unwrap()).unwrap();
+    let journals: Vec<hub_core::state::Journal> = ledger
+        .active
+        .iter()
+        .map(|tx| {
+            serde_json::from_slice(
+                &fs::read(data.join("backups").join(format!("{tx}.journal.json"))).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(journals
+        .iter()
+        .any(|j| j.skills.is_some() && !j.detached_skills));
+    assert!(journals.iter().any(|j| j.detached_skills));
+    assert!(journals
+        .iter()
+        .any(|j| j.omitted_secrets && j.detached.contains_key("direct")));
+    assert!(journals
+        .iter()
+        .flat_map(|j| &j.files)
+        .any(|f| f.edits.is_empty() && !f.before.choices.is_empty() && f.after.choices.is_empty()));
 }
