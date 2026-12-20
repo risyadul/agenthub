@@ -42,17 +42,17 @@ export function EjectDialog({ close, refresh }: Props & { close: () => void }) {
   async function eject() {
     lock(true)
     try {
-      finish(
-        await api<Review>('eject', 'POST', {
-          ...options,
-          dry_run: false,
-          revision: current?.revision,
-          confirmed: true,
-          confirm_plaintext: plain && ok,
-        }),
-      )
-      modal.current?.scrollTo(0, 0)
+      const result = await api<Review>('eject', 'POST', {
+        ...options,
+        dry_run: false,
+        revision: current?.revision,
+        confirmed: true,
+        confirm_plaintext: plain && ok,
+      })
+      // Finish the inventory read before another operation can start.
       await refresh()
+      finish(result)
+      modal.current?.scrollTo(0, 0)
     } catch (e) {
       if (e instanceof StoreBusy) {
         scope('')
