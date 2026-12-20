@@ -41,9 +41,6 @@ jobs:
     needs: plan
     name: ${{ matrix.label }} / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -82,8 +79,45 @@ jobs:
           if [[ $RUNNER_OS == Windows ]]; then binary=agenthub.exe; fi
           cp "target/$TARGET/release/$binary" bin/
 
+      - name: Check stripped size, CLI and embedded UI
+        shell: bash
+        run: |
+          python=python3
+          if [[ $RUNNER_OS == Windows ]]; then python=python; fi
+          "$python" scripts/ci/release-smoke.py bin/agenthub*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: bin/
+          if-no-files-found: error
+
+  sign:
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true' && !startsWith(needs.plan.outputs.tag, 'v0.1.') && vars.ENABLE_RELEASE_SIGNING == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: windows-11-arm, target: aarch64-pc-windows-msvc}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: bin/
       - name: Optional Developer ID signing and notarization
-        if: runner.os == 'macOS' && needs.plan.outputs.publish == 'true' && !startsWith(needs.plan.outputs.tag, 'v0.1.') && vars.ENABLE_RELEASE_SIGNING == 'true'
+        id: apple
+        if: runner.os == 'macOS'
+        shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -93,11 +127,28 @@ jobs:
           PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           [[ -n "$APPLE_CERTIFICATE" ]] || exit 0
+          chmod +x bin/agenthub
           keychain="$RUNNER_TEMP/release.keychain-db"
           cert="$RUNNER_TEMP/release.p12"
-          trap 'rm -f "$cert"; security delete-keychain "$keychain"' EXIT
+          existing_keychains=()
+          keychain_list=$(security list-keychains -d user)
+          while read -r entry; do
+            [[ -n "$entry" ]] || continue
+            entry=${entry#\"}
+            existing_keychains+=("${entry%\"}")
+          done <<< "$keychain_list"
+          cleanup() {
+            if (( ${#existing_keychains[@]} )); then
+              security list-keychains -d user -s "${existing_keychains[@]}" || true
+            fi
+            security delete-keychain "$keychain" || true
+            rm -f "$cert"
+          }
+          trap cleanup EXIT
           pass=$(openssl rand -hex 32)
           security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
           security unlock-keychain -p "$pass" "$keychain"
           printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$cert"
           security import "$cert" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
@@ -107,10 +158,11 @@ jobs:
           xcrun notarytool submit "$RUNNER_TEMP/notary.zip" --apple-id "$APPLE_ID" \
             --team-id "$TEAM_ID" --password "$PASSWORD" --wait --output-format json > "$RUNNER_TEMP/result.json"
           jq -e '.status == "Accepted"' "$RUNNER_TEMP/result.json"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Check for SignPath Foundation credentials
         id: signpath
-        if: runner.os == 'Windows' && needs.plan.outputs.publish == 'true' && !startsWith(needs.plan.outputs.tag, 'v0.1.') && vars.ENABLE_RELEASE_SIGNING == 'true'
+        if: runner.os == 'Windows'
         shell: bash
         env:
           TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -138,20 +190,26 @@ jobs:
           if ((Get-AuthenticodeSignature signed/agenthub.exe).Status -ne 'Valid') { throw 'Invalid signature' }
           Move-Item -Force signed/agenthub.exe bin/agenthub.exe
 
-      - name: Check stripped size, CLI and embedded UI
+      - name: Check signed binary
+        id: smoke
+        if: steps.apple.outputs.signed == 'true' || steps.signpath.outputs.enabled == 'true'
         shell: bash
         run: |
-          python=python3
-          if [[ $RUNNER_OS == Windows ]]; then python=python; fi
-          "$python" scripts/ci/release-smoke.py bin/agenthub*
+          if [[ $RUNNER_OS == Windows ]]; then
+            python scripts/ci/release-smoke.py bin/agenthub.exe
+          else
+            python3 scripts/ci/release-smoke.py bin/agenthub
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.smoke.outcome == 'success'
         with:
-          name: ${{ matrix.target }}
+          name: signed-${{ matrix.target }}
           path: bin/
           if-no-files-found: error
 
   package:
-    needs: [plan, build]
+    needs: [plan, build, sign]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -160,6 +218,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: inputs
+      - name: Overlay signed binaries and restore Unix executable bits
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for signed in inputs/signed-*; do
+            target=${signed#inputs/signed-}
+            cp "$signed"/* "inputs/$target/"
+          done
+          for binary in inputs/*/agenthub; do
+            chmod +x "$binary"
+          done
       - name: Package all targets with cargo-dist 0.34.0
         env:
           TAG: ${{ needs.plan.outputs.tag }}
