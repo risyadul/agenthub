@@ -1235,10 +1235,12 @@ fn r1_interrupted_backup_preparation_is_recovered_under_lock() {
         }
     }
     f.run(&["rollback", "--prune"], 0);
-    let store = Store::open(&f.paths).unwrap();
-    assert!(store.journal("kept").is_ok());
-    let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
-    assert_eq!(secrets.list().unwrap(), [valid, active]);
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.journal("kept").is_ok());
+        let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        assert_eq!(secrets.list().unwrap(), [valid, active]);
+    }
     f.check_storage();
 }
 
@@ -1289,11 +1291,13 @@ fn r2_retry_cleans_retired_prefix_after_independent_journal_removal() {
     assert!(Store::open(&f.paths).unwrap().ledger.retiring.contains(&tx));
 
     f.run(&["rollback", "--prune"], 0);
-    let store = Store::open(&f.paths).unwrap();
-    assert!(store.ledger.retiring.is_empty());
-    let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
-    assert_eq!(secrets.list().unwrap(), [active]);
-    assert_eq!(secrets.get(active).unwrap().expose(), b"SYNTHETIC_ACTIVE");
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.ledger.retiring.is_empty());
+        let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        assert_eq!(secrets.list().unwrap(), [active]);
+        assert_eq!(secrets.get(active).unwrap().expose(), b"SYNTHETIC_ACTIVE");
+    }
     f.check_storage();
 }
 
