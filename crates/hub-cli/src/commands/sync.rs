@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 enum Action {
     Clean,
     Rewrite(FilePatch),
-    Commit(PreparedJournal, ReloadRequirement),
+    Commit(Box<PreparedJournal>, ReloadRequirement),
 }
 
 pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Error> {
@@ -75,6 +75,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     super::check_skill_versions(&store.ledger.skills, &skills.after, &mut versions)?;
     // Preflight every destination before recording the first transaction.
     let mut actions = Vec::with_capacity(plans.len());
+    let mut codex = None;
     for (session, mut plan) in plans {
         print!("{}", session.adapter.diff(&session.entries, &plan.patch)?);
         session.check_version(&plan.patch, &mut versions)?;
@@ -90,8 +91,21 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                 .adapter
                 .prepare_patch(session.raw.as_deref(), &mut plan.patch)?;
         }
+        if session.adapter.id() == hub_adapters::HarnessId::Codex
+            && !plan.patch.edits.is_empty()
+            && (skills.after.codex_config.is_some() || store.ledger.skills.codex_config.is_some())
+        {
+            codex = Some(
+                session
+                    .adapter
+                    .render_patch(session.raw.as_deref(), &plan.patch)?,
+            );
+        }
         let action = if plan.changed() {
-            Action::Commit(Journal::new(vec![plan.patch])?.prepare()?, plan.reload)
+            Action::Commit(
+                Box::new(Journal::new(vec![plan.patch])?.prepare()?),
+                plan.reload,
+            )
         } else if session.rewrite {
             Action::Rewrite(plan.patch)
         } else {
@@ -104,6 +118,32 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
         || actions
             .iter()
             .any(|(_, action)| !matches!(action, Action::Clean));
+    // Preview skill edits against the projected Codex MCP document. Check
+    // the cap before probing, then freeze the exact tier-specific journal
+    // before any sweep, ledger migration or harness commit.
+    let prepared_skill = if skill_changes {
+        let mut journal = Journal::new(Vec::new())?;
+        journal.skills = Some(hub_adapters::skills::change(
+            store.ledger.skills.clone(),
+            skills.after.clone(),
+            codex.as_deref(),
+        )?);
+        journal.check_size()?;
+        if !dry {
+            skills.prepare(paths, &store.ledger.skills)?;
+            journal
+                .skills
+                .as_mut()
+                .ok_or(Error::InvalidState)?
+                .after
+                .links = skills.after.links;
+            Some(journal.prepare()?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if dry {
         return Ok(if changed { 2 } else { 0 });
     }
@@ -127,6 +167,7 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
     }
 
     store.flush_changes()?;
+    store.resume_prune()?;
     for (session, action) in actions {
         match action {
             Action::Clean => (),
@@ -141,25 +182,14 @@ pub fn run(paths: &HostPaths, dry: bool, options: Vec<String>) -> Result<u8, Err
                 );
             }
             Action::Commit(prepared, reload) => {
-                let journal = store.record_prepared(prepared)?;
+                let journal = store.record_prepared(*prepared)?;
                 session.commit(&mut store, &journal.tx_id, false, &journal.files[0], reload)?;
                 println!("Applied transaction {}", journal.tx_id);
             }
         }
     }
-    if skill_changes {
-        // MCP and skills can share the same Codex document. Refresh its
-        // insertion point and file-creation ownership after the MCP CAS.
-        if skills.after.codex_config.is_some() {
-            skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
-        }
-        skills.prepare(paths, &store.ledger.skills)?;
-        let mut journal = Journal::new(Vec::new())?;
-        journal.skills = Some(hub_adapters::skills::change(
-            store.ledger.skills.clone(),
-            skills.after,
-        )?);
-        store.record(&journal)?;
+    if let Some(prepared) = prepared_skill {
+        let journal = store.record_prepared(prepared)?;
         hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
         println!("Applied skill transaction {}", journal.tx_id);
     }

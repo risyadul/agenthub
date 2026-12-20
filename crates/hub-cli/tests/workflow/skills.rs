@@ -531,3 +531,57 @@ fn r2_warn_006_missing_policy_source_blocks_preview_and_mcp() {
         assert_eq!(snapshot(&backups), journals);
     }
 }
+
+#[test]
+fn r3_mcp_rollback_skips_newer_skill_history() {
+    let (f, src) = setup();
+    configure(&f, "'claude'", BOTH);
+    fs::write(
+        f.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.sample]\ncommand='fixture'\n",
+    )
+    .unwrap();
+    f.run(&["sync"], 0);
+    let state: Value =
+        serde_json::from_slice(&fs::read(f.paths.data_dir().join("state.json")).unwrap()).unwrap();
+    let tx = state["active"][0].as_str().unwrap();
+    f.run(&["rollback", "--tx", tx], 0);
+    assert!(f.document()["mcpServers"].get("sample").is_none());
+    assert_eq!(
+        fs::canonicalize(f.home.path().join(ROOTS[0]).join("demo")).unwrap(),
+        src
+    );
+    f.run(&["rollback"], 0);
+    assert_eq!(fs::read_to_string(src.join("SKILL.md")).unwrap(), MARKDOWN);
+}
+
+#[test]
+fn r3_skill_journal_cap_precedes_mcp_and_ledger_commit() {
+    let (f, _) = setup();
+    configure(&f, ALL, CODEX_ONLY);
+    f.run(&["sync"], 0);
+    let manifest = f.home.path().join(".gemini/config/skills.json");
+    // The removed separator belongs to the generated element.
+    let raw = format!(
+        "{{\"exclude\":[\"keep\",{}\"demo\"]}}",
+        " ".repeat(8 * 1024 * 1024)
+    );
+    fs::write(&manifest, &raw).unwrap();
+    configure(&f, ALL, "");
+    fs::write(
+        f.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.sample]\ncommand='fixture'\n",
+    )
+    .unwrap();
+    let ledger = f.paths.data_dir().join("state.json");
+    let initial = fs::read(&ledger).unwrap();
+    let backups = f.paths.data_dir().join("backups");
+    let before = snapshot(&backups);
+    for args in [&["sync", "--dry-run"][..], &["sync"]] {
+        assert!(f.run(args, 1).contains("8 MiB"));
+        assert!(!f.target.exists());
+        assert_eq!(initial, fs::read(&ledger).unwrap());
+        assert_eq!(before, snapshot(&backups));
+        assert!(fs::read(&manifest).unwrap() == raw.as_bytes());
+    }
+}

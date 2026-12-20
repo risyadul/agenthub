@@ -480,10 +480,17 @@ fn restore_manifest(
 
 /// Capture the removal-time positions, which can differ from the original
 /// installation if a user has since inserted comments or spaced the array.
-pub fn change(before: State, after: State) -> Result<Change, Error> {
+pub fn change(before: State, mut after: State, codex: Option<&[u8]>) -> Result<Change, Error> {
+    if codex.is_some() && after.codex_config.is_some() {
+        after.created_codex_file = before.created_codex_file;
+        after.codex_separator = before.codex_separator;
+    }
     let mut undo = BTreeMap::new();
-    for (id, path, _) in manifests(&before, &after) {
-        let raw = read(path)?;
+    for (id, path, _) in manifests(&before, &after.clone()) {
+        let raw = match (id, codex) {
+            (Codex, Some(projected)) => Some(projected.to_vec()),
+            _ => read(path)?,
+        };
         let mut layout = ManifestUndo::default();
         let mut projected = after.clone();
         let render = match id {
@@ -492,6 +499,9 @@ pub fn change(before: State, after: State) -> Result<Change, Error> {
             _ => return Err(Error::InvalidState),
         };
         let output = render(raw.as_deref(), &before, &mut projected, &mut layout)?;
+        if id == Codex && codex.is_some() {
+            after.codex_separator = projected.codex_separator;
+        }
         if projected != after {
             return Err(Error::ConcurrentWrite);
         }

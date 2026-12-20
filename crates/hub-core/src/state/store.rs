@@ -59,12 +59,25 @@ fn read(paths: &HostPaths, relative: &Path) -> Result<Option<Vec<u8>>, Error> {
 // Recovery and retention need only transaction identity, never the entry
 // values. Stream past edits without loading or admitting them for replay.
 #[derive(Deserialize)]
-struct JournalHeader<F> {
+struct JournalHeader<F, S = IgnoredAny> {
     tx_id: String,
     created_at: u64,
     files: F,
-    #[serde(default)]
-    skills: Option<crate::skills::Change>,
+    skills: Option<S>,
+}
+
+#[derive(Deserialize)]
+struct Cleanup {
+    before: CopyInventory,
+    after: CopyInventory,
+}
+#[derive(Deserialize)]
+struct CopyInventory {
+    links: BTreeMap<HarnessId, BTreeMap<String, CopyMetadata>>,
+}
+#[derive(Deserialize)]
+struct CopyMetadata {
+    tier: crate::skills::linker::Tier,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +144,9 @@ pub struct PreparedJournal {
 }
 
 impl Journal {
+    pub fn check_size(&self) -> Result<(), Error> {
+        encode_journal(self).map(drop)
+    }
     pub fn prepare(self) -> Result<PreparedJournal, Error> {
         let bytes = encode_journal(&self)?;
         Ok(PreparedJournal {
@@ -172,11 +188,22 @@ fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeade
     Ok(header)
 }
 
-fn journal_target(paths: &HostPaths, tx: &str) -> Result<JournalTarget, Error> {
+// Classify a journal using only the metadata needed by the caller.
+// Never admit a skill payload while verifying an MCP provenance chain.
+fn history<T: DeserializeOwned>(paths: &HostPaths, tx: &str) -> Result<Option<T>, Error> {
     let path = paths.runtime_destination(&journal_path(tx)?)?;
     let file = platform::open_target(&path, false)?;
-    let [target] = header::<[JournalTarget; 1]>(&file, tx)?.files;
-    if !target.path.is_absolute() {
+    let mut h = header::<Vec<T>>(&file, tx)?;
+    match (h.files.len(), h.skills.is_some()) {
+        (1, false) => Ok(h.files.pop()),
+        (0, true) => Ok(None),
+        _ => Err(Error::InvalidState),
+    }
+}
+
+fn journal_target(paths: &HostPaths, tx: &str) -> Result<Option<JournalTarget>, Error> {
+    let target = history::<JournalTarget>(paths, tx)?;
+    if target.as_ref().is_some_and(|t| !t.path.is_absolute()) {
         return Err(Error::InvalidState);
     }
     Ok(target)
@@ -263,7 +290,12 @@ impl<'a> Store<'a> {
         let mut retained = BTreeMap::new();
         let mut witnessed = false;
         for tx in &self.ledger.active {
-            let target = journal_target(self.paths, tx)?;
+            let Some(target) = journal_target(self.paths, tx)? else {
+                if owner.keys.values().any(|k| &k.last_tx == tx) {
+                    return Err(Error::UnverifiedOwnership);
+                }
+                continue;
+            };
             if target.path == path {
                 if target.harness != harness {
                     return Err(Error::UnverifiedOwnership);
@@ -302,7 +334,7 @@ impl<'a> Store<'a> {
         let Some(pending) = self.ledger.pending.as_mut() else {
             return Ok(None);
         };
-        let target = journal_target(self.paths, &pending.tx_id)?;
+        let target = journal_target(self.paths, &pending.tx_id)?.ok_or(Error::InvalidState)?;
         if pending.rollback != self.ledger.active.contains(&pending.tx_id)
             || target.path != pending.path
             || pending.after.harness.is_some_and(|id| id != target.harness)
@@ -671,6 +703,34 @@ impl<'a> Store<'a> {
         Ok(journal)
     }
 
+    fn history_metadata(&self, tx: &str) -> Result<Option<HistoryMetadata>, Error> {
+        let other = history::<HistoryMetadata>(self.paths, tx)?;
+        if let Some(file) = &other {
+            super::validate_target(&file.path, file.harness, &file.before, &file.after)?;
+        }
+        if self.ledger.targets.iter().any(|(path, owner)| {
+            owner.keys.values().any(|key| key.last_tx == tx)
+                && other.as_ref().is_none_or(|file| {
+                    path != &file.path || owner.harness.is_some_and(|id| id != file.harness)
+                })
+        }) {
+            return Err(Error::InvalidState);
+        }
+        Ok(other)
+    }
+
+    pub fn check_skill_history(&self, tx: &str) -> Result<(), Error> {
+        for newer in self.ledger.active.iter().rev() {
+            if newer == tx {
+                return Ok(());
+            }
+            if self.history_metadata(newer)?.is_none() {
+                return Err(Error::StaleTransaction);
+            }
+        }
+        Err(Error::UnknownTransaction)
+    }
+
     /// A deletion has no live owner. Check later transactions for the same
     /// names, including case variants, without admitting them for replay.
     pub fn check_rollback_history(&self, tx: &str, patch: &FilePatch) -> Result<(), Error> {
@@ -682,18 +742,9 @@ impl<'a> Store<'a> {
             .ok_or(Error::UnknownTransaction)?;
         let touched = patch.touched_names();
         for newer in &self.ledger.active[position + 1..] {
-            let path = self.paths.runtime_destination(&journal_path(newer)?)?;
-            let file = platform::open_target(&path, false)?;
-            let [other] = header::<[HistoryMetadata; 1]>(&file, newer)?.files;
-            super::validate_target(&other.path, other.harness, &other.before, &other.after)?;
-            // A retained last_tx reference is independent evidence of the
-            // target and must agree even if the newer entry is not replayed.
-            if self.ledger.targets.iter().any(|(path, owner)| {
-                (path != &other.path || owner.harness.is_some_and(|id| id != other.harness))
-                    && owner.keys.values().any(|key| &key.last_tx == newer)
-            }) {
-                return Err(Error::InvalidState);
-            }
+            let Some(other) = self.history_metadata(newer)? else {
+                continue;
+            };
             if other.path != patch.path {
                 continue;
             }
@@ -771,7 +822,10 @@ impl<'a> Store<'a> {
             };
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
-            let info = header::<Vec<IgnoredAny>>(&file, tx)?;
+            let info: JournalHeader<Vec<IgnoredAny>, Cleanup> = read_journal(&file)?;
+            if info.tx_id != tx {
+                return Err(Error::InvalidState);
+            }
             let modified = file
                 .metadata()?
                 .modified()?

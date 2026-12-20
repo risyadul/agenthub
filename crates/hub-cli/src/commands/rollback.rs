@@ -44,11 +44,7 @@ pub fn run(
         if change.after != store.ledger.skills {
             return Err(Error::StaleTransaction);
         }
-        for newer in active.iter().rev().take_while(|id| **id != tx) {
-            if store.journal(newer)?.skills.is_some() {
-                return Err(Error::StaleTransaction);
-            }
-        }
+        store.check_skill_history(&tx)?;
         let plan = hub_adapters::skills::inverse(paths, &change.after, &change.before, &tx)?;
         super::check_skill_versions(&change.after, &change.before, &mut Default::default())?;
         for line in &plan.diff {
