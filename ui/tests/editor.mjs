@@ -242,7 +242,11 @@ scenario('WARN-002 delayed response locks draft switching', async (f) => {
     (await f.button('New server').isDisabled())
   gate.resolve()
   await f.page.getByText('Server saved for the next sync.').waitFor()
-  assert.ok(blocked && (await f.button('New server').isEnabled()))
+  assert.ok(blocked)
+  // Wait for the overview refresh as well as the MCP response. A real
+  // click auto-waits for the control to be actionable after the save.
+  await f.button('New server').click()
+  assert.equal(await f.page.getByLabel('Server ID').inputValue(), '')
 })
 async function discovery(f) {
   f.write('.claude.json', JSON.stringify({ mcpServers: { demo: local } }))

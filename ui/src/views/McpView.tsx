@@ -45,6 +45,7 @@ export function McpView({ refresh }: Props) {
   }
   async function reload(id: string) {
     const inventory = await api<Inventory>('mcp')
+    await refresh()
     set(inventory)
     open(id)
     notify(
@@ -52,7 +53,6 @@ export function McpView({ refresh }: Props) {
         ? 'Server saved for the next sync.'
         : 'Server removed from mcp.toml. Stored credentials are unchanged.',
     )
-    await refresh()
   }
   return (
     <div className="stack">
