@@ -59,7 +59,11 @@ impl Fixture {
             .spawn()
             .unwrap();
         if !input.is_empty() {
-            child.stdin.take().unwrap().write_all(input).unwrap();
+            // An unsafe root can be rejected before the child opens stdin.
+            if let Err(error) = child.stdin.take().unwrap().write_all(input) {
+                assert_ne!(code, 0);
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
         }
         let output = child.wait_with_output().unwrap();
         let text = format!(
