@@ -179,7 +179,13 @@ impl HostPaths {
             return Err(Error::InvalidDestination);
         }
         let target = resolved(path, None)?;
-        if permissions::overlaps(&self.data, &target)?
+        // A harness symlink must not designate a file the stale sweep
+        // could remove while this same session still plans against it.
+        if target
+            .file_name()
+            .and_then(crate::fs::cas_writer::writer_pid)
+            .is_some()
+            || permissions::overlaps(&self.data, &target)?
             || permissions::overlaps(&self.config, &target)?
         {
             return Err(Error::InvalidDestination);

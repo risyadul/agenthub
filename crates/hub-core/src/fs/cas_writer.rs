@@ -368,7 +368,7 @@ impl Drop for Temp<'_> {
     }
 }
 
-fn writer_pid(name: &OsStr) -> Option<u32> {
+pub(crate) fn writer_pid(name: &OsStr) -> Option<u32> {
     let (pid, random) = name.to_str()?.strip_prefix(PREFIX)?.split_once('-')?;
     let value = pid.parse::<u32>().ok()?;
     (value > 0

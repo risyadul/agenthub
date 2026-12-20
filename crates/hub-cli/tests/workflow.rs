@@ -850,3 +850,21 @@ fn target_identity_survives_creation_and_canonical_home_spelling() {
     drop(store);
     f.run(&["rollback"], 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn sweep_never_removes_the_resolved_harness_itself() {
+    let f = Fixture::new();
+    f.configure("command='managed'");
+    let file = f.home.path().join(".agenthub-tmp-12-0000000000000001");
+    fs::write(&file, "{}").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::os::unix::fs::symlink(&file, &f.target).unwrap();
+    f.run(&["sync"], 1);
+    assert_eq!(fs::read(&file).unwrap(), b"{}");
+}
