@@ -508,3 +508,26 @@ fn r1_warn_003_commented_policy_at_eof() {
     f.run(&["rollback"], 0);
     assert_eq!(fs::read_to_string(path).unwrap(), raw);
 }
+
+#[test]
+fn r2_warn_006_missing_policy_source_blocks_preview_and_mcp() {
+    let (f, src) = setup();
+    configure(&f, "'claude'", BOTH);
+    f.run(&["sync"], 0);
+    fs::rename(&src, f.home.path().join("moved")).unwrap();
+    fs::write(
+        f.paths.config_dir().join("mcp.toml"),
+        "schema_version=1\n[servers.sample]\ncommand='fixture'\n",
+    )
+    .unwrap();
+    let state = f.paths.data_dir().join("state.json");
+    let before = fs::read(&state).unwrap();
+    let backups = f.paths.data_dir().join("backups");
+    let journals = snapshot(&backups);
+    for args in [&["status"][..], &["sync", "--dry-run"], &["sync"]] {
+        f.run(args, 1);
+        assert!(!f.target.exists());
+        assert_eq!(fs::read(&state).unwrap(), before);
+        assert_eq!(snapshot(&backups), journals);
+    }
+}

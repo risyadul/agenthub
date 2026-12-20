@@ -134,6 +134,8 @@ pub fn copy(source: &Path, target: &Path, expected: &str) -> Result<(), Error> {
                 return Err(Error::ConcurrentWrite);
             }
             file.write_all(&bytes)?;
+            #[cfg(feature = "cas-test-hooks")]
+            super::fail_at("write")?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -200,6 +202,8 @@ fn remove_captured(
                 }
                 parent.unlink(name, item)
             })?;
+            #[cfg(feature = "cas-test-hooks")]
+            super::fail_at("deleted")?;
         }
         anchor.unlink(leaf(captured)?, entry)
     })

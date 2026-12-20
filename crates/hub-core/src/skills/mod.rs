@@ -274,3 +274,15 @@ pub fn interrupt() -> Result<(), Error> {
     }
     Ok(())
 }
+#[cfg(feature = "cas-test-hooks")]
+thread_local! {
+    pub static FAIL_AT:std::cell::Cell<Option<&'static str>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(feature = "cas-test-hooks")]
+pub fn fail_at(point: &str) -> Result<(), Error> {
+    if FAIL_AT.get() == Some(point) {
+        FAIL_AT.set(None);
+        return Err(Error::ConcurrentWrite);
+    }
+    Ok(())
+}

@@ -163,6 +163,8 @@ impl<'a> Dir<'a> {
         self.check(name, entry)?;
         let tmp = sibling()?;
         self.rename(name, &tmp)?;
+        #[cfg(feature = "cas-test-hooks")]
+        super::fail_at("isolated")?;
         let result = self
             .check(&tmp, entry)
             .and_then(|()| cleanup(&self.path.join(&tmp)));

@@ -347,6 +347,15 @@ impl<'a> Store<'a> {
         if let Some(tx) = self.discard_on_save.take() {
             self.discard_attempt(&tx)?;
         }
+        #[cfg(feature = "cas-test-hooks")]
+        if self
+            .ledger
+            .pending_skills
+            .as_ref()
+            .is_some_and(|p| p.in_flight.is_some())
+        {
+            crate::skills::fail_at("intent")?
+        }
         Ok(())
     }
 
