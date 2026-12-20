@@ -54,12 +54,7 @@ impl FromStr for SecretUri {
             .strip_prefix("secret://")
             .and_then(|s| s.split_once('/'))
         {
-            if validate_id(server).is_ok()
-                && !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            {
+            if validate_id(server).is_ok() && validate_id(key).is_ok() {
                 return Ok(Self::Secret {
                     server: server.into(),
                     key: key.into(),
@@ -177,12 +172,15 @@ fn validate(kind: Kind, doc: &DocumentMut) -> Result<(), ConfigError> {
         }
         Kind::Mcp => {
             if let Some(servers) = doc.get("servers") {
-                for (id, entry) in table(servers)?.iter() {
+                let servers = table(servers)?;
+                let mut harnesses = HashSet::new();
+                for (id, entry) in servers.iter() {
                     register(&mut ids, id)?;
                     let server = table(entry)?;
                     let http = validate_server(server, false)?;
                     if let Some(overrides) = server.get("harnesses").filter(|v| !v.is_array()) {
-                        for (_, entry) in table(overrides)?.iter() {
+                        for (harness, entry) in table(overrides)?.iter() {
+                            harnesses.insert(harness);
                             let fields = table(entry)?;
                             if let Some(alias) = fields.get("name") {
                                 validate_id(alias.as_str().ok_or(ConfigError::Id)?)?;
@@ -191,10 +189,65 @@ fn validate(kind: Kind, doc: &DocumentMut) -> Result<(), ConfigError> {
                         }
                     }
                 }
+                // Only harnesses with overrides can introduce a new collision.
+                for harness in harnesses {
+                    let mut names = HashSet::new();
+                    for (id, entry) in servers.iter() {
+                        if let Some(name) = effective_name(table(entry)?, id, harness, doc)? {
+                            register(&mut names, name)?;
+                        }
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+fn listed(item: &Item, harness: &str) -> Result<bool, ConfigError> {
+    let mut found = false;
+    for name in item.as_array().ok_or(ConfigError::Shape)? {
+        found |= name.as_str().ok_or(ConfigError::Shape)? == harness;
+    }
+    Ok(found)
+}
+
+fn effective_name<'a>(
+    server: &'a dyn TableLike,
+    id: &'a str,
+    harness: &str,
+    doc: &DocumentMut,
+) -> Result<Option<&'a str>, ConfigError> {
+    let targeting = server.get("harnesses");
+    let fields = targeting
+        .and_then(Item::as_table_like)
+        .and_then(|t| t.get(harness))
+        .map(table)
+        .transpose()?;
+    let allow = targeting
+        .filter(|v| v.is_array())
+        .or_else(|| doc.get("defaults")?.get("harnesses"));
+    if let Some(allow) = allow {
+        if !listed(allow, harness)? {
+            return Ok(None);
+        }
+    }
+    if let Some(exclude) = server.get("exclude") {
+        if listed(exclude, harness)? {
+            return Ok(None);
+        }
+    }
+    if let Some(fields) = fields {
+        if fields.get("enabled").and_then(Item::as_bool) == Some(false)
+            || fields.get("exclude").and_then(Item::as_bool) == Some(true)
+        {
+            return Ok(None);
+        }
+        if let Some(name) = fields.get("name") {
+            return Ok(Some(name.as_str().ok_or(ConfigError::Id)?));
+        }
+    }
+    Ok(Some(id))
 }
 
 /// OAuth is a native harness setting. No credentials are resolved here.

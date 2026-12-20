@@ -101,3 +101,34 @@ fn diff_and_connection_strings() {
         assert!(!text(raw).contains("canary"));
     }
 }
+
+#[test]
+fn r1_block_001_short_forms_and_diff_state() {
+    for value in ["-HX-Test: canary", "-pcanary", "-Hcanary", "-ucanary"] {
+        assert!(!json(&json!({"args":[value]}))
+            .to_string()
+            .contains("canary"));
+        assert!(!toml_str(&format!("args = ['{value}']")).contains("canary"));
+        assert!(!text(&format!("+ \"{value}\"")).contains("canary"));
+    }
+    for prefix in ["+", "-", " "] {
+        let input = format!("{prefix} \"--token\",\n{prefix} \"canary\"");
+        assert!(!text(&input).contains("canary"));
+    }
+    assert!(!text("- \"--token\",\n+ \"--pass\",\n- \"canary\",\n+ \"canary\"").contains("canary"));
+}
+
+#[test]
+fn r1_block_002_opaque_before_flags_and_url_fragments() {
+    for (raw, secret) in [
+        ("--a1b2keyc3d4e5f6g7h8i9j0k1l2==", "a1b2key"),
+        ("QWERTYUIOPASDFGHJKLZXCVB", "QWERTY"),
+        ("qwertyuiopasdfghjklzxcvb", "qwerty"),
+        ("https://example.invalid/cb#access_token=canary", "canary"),
+        ("https://user:canary%40%3A@example.invalid/path", "canary"),
+    ] {
+        assert!(!json(&json!({"args":[raw]})).to_string().contains(secret));
+        assert!(!toml_str(&format!("args = ['{raw}']")).contains(secret));
+        assert!(!text(raw).contains(secret));
+    }
+}

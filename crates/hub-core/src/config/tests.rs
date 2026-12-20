@@ -90,3 +90,48 @@ fn typed_references_and_oauth_overrides() {
         assert!(Config::parse(Kind::Mcp, &bad).is_err());
     }
 }
+
+#[test]
+fn r1_block_007_segment_bounds_and_rollback() {
+    let max = "x".repeat(64);
+    format!("secret://{max}/{max}")
+        .parse::<SecretUri>()
+        .unwrap();
+    let raw = "schema_version = 1\n[servers.a.secret_env]\nKEY = 'env://KEY'\n";
+    let mut config = Config::parse(Kind::Mcp, raw).unwrap();
+    for bad in [
+        format!("secret://{max}/x{max}"),
+        format!("secret://x{max}/{max}"),
+    ] {
+        assert_eq!(bad.parse::<SecretUri>(), Err(ConfigError::Secret));
+        assert_eq!(
+            config.set_value(&["servers", "a", "secret_env", "KEY"], bad.into()),
+            Err(ConfigError::Secret)
+        );
+        assert_eq!(config.document().to_string(), raw);
+    }
+}
+
+#[test]
+fn r1_block_008_effective_names() {
+    let parse = |second: &str| {
+        Config::parse(
+            Kind::Mcp,
+            &format!("schema_version=1\n[servers.a.harnesses.codex]\nname='Sql-Review'\n{second}"),
+        )
+    };
+    for second in [
+        "[servers.b.harnesses.codex]\nname='sql-review'",
+        "[servers.sql-review]",
+    ] {
+        assert!(matches!(parse(second), Err(ConfigError::Collision)));
+    }
+    for second in [
+        "[servers.b.harnesses.claude]\nname='sql-review'",
+        "[servers.sql-review]\nharnesses=['claude']",
+        "[servers.sql-review.harnesses.codex]\nenabled=false",
+        "[servers.sql-review]\nexclude=['codex']",
+    ] {
+        parse(second).unwrap();
+    }
+}

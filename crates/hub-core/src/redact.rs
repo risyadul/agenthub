@@ -16,7 +16,7 @@ fn sensitive_map(key: &str) -> bool {
 }
 
 fn secret_flag(flag: &str) -> bool {
-    if flag == "-H" {
+    if matches!(flag, "-H" | "-p" | "-u") {
         return true;
     }
     let Some(name) = flag.strip_prefix("--") else {
@@ -31,21 +31,13 @@ fn secret_flag(flag: &str) -> bool {
 }
 
 fn opaque(word: &str) -> bool {
-    let token = word.trim_start_matches('-').trim_end_matches('=');
-    // Options with several lower-case words and a version digit (e.g. http2)
-    // are common. Check the option separately from any assigned value.
-    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    // Only exempt recognizable long options, never an arbitrary string
+    // beginning with a dash. Padding is part of the candidate.
     static OPTION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
-    if OPTION.is_match(word) {
-        return false;
-    }
-    let mixed = token.bytes().any(|b| b.is_ascii_alphabetic())
-        && (has_digit
-            || (token.bytes().any(|b| b.is_ascii_uppercase())
-                && token.bytes().any(|b| b.is_ascii_lowercase())));
     word.len() >= 24
-        && (mixed || token.bytes().all(|b| b.is_ascii_hexdigit()) || word.ends_with('='))
+        && !OPTION.is_match(word)
+        && WORD.find(word).is_some_and(|m| m.as_str() == word)
 }
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+/-]+={0,2}").unwrap());
@@ -58,6 +50,7 @@ fn url(input: &str) -> String {
     if rest.contains("://") {
         return MASK.into();
     }
+    let rest = rest.split('#').next().unwrap();
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     let mut output = format!("{scheme}://");
@@ -118,6 +111,12 @@ fn scalar(input: &str) -> String {
     output
 }
 
+fn attached_short(arg: &str) -> bool {
+    ["-H", "-p", "-u"]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
+}
+
 #[derive(Default)]
 struct Arguments {
     hide_next: bool,
@@ -130,7 +129,7 @@ impl Arguments {
             &mut self.hide_next,
             flag && (name == arg || arg.strip_prefix(name) == Some("=")),
         );
-        if hide {
+        if hide || opaque(arg) || opaque(name) || attached_short(arg) {
             return MASK.into();
         }
         if flag && name != arg {
@@ -291,18 +290,66 @@ pub fn text(input: &str) -> String {
     if MAP.is_match(input) || BEARER.is_match(input) {
         return MASK.into();
     }
-    let mut args = Arguments::default();
-    ARG.replace_all(input, |m: &Captures<'_>| {
-        let token = &m[0];
-        let value = token.trim_matches(['"', '\'']);
-        let safe = args.next(value);
-        if safe == value {
-            token.to_owned()
+    // The two sides of a unified diff have independent argument streams.
+    // Context applies to both. If they disagree, suppress the entire line.
+    let (mut old, mut new) = (Arguments::default(), Arguments::default());
+    let mut output = String::new();
+    for line in input.split_inclusive('\n') {
+        let (prefix, body) = if line.starts_with("+ ")
+            || line.starts_with("- ")
+            || line.starts_with(' ')
+            || (input.contains('\n')
+                && line.starts_with(['+', '-'])
+                && line[1..].starts_with(['"', '\'', '\t']))
+        {
+            line.split_at(1)
         } else {
-            safe
+            ("", line)
+        };
+        output.push_str(prefix);
+        let safe = match prefix {
+            "+" => line_text(body, &mut new),
+            "-" => line_text(body, &mut old),
+            _ => {
+                let a = line_text(body, &mut old);
+                let b = line_text(body, &mut new);
+                if a == b {
+                    a
+                } else {
+                    MASK.into()
+                }
+            }
+        };
+        output.push_str(&safe);
+        if line.ends_with('\n') && !safe.ends_with('\n') {
+            output.push('\n')
         }
-    })
-    .into_owned()
+    }
+    output
+}
+
+fn line_text(input: &str, args: &mut Arguments) -> String {
+    // An unquoted attached header can extend past a token boundary.
+    let attached = input
+        .split_ascii_whitespace()
+        .any(|part| attached_short(part.trim_start_matches(['"', '\''])));
+    let filtered = ARG
+        .replace_all(input, |m: &Captures<'_>| {
+            let token = &m[0];
+            let value = token.trim_matches(['"', '\'']);
+            let safe = args.next(value);
+            if safe == value {
+                token.to_owned()
+            } else {
+                safe
+            }
+        })
+        .into_owned();
+    if attached {
+        MASK.into()
+    } else {
+        filtered
+    }
 }
 
 #[cfg(test)]
