@@ -6,7 +6,7 @@ use std::{path::PathBuf, process::ExitCode};
 const PROFILE_SCOPE: &str = "Codex profile checks inspect configuration files only. Launch-time overrides are unavailable without launch context.";
 
 fn run() -> Result<u8, Error> {
-    let cli = Command::new("agenthub")
+    let command = Command::new("agenthub")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Manage local agent harness configuration")
         .arg_required_else_help(true)
@@ -65,13 +65,24 @@ fn run() -> Result<u8, Error> {
                         .help("Prune old journals without rolling back"),
                 ),
         )
-        .get_matches();
+        .subcommand(commands::secret::command());
+    let cli = match command.try_get_matches() {
+        Ok(cli) => cli,
+        // clap normally quotes rejected input. A mistakenly supplied value
+        // must never be copied to stderr, including an unknown flag.
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "secret") => {
+            eprintln!("Invalid secret command. See agenthub secret --help. Supply values only through stdin.");
+            return Ok(2);
+        }
+        Err(error) => error.exit(),
+    };
     let env = HostEnv::from_process();
     let paths = match cli.get_one::<PathBuf>("data-dir") {
         Some(dir) => HostPaths::with_data_dir(&env, dir)?,
         None => HostPaths::resolve(&env)?,
     };
     match cli.subcommand() {
+        Some(("secret", args)) => commands::secret::run(&paths, args),
         Some(("init", _)) => commands::init::run(&paths),
         Some(("status", args)) => commands::status::run(&paths, args.get_flag("json")),
         Some(("sync", args)) => commands::sync::run(

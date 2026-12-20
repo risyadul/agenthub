@@ -29,12 +29,21 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        self.run_with_codex_home(&self.home.path().join("custom"), args, code)
+        self.with_stdin(args, code, b"")
     }
 
     fn run_with_codex_home(&self, codex: &std::path::Path, args: &[&str], code: i32) -> String {
+        self.invoke(codex, args, code, b"")
+    }
+
+    fn with_stdin(&self, args: &[&str], code: i32, input: &[u8]) -> String {
+        self.invoke(&self.home.path().join("custom"), args, code, input)
+    }
+
+    fn invoke(&self, codex: &std::path::Path, args: &[&str], code: i32, input: &[u8]) -> String {
+        use std::{io::Write, process::Stdio};
         let root = self.home.path();
-        let output = Command::new(env!("CARGO_BIN_EXE_agenthub"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agenthub"))
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
@@ -44,8 +53,15 @@ impl Fixture {
             .env("LOCALAPPDATA", root.join("AppData/Local"))
             .env("PATH", root.join("bin"))
             .args(args)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        if !input.is_empty() {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8(output.stdout).unwrap(),
@@ -1059,4 +1075,88 @@ fn redirected_secrets_or_snapshot_block_sync_before_mutations() {
             fs::remove_file(&leaf).unwrap();
         }
     }
+}
+
+#[test]
+fn secret_commands_accept_only_stdin_and_print_only_sorted_references() {
+    use hub_secrets::{FileSecretStore, SecretStore};
+    let f = Fixture::new();
+    let set = ["secret", "set", "demo/key"];
+    assert_eq!(
+        f.with_stdin(&set, 0, b" SYNTHETIC_ACTIVE \r\n"),
+        "secret://demo/key\n"
+    );
+    assert_eq!(
+        FileSecretStore::open(&f.paths)
+            .unwrap()
+            .get("secret://demo/key")
+            .unwrap()
+            .expose(),
+        b" SYNTHETIC_ACTIVE "
+    );
+    f.with_stdin(&["secret", "set", "a/KEY"], 0, b"SYNTHETIC_OTHER");
+    assert_eq!(
+        f.run(&["secret", "list"], 0),
+        "secret://a/KEY\nsecret://demo/key\n"
+    );
+    f.run(&["secret", "set", "a/KEY", "SYNTHETIC_ARG"], 2);
+    f.run(&["secret", "set", "a/KEY", "--value=SYNTHETIC_FLAG"], 2);
+    f.run(&["secret", "set", "backup/t/claude/demo/key"], 1);
+    f.with_stdin(&set, 1, b"\n");
+    assert_eq!(
+        f.run(&["secret", "delete", "demo/key"], 0),
+        "secret://demo/key\n"
+    );
+    assert_eq!(f.run(&["secret", "list"], 0), "secret://a/KEY\n");
+    f.run(&["secret", "delete", "a/KEY"], 0);
+    assert!(f.run(&["secret", "list"], 0).is_empty());
+    assert!(!f.paths.config_dir().exists());
+    f.check_storage();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = f.paths.data_dir().join("secrets.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        for args in [
+            &set[..],
+            &["secret", "list"],
+            &["secret", "delete", "a/KEY"],
+        ] {
+            let input: &[u8] = if args[1] == "set" {
+                b"SYNTHETIC_TEST"
+            } else {
+                b""
+            };
+            assert!(f
+                .with_stdin(args, 1, input)
+                .contains("InsecureSecretStorePermissions"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn overlap_blocks_secret_set_and_sync_without_creating_files() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.paths.create_config_dir().unwrap();
+    let link = f.home.path().join("linked");
+    symlink(f.paths.config_dir(), &link).unwrap();
+    for data in [
+        f.paths.config_dir().to_owned(),
+        f.paths.config_dir().join("a"),
+        link.clone(),
+        link.join("a/b"),
+    ] {
+        let path = data.to_str().unwrap();
+        assert!(f
+            .with_stdin(
+                &["--data-dir", path, "secret", "set", "demo/key"],
+                1,
+                b"SYNTHETIC_TEST"
+            )
+            .contains("overlap"));
+        assert!(f.run(&["--data-dir", path, "sync"], 1).contains("overlap"));
+    }
+    assert_eq!(fs::read_dir(f.paths.config_dir()).unwrap().count(), 0);
 }

@@ -1,5 +1,6 @@
 pub mod init;
 pub mod rollback;
+pub mod secret;
 pub mod status;
 pub mod sync;
 
