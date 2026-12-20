@@ -77,15 +77,16 @@ fn masked_path(path: &str) -> &str {
     }
 }
 
-// Match the sensitive suffix of an assignment name before any equals
-// sign. This also covers shell operators, quoted names, URL parameters
-// and nested assignments without trying to parse the enclosing language.
+// Mask the entire expression for sensitive shell parameters, including
+// non-assigning defaults and alternate values. Outside braces, require an
+// assignment or colon operator so ordinary hyphenated words remain usable.
 fn sensitive_assignment(input: &str) -> bool {
     static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i-u:(?:key|token|secret|pass|auth|credential|header)[a-z0-9_.-]*["']?[ \t]*=)"#,
-        )
-        .unwrap()
+        let name = "(?:key|token|secret|pass|auth|credential|header)";
+        let expansion = format!(r"\$\{{[!#]?[a-z0-9_]*{name}");
+        let assignment =
+            format!(r#"{name}[a-z0-9_.-]*(?:\[[a-z0-9_]+\])?["']?[ \t]*(?:\+?=|:[=+?-])"#);
+        Regex::new(&format!("(?i-u:{expansion}|{assignment})")).unwrap()
     });
     ASSIGNMENT.is_match(input)
 }
