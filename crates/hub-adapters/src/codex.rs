@@ -1,0 +1,377 @@
+use crate::{
+    AdapterCapabilities, HarnessAdapter, HarnessId, ProfileKeys, ReloadRequirement, Server,
+};
+use hub_core::{
+    planner, redact,
+    state::{Entries, FilePatch, Ownership},
+    Error, HostPaths,
+};
+use serde_json::{json, Value};
+use std::{fs, io, path::PathBuf};
+use toml_edit::{Document, Item, TableLike, Value as Toml};
+
+mod layout;
+mod patch;
+
+pub struct CodexAdapter;
+
+fn document(raw: Option<&[u8]>) -> Result<Document<&str>, Error> {
+    let text =
+        std::str::from_utf8(raw.unwrap_or_default()).map_err(|_| Error::UnsupportedTargetShape)?;
+    Document::parse(text).map_err(|_| Error::UnsupportedTargetShape)
+}
+
+fn table(item: &Item) -> Result<&dyn TableLike, Error> {
+    item.as_table_like().ok_or(Error::UnsupportedTargetShape)
+}
+
+// Keep unknown fields visible to the journal safety check. Only tools are
+// outside the managed projection, so tool approvals never enter a backup.
+fn entries(doc: &Document<&str>) -> Result<Entries, Error> {
+    let mut entries = Entries::new();
+    if let Some(servers) = doc.get("mcp_servers") {
+        for (id, item) in servers
+            .as_table()
+            .ok_or(Error::UnsupportedTargetShape)?
+            .iter()
+        {
+            let mut entry = json!({});
+            for (key, field) in table(item)?.iter() {
+                if key != "tools" {
+                    entry[key] = field_value(field);
+                }
+            }
+            entries.insert(id.into(), entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn field_value(item: &Item) -> Value {
+    if let Some(map) = item.as_table_like() {
+        return Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.into(), json!(v.as_str())))
+                .collect(),
+        );
+    }
+    match item.as_value() {
+        Some(Toml::String(v)) => json!(v.value()),
+        Some(Toml::Boolean(v)) => json!(v.value()),
+        Some(Toml::Integer(v)) => json!(v.value()),
+        Some(Toml::Float(v)) => json!(v.value()),
+        Some(Toml::Array(v)) => Value::Array(v.iter().map(|v| json!(v.as_str())).collect()),
+        _ => Value::Null,
+    }
+}
+
+impl HarnessAdapter for CodexAdapter {
+    fn id(&self) -> HarnessId {
+        HarnessId::Codex
+    }
+    fn binary(&self) -> &'static str {
+        "codex"
+    }
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            // Compatibility floors checked against the tagged codex-rs
+            // McpServerConfig and RawMcpServerConfig schemas.
+            min_versions: &[
+                ("command", (0, 40, 0)),
+                ("startup_timeout_sec", (0, 40, 0)),
+                ("tool_timeout_sec", (0, 40, 0)),
+                ("url", (0, 50, 0)),
+                ("cwd", (0, 50, 0)),
+                ("enabled", (0, 50, 0)),
+                ("http_headers", (0, 50, 0)),
+                ("auth", (0, 143, 0)),
+                ("http_headers_helper", (0, 148, 0)),
+                ("http_headers_helper_env_vars", (0, 174, 0)),
+            ],
+            app_mutable_subfields: &["enabled"],
+            reload_requirement: ReloadRequirement::RestartSession,
+        }
+    }
+    fn is_app_managed_mcp(&self, id: &str, _: &Value) -> bool {
+        id.eq_ignore_ascii_case("node_repl")
+    }
+    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+        let path = paths.harness_destination(&paths.codex_home()?.join("config.toml"))?;
+        // A linked default config must never turn a named profile into a write target.
+        if path.file_name().is_some_and(|name| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".config.toml")
+        }) {
+            return Err(Error::InvalidDestination);
+        }
+        // Called during planning, before apply and inside each CAS attempt.
+        // The global path may be linked through a profile or both names
+        // may independently resolve to the same ordinary file.
+        for (_, profile) in profiles(paths)? {
+            if aliases_target(paths, profile, &path)? {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        Ok(path)
+    }
+    fn read_snapshot(&self, raw: Option<&[u8]>) -> Result<(Entries, ProfileKeys), Error> {
+        let doc = document(raw)?;
+        let mut embedded = ProfileKeys::new();
+        if let Some(profiles) = doc.get("profiles").and_then(Item::as_table_like) {
+            for (name, profile) in profiles.iter() {
+                if let Some(servers) = profile.get("mcp_servers") {
+                    embedded.insert(name.into(), profile_keys(servers));
+                }
+            }
+        }
+        Ok((entries(&doc)?, embedded))
+    }
+    fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error> {
+        entries(&document(raw)?)
+    }
+    fn render_entry(&self, server: &Server<'_>) -> Result<Value, Error> {
+        let transport = |t: &dyn TableLike| {
+            t.get("transport")
+                .or_else(|| t.get("type"))
+                .and_then(Item::as_str)
+                .map(|s| s != "stdio")
+        };
+        let http = server
+            .overrides
+            .and_then(transport)
+            .or_else(|| transport(server.base))
+            .unwrap_or_else(|| server.get("url").is_some());
+        let key = if http { "url" } else { "command" };
+        let endpoint = server
+            .get(key)
+            .and_then(Item::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(Error::InvalidServer)?;
+        if http && !endpoint.starts_with("https://") && !endpoint.starts_with("http://") {
+            return Err(Error::InvalidServer);
+        }
+        let mut entry = json!({(key):endpoint});
+        let fields: &[&str] = if http {
+            &[
+                "auth",
+                "http_headers_helper",
+                "http_headers_helper_env_vars",
+            ]
+        } else {
+            &["args", "cwd"]
+        };
+        for &field in fields {
+            if let Some(item) = server.get(field) {
+                entry[field] = field_value(item);
+            }
+        }
+        // As in PR 3, populated env/header maps are preview-only until
+        // backup secret references are available. Never silently drop one.
+        for field in [
+            "env",
+            "headers",
+            "http_headers",
+            "secret_env",
+            "secret_headers",
+        ] {
+            if let Some(item) = server.get(field) {
+                if item.as_table_like().is_some_and(|map| map.is_empty()) {
+                    continue;
+                }
+                let name = if field == "headers" {
+                    "http_headers"
+                } else {
+                    field
+                };
+                if entry.get(name).is_some() {
+                    return Err(Error::InvalidServer);
+                }
+                entry[name] = field_value(item);
+            }
+        }
+        for key in ["startup_timeout_sec", "tool_timeout_sec"] {
+            let seconds = server.get(key).or_else(|| {
+                if key == "startup_timeout_sec" {
+                    ["timeout_sec", "timeout_seconds", "timeout"]
+                        .iter()
+                        .find_map(|k| server.get(k))
+                } else {
+                    None
+                }
+            });
+            if let Some(item) = seconds {
+                let n = item
+                    .as_integer()
+                    .map(|v| v as f64)
+                    .or_else(|| item.as_float())
+                    .ok_or(Error::InvalidServer)?;
+                if !n.is_finite() || n <= 0.0 {
+                    return Err(Error::InvalidServer);
+                }
+                entry[key] = field_value(item);
+            }
+        }
+        Ok(entry)
+    }
+    fn prepare_patch(&self, raw: Option<&[u8]>, patch: &mut FilePatch) -> Result<(), Error> {
+        let doc = document(raw)?;
+        let after = planner::patched(
+            entries(&doc)?,
+            patch,
+            self.capabilities().app_mutable_subfields,
+        )?;
+        let changes = patch::changes(&doc, patch, &after)?;
+        let rendered = patch::apply(doc.raw(), &changes)?;
+        patch.codex_layout = Some(layout::capture(&doc, patch, &changes, &rendered)?);
+        self.render_patch(raw, patch).map(drop)
+    }
+
+    fn render_patch(&self, raw: Option<&[u8]>, patch: &FilePatch) -> Result<Vec<u8>, Error> {
+        self.check_managed(patch)?;
+        let doc = document(raw)?;
+        let after = planner::patched(
+            entries(&doc)?,
+            patch,
+            self.capabilities().app_mutable_subfields,
+        )?;
+        let changes = patch::changes(&doc, patch, &after)?;
+        let bytes = match &patch.codex_layout {
+            Some(saved) if saved.restoring && !saved.edits.is_empty() => {
+                layout::restore(doc.raw(), patch, &after, saved)?
+            }
+            Some(saved) if !saved.restoring => {
+                let rendered = patch::apply(doc.raw(), &changes)?;
+                if layout::capture(&doc, patch, &changes, &rendered)? != *saved {
+                    return Err(Error::ConcurrentWrite);
+                }
+                rendered
+            }
+            _ => patch::apply(doc.raw(), &changes)?,
+        }
+        .into_bytes();
+        if self.read_entries(Some(&bytes))? != after {
+            return Err(Error::VerificationFailed);
+        }
+        Ok(bytes)
+    }
+
+    fn warnings(
+        &self,
+        paths: &HostPaths,
+        embedded: &ProfileKeys,
+        managed: &Ownership,
+    ) -> Result<Vec<String>, Error> {
+        let mut warnings = vec![];
+        if managed.keys.is_empty() {
+            return Ok(warnings);
+        }
+        for (name, keys) in embedded {
+            shadow_warnings(name, keys.as_deref(), managed, &mut warnings);
+        }
+        for (name, file) in profiles(paths)? {
+            // Resolve through the same storage boundary as a harness target.
+            // Never read a FIFO, directory or protected runtime file.
+            let bytes = paths
+                .harness_destination(&file)
+                .ok()
+                .filter(|p| p.is_file())
+                .and_then(|p| fs::read(p).ok());
+            let parsed = bytes.as_deref().and_then(|b| document(Some(b)).ok());
+            if let Some(profile) = parsed {
+                if let Some(servers) = profile.get("mcp_servers") {
+                    shadow_warnings(
+                        &name,
+                        profile_keys(servers).as_deref(),
+                        managed,
+                        &mut warnings,
+                    );
+                }
+            } else {
+                shadow_warnings(&name, None, managed, &mut warnings);
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok(warnings)
+    }
+}
+
+// canonicalize cannot resolve a dangling final link. Follow its hops as
+// well, otherwise the first write could make a profile alias config.toml.
+fn aliases_target(
+    paths: &HostPaths,
+    mut profile: PathBuf,
+    target: &std::path::Path,
+) -> Result<bool, Error> {
+    match fs::canonicalize(&profile) {
+        Ok(resolved) => return Ok(resolved == target),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    for _ in 0..40 {
+        match fs::read_link(&profile) {
+            Ok(link) => {
+                profile = profile
+                    .parent()
+                    .ok_or(Error::InvalidDestination)?
+                    .join(link)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return paths.missing_harness_alias(&profile, target);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::InvalidDestination)
+}
+
+fn profiles(paths: &HostPaths) -> Result<Vec<(String, PathBuf)>, Error> {
+    let dir = match fs::read_dir(paths.codex_home()?) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut profiles = vec![];
+    for file in dir {
+        let file = file?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        if let Some((profile, suffix)) =
+            name.split_at_checked(name.len().saturating_sub(".config.toml".len()))
+        {
+            if !profile.is_empty() && suffix.eq_ignore_ascii_case(".config.toml") {
+                profiles.push((profile.into(), file.path()));
+            }
+        }
+    }
+    Ok(profiles)
+}
+
+fn profile_keys(servers: &Item) -> Option<Vec<String>> {
+    Some(
+        servers
+            .as_table_like()?
+            .iter()
+            .map(|(key, _)| key.to_owned())
+            .collect(),
+    )
+}
+
+fn shadow_warnings(
+    name: &str,
+    servers: Option<&[String]>,
+    managed: &Ownership,
+    warnings: &mut Vec<String>,
+) {
+    let profile = redact::text(&name.escape_default().to_string());
+    let Some(servers) = servers else {
+        warnings.push(format!("Cannot inspect Codex profile {profile}"));
+        return;
+    };
+    for key in managed.keys.keys().filter(|id| servers.contains(id)) {
+        warnings.push(format!(
+            "Codex profile {profile} shadows managed server {}",
+            redact::text(key)
+        ));
+    }
+}

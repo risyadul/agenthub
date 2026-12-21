@@ -3,68 +3,71 @@ use hub_core::{planner, Error, HostPaths};
 use serde_json::json;
 
 pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
-    let Some(session) = Session::enabled(paths, false)? else {
-        if as_json {
-            println!(
-                "{}",
-                json!({"harness":"claude","enabled":false,"clean":true})
-            );
+    let store = super::open_store(paths, false)?;
+    let mut reports = vec![];
+    let mut all_clean = true;
+    for (session, plan) in Session::plans(paths, &store, &Default::default())? {
+        let name = match session.adapter.id() {
+            hub_adapters::HarnessId::Claude => "Claude Code",
+            _ => session.adapter.binary(),
+        };
+        let names = planner::DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
+        let collisions: Vec<_> = plan.collisions.iter().map(|c| names.collision(c)).collect();
+        let drift: std::collections::BTreeMap<_, _> = session
+            .ownership
+            .drift(
+                &session.entries,
+                session.adapter.capabilities().app_mutable_subfields,
+            )
+            .into_iter()
+            .map(|(id, kind)| (names.get(&id), kind))
+            .collect();
+        let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
+        all_clean &= clean;
+        let diff = if plan.collisions.is_empty() {
+            session.adapter.diff(&session.entries, &plan.patch)?
         } else {
-            println!("Claude Code is disabled.");
-        }
-        return Ok(0);
-    };
-    let plan = session.plan(&Default::default())?;
-    let names = planner::DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
-    let collisions: Vec<_> = plan.collisions.iter().map(|c| names.collision(c)).collect();
-    let drift: std::collections::BTreeMap<_, _> = session
-        .ownership
-        .drift(
-            &session.entries,
-            session.adapter.capabilities().app_mutable_subfields,
-        )
-        .into_iter()
-        .map(|(id, kind)| (names.get(&id), kind))
-        .collect();
-    let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
-    let diff = if plan.collisions.is_empty() {
-        session.adapter.diff(&session.entries, &plan.patch)?
-    } else {
-        String::new()
-    };
-    if as_json {
-        println!(
-            "{}",
-            json!({
+            String::new()
+        };
+        if as_json {
+            reports.push(json!({
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
                 "drift":drift,"collisions":collisions,
                 "FIRST_SYNC_COLLISION":collisions.iter().map(|c| c.live).collect::<Vec<_>>(),
                 "preview":names.preview(&session.entries),"diff":diff,
                 "unsafe_for_backup":plan.unsafe_for_backup(),
-            })
-        );
-    } else {
-        println!(
-            "Claude Code — {}",
-            if clean { "clean" } else { "pending changes" }
-        );
-        for key in session.ownership.keys.keys() {
-            println!("Managed {}", names.get(key));
-        }
-        for (id, kind) in drift {
-            println!("{} {}", id, json!(kind).as_str().unwrap());
-            if kind == hub_core::state::Drift::RemovedByHarnessApp {
-                println!("Close or reload Claude Code, then run agenthub sync.");
+            }));
+        } else {
+            println!(
+                "{name} — {}",
+                if clean { "clean" } else { "pending changes" }
+            );
+            for key in session.ownership.keys.keys() {
+                println!("Managed {}", names.get(key));
+            }
+            for (id, kind) in drift {
+                println!("{} {}", id, json!(kind).as_str().unwrap());
+                if kind == hub_core::state::Drift::RemovedByHarnessApp {
+                    println!("Close or reload {name}, then run agenthub sync.");
+                }
+            }
+            for collision in collisions {
+                println!("{collision}");
+            }
+            print!("{diff}");
+            if plan.unsafe_for_backup() {
+                println!("{}", Error::UnsafeJournal);
             }
         }
-        for collision in collisions {
-            println!("{collision}");
-        }
-        print!("{diff}");
-        if plan.unsafe_for_backup() {
-            println!("{}", Error::UnsafeJournal);
-        }
     }
-    Ok(if clean { 0 } else { 2 })
+    if as_json {
+        let report = match reports.len() {
+            0 => json!({"enabled":false,"clean":true}),
+            1 => reports.pop().unwrap(),
+            _ => json!({"clean":all_clean,"harnesses":reports}),
+        };
+        println!("{report}");
+    }
+    Ok(if all_clean { 0 } else { 2 })
 }

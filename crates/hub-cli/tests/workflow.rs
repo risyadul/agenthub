@@ -34,6 +34,7 @@ impl Fixture {
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
+            .env("CODEX_HOME", root.join("custom"))
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("AppData/Roaming"))
             .env("LOCALAPPDATA", root.join("AppData/Local"))
@@ -886,5 +887,7 @@ fn reserved_number_objects_are_never_rewritten_as_numbers() {
     }
 }
 
+#[path = "workflow/codex.rs"]
+mod codex;
 #[path = "workflow/r2.rs"]
 mod round_two;

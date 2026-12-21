@@ -88,6 +88,10 @@ impl Server<'_> {
     }
 }
 
+/// Only profile names and server keys leave the parsed document. None
+/// denotes a profile whose server map could not be inspected.
+pub type ProfileKeys = BTreeMap<String, Option<Vec<String>>>;
+
 pub trait HarnessAdapter {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> AdapterCapabilities;
@@ -96,11 +100,26 @@ pub trait HarnessAdapter {
         false
     }
     fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    fn warnings(
+        &self,
+        _paths: &HostPaths,
+        _profiles: &ProfileKeys,
+        _managed: &Ownership,
+    ) -> Result<Vec<String>, Error> {
+        Ok(vec![])
+    }
+    fn read_snapshot(&self, raw: Option<&[u8]>) -> Result<(Entries, ProfileKeys), Error> {
+        Ok((self.read_entries(raw)?, ProfileKeys::new()))
+    }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error>;
     fn validate_target_shape(&self, raw: &[u8]) -> Result<(), Error> {
         self.read_entries(Some(raw)).map(drop)
     }
     fn render_entry(&self, server: &Server<'_>) -> Result<Value, Error>;
+    /// Validate a forward edit and attach any safe inverse metadata before journaling.
+    fn prepare_patch(&self, raw: Option<&[u8]>, patch: &mut FilePatch) -> Result<(), Error> {
+        self.render_patch(raw, patch).map(drop)
+    }
     fn render_patch(&self, raw: Option<&[u8]>, patch: &FilePatch) -> Result<Vec<u8>, Error>;
     fn canonical_hash(&self, entry: &Value) -> String {
         hub_core::state::canonical_hash(entry, self.capabilities().app_mutable_subfields)
@@ -262,6 +281,7 @@ pub trait HarnessAdapter {
                 &patch.required_absences().cloned().collect(),
             );
         }
+        paths.create_harness_parent(&patch.path)?;
         CasFileWriter::default().update(&patch.path, |raw| {
             if self.target_path(paths)? != patch.path {
                 return Err(Error::PathChanged);
