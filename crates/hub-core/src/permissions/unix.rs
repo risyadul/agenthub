@@ -28,7 +28,8 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     }
 }
 
-pub(super) fn identity(dir: &File) -> io::Result<(u64, u64)> {
+pub(crate) use identity as file_identity;
+pub(crate) fn identity(dir: &File) -> io::Result<(u64, u64)> {
     let meta = dir.metadata()?;
     Ok((meta.dev(), meta.ino()))
 }
@@ -120,7 +121,10 @@ pub(super) fn child(
         if child < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
             let _pins = before_create()?;
             if libc::mkdirat(fd, name.as_ptr(), 0o700) != 0 {
-                return Err(io::Error::last_os_error().into());
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(e.into());
+                }
             }
             child = libc::openat(fd, name.as_ptr(), ACCESS | FLAGS);
         }
@@ -137,5 +141,224 @@ pub(super) fn verify_directory(dir: &File) -> Result<(), Error> {
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o700 {
         return Err(Error::InsecurePermissions);
     }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(dir)?;
     Ok(())
+}
+
+pub(crate) fn lock_file(dir: &File) -> Result<File, Error> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(
+        match openat(
+            dir,
+            "process.lock",
+            flags | OFlags::CREATE | OFlags::EXCL,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            // Concurrent cold creation can also report ENOENT on macOS.
+            Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => {
+                openat(dir, "process.lock", flags, Mode::empty()).map_err(io::Error::from)?
+            }
+            Err(e) => return Err(io::Error::from(e).into()),
+        },
+    );
+    verify_private(&file)?;
+    Ok(file)
+}
+
+fn owned(file: &File) -> Result<(), Error> {
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
+    owned(file)?;
+    if file.metadata()?.mode() & 0o7777 != 0o600 {
+        return Err(Error::InsecurePermissions);
+    }
+    #[cfg(target_os = "macos")]
+    reject_extended_acl(file)?;
+    Ok(())
+}
+
+// macOS ACLs are separate from xattrs. Serialize an OS-owned ACL so
+// applying a snapshot never consults a subsequently modified source handle.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, kind: libc::c_int) -> libc::c_int;
+    fn acl_size(acl: *mut libc::c_void) -> isize;
+    fn acl_copy_ext(buf: *mut libc::c_void, acl: *mut libc::c_void, len: isize) -> isize;
+    fn acl_copy_int(buf: *const libc::c_void) -> *mut libc::c_void;
+    fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+}
+#[cfg(target_os = "macos")]
+const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+
+#[cfg(target_os = "macos")]
+fn acl_bytes(file: &File) -> Result<Option<Vec<u8>>, Error> {
+    // SAFETY: the live fd is borrowed. The OS supplies the exact buffer
+    // size, and every non-null ACL is freed once after the copy.
+    unsafe {
+        let acl = acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED);
+        if acl.is_null() {
+            let e = io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENOENT) {
+                Ok(None)
+            } else {
+                Err(e.into())
+            };
+        }
+        let len = acl_size(acl);
+        let mut bytes = vec![0u8; len.max(0) as usize];
+        let ok = len > 0 && acl_copy_ext(bytes.as_mut_ptr().cast(), acl, len) == len;
+        acl_free(acl);
+        if !ok {
+            return Err(Error::InsecurePermissions);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_acl(file: &File, bytes: &[u8]) -> Result<(), Error> {
+    // SAFETY: only called with the complete unmodified acl_copy_ext result
+    // held by Access. The fd and storage outlive both ACL operations.
+    unsafe {
+        let acl = acl_copy_int(bytes.as_ptr().cast());
+        if acl.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let result = acl_set_fd_np(file.as_raw_fd(), acl, ACL_TYPE_EXTENDED);
+        acl_free(acl);
+        if result != 0 {
+            return Err(Error::InsecurePermissions);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn reject_extended_acl(file: &File) -> Result<(), Error> {
+    if acl_bytes(file)?.is_some() {
+        return Err(Error::InsecurePermissions);
+    }
+    Ok(())
+}
+
+pub(crate) fn restrict(file: &File) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    owned(file)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    verify_private(file)
+}
+
+pub(crate) fn open_target(path: &Path, _restricted: bool) -> Result<File, Error> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(file)
+}
+
+mod parent;
+pub(crate) use parent::{FileId, Parent};
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Access {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    attrs: std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    acl: Option<Vec<u8>>,
+}
+
+impl Access {
+    pub(crate) fn snapshot(file: &File) -> Result<Self, Error> {
+        use xattr::FileExt;
+        let meta = file.metadata()?;
+        let mut attrs = std::collections::BTreeMap::new();
+        for key in file.list_xattr()? {
+            let value = file.get_xattr(&key)?.ok_or(Error::ConcurrentWrite)?;
+            attrs.insert(key, value);
+        }
+        Ok(Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+            attrs,
+            #[cfg(target_os = "macos")]
+            acl: acl_bytes(file)?,
+        })
+    }
+
+    /// A disappearing xattr during enumeration is also a snapshot mismatch.
+    pub(crate) fn still_matches(&self, file: &File) -> Result<bool, Error> {
+        match Self::snapshot(file) {
+            Ok(current) => Ok(*self == current),
+            Err(Error::ConcurrentWrite) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn apply(&self, temp: &File) -> Result<(), Error> {
+        use std::os::unix::fs::PermissionsExt;
+        use xattr::FileExt;
+        let meta = temp.metadata()?;
+        // Fail closed before granting access via ACL or mode to another group.
+        if self.uid != meta.uid() || self.gid != meta.gid() {
+            return Err(Error::InsecurePermissions);
+        }
+        #[cfg(target_os = "linux")]
+        if temp.get_xattr("system.posix_acl_access")?.is_some() {
+            temp.remove_xattr("system.posix_acl_access")?;
+        }
+        for (key, value) in &self.attrs {
+            temp.set_xattr(key, value)?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(bytes) = &self.acl {
+            restore_acl(temp, bytes)?
+        }
+        temp.set_permissions(std::fs::Permissions::from_mode(self.mode))?;
+        if &Self::snapshot(temp)? != self {
+            return Err(Error::InsecurePermissions);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn r1_block_005_reject_group_mismatch_before_widening() {
+    let dir = crate::private_tempdir();
+    let temp = File::create(dir.path().join("temp")).unwrap();
+    restrict(&temp).unwrap();
+    let mut access = Access::snapshot(&temp).unwrap();
+    access.gid = access.gid.wrapping_add(1);
+    access.mode = 0o640;
+    assert!(matches!(
+        access.apply(&temp),
+        Err(Error::InsecurePermissions)
+    ));
+    verify_private(&temp).unwrap();
+}
+
+pub(crate) fn dead(pid: u32) -> bool {
+    // SAFETY: signal zero tests existence only. EPERM means possibly alive.
+    pid > 0
+        && pid <= i32::MAX as u32
+        && unsafe { libc::kill(pid as i32, 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }

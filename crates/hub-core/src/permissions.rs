@@ -5,13 +5,13 @@ use crate::Error;
 use std::{fs, path::Path};
 
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 #[cfg(unix)]
-use unix as platform;
+pub(crate) use unix as platform;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
-use windows as platform;
+pub(crate) use windows as platform;
 
 #[cfg(test)]
 thread_local! {
@@ -141,6 +141,18 @@ impl<'a> ConfigBinding<'a> {
 }
 
 pub(crate) fn create_private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<(), Error> {
+    private_dir(path, binding).map(drop)
+}
+
+pub(crate) fn lock_file(path: &Path, binding: &ConfigBinding<'_>) -> Result<fs::File, Error> {
+    let parent = path.parent().ok_or(Error::InvalidDestination)?;
+    let dir = private_dir(parent, binding)?;
+    let name = Path::new("process.lock");
+    let _pins = binding.before_create(&dir, name, path)?;
+    platform::lock_file(&dir)
+}
+
+fn private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Result<fs::File, Error> {
     let root = path.ancestors().last().ok_or(Error::InvalidDataDir)?;
     let mut dir = platform::open(root)?;
     let mut parts = path
@@ -160,7 +172,8 @@ pub(crate) fn create_private_dir(path: &Path, binding: &ConfigBinding<'_>) -> Re
             None => break,
         }
     }
-    platform::verify_directory(&dir)
+    platform::verify_directory(&dir)?;
+    Ok(dir)
 }
 
 /// Check a regular file without accepting a symlink in its place.

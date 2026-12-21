@@ -16,14 +16,15 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            NtCreateFile, NtSetSecurityObject, FILE_CREATE, FILE_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
             FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
         Foundation::{
-            CloseHandle, RtlNtStatusToDosError, GENERIC_ALL, GENERIC_WRITE, OBJ_CASE_INSENSITIVE,
-            OBJ_DONT_REPARSE, UNICODE_STRING,
+            CloseHandle, RtlNtStatusToDosError, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE,
+            OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
         },
         Security::*,
         Storage::FileSystem::*,
@@ -65,6 +66,18 @@ fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(data)
 }
 
+pub(crate) fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let data = info(file)?;
+    if data.nFileIndexHigh == 0 && data.nFileIndexLow == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((
+        data.dwVolumeSerialNumber,
+        data.nFileIndexHigh,
+        data.nFileIndexLow,
+    ))
+}
+
 pub(super) fn identity(dir: &File) -> io::Result<(u32, u32, u32)> {
     let data = info(dir)?;
     if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
@@ -101,11 +114,20 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Directory,
+    Lock,
+    Temp,
+    Remove,
+}
+
 // Use a single relative NT name. Opening never follows a reparse point,
 // creating never opens an existing entry, and neither shares delete access.
 fn relative(
     parent: &File,
     name: &OsStr,
+    request: Request,
     descriptor: Option<&SECURITY_DESCRIPTOR>,
     before_call: impl FnOnce() -> Result<Vec<File>, Error>,
 ) -> Result<File, Error> {
@@ -133,10 +155,24 @@ fn relative(
         SecurityDescriptor: descriptor.map_or(null(), std::ptr::from_ref),
         ..Default::default()
     };
-    let (how, options) = if descriptor.is_some() {
-        (FILE_CREATE, FILE_DIRECTORY_FILE)
-    } else {
-        (FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+    let (how, options, access) = match request {
+        Request::Directory if descriptor.is_some() => (FILE_CREATE, FILE_DIRECTORY_FILE, 0),
+        Request::Directory => (FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0),
+        Request::Lock => (
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            GENERIC_READ | GENERIC_WRITE,
+        ),
+        Request::Remove => (
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
+            DELETE,
+        ),
+        Request::Temp => (
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            GENERIC_READ | GENERIC_WRITE | WRITE_DAC | WRITE_OWNER | DELETE,
+        ),
     };
     let mut handle = null_mut();
     let mut status = IO_STATUS_BLOCK::default();
@@ -146,7 +182,7 @@ fn relative(
     unsafe {
         let result = NtCreateFile(
             &mut handle,
-            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | access,
             &attrs,
             &mut status,
             null(),
@@ -161,7 +197,11 @@ fn relative(
             return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32).into());
         }
         let file = File::from_raw_handle(handle);
-        identity(&file)?;
+        if matches!(request, Request::Directory) {
+            identity(&file)?;
+        } else {
+            info(&file)?;
+        }
         Ok(file)
     }
 }
@@ -171,13 +211,18 @@ pub(super) fn child(
     name: &OsStr,
     before_create: impl FnOnce() -> Result<Vec<File>, Error>,
 ) -> Result<File, Error> {
-    match relative(parent, name, None, || Ok(Vec::new())) {
+    match relative(parent, name, Request::Directory, None, || Ok(Vec::new())) {
         Ok(file) => return Ok(file),
         Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
     with_descriptor(Kind::Directory.flags(), |sd, _| {
-        relative(parent, name, Some(sd), before_create)
+        match relative(parent, name, Request::Directory, Some(sd), before_create) {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                relative(parent, name, Request::Directory, None, || Ok(Vec::new()))
+            }
+            result => result,
+        }
     })
 }
 
@@ -270,7 +315,7 @@ pub(super) fn verify_file(path: &Path) -> Result<(), Error> {
     verify(&file, Kind::File)
 }
 
-fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
+pub(crate) fn security_descriptor(file: &File) -> Result<Vec<usize>, Error> {
     const REQUEST: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
     // SAFETY: request the size first, then read into an aligned buffer
@@ -395,8 +440,8 @@ pub(super) fn guard_config(source: &Path, resolved: &Path) -> Result<Vec<File>, 
     Ok(pins)
 }
 
-// SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.
-unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> Result<(), Error> {
+// SAFETY: caller keeps the descriptor and token SID valid.
+unsafe fn require_owner(sd: PSECURITY_DESCRIPTOR, sid: PSID) -> Result<(), Error> {
     let mut owner = null_mut();
     let mut owner_defaulted = 0;
     succeeded(GetSecurityDescriptorOwner(
@@ -407,6 +452,12 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
     if owner.is_null() || EqualSid(owner, sid) == 0 {
         return Err(Error::InsecurePermissions);
     }
+    Ok(())
+}
+
+// SAFETY: caller keeps the descriptor, its ACL and both SIDs valid.
+unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> Result<(), Error> {
+    require_owner(sd, sid)?;
     let (mut control, mut revision) = (0, 0);
     succeeded(GetSecurityDescriptorControl(
         sd,
@@ -437,6 +488,177 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
     Ok(())
 }
 
+pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
+    let data = info(file)?;
+    if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || data.nNumberOfLinks != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    verify(file, Kind::File)
+}
+
+pub(crate) fn lock_file(parent: &File) -> Result<File, Error> {
+    let file = with_descriptor(0, |sd, _| {
+        relative(
+            parent,
+            OsStr::new("process.lock"),
+            Request::Lock,
+            Some(sd),
+            || Ok(Vec::new()),
+        )
+    })?;
+    verify_private(&file)?;
+    Ok(file)
+}
+
+mod access;
+pub(crate) use access::{check_single_stream, Access};
+mod parent;
+pub(crate) use parent::{delete_handle, FileId, Parent};
+
+pub(crate) fn open_target(path: &Path, restricted: bool) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .access_mode(GENERIC_READ | if restricted { WRITE_DAC } else { 0 })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if info(&file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(file)
+}
+
+pub(crate) fn restrict(file: &File) -> Result<(), Error> {
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    if info(file)?.nNumberOfLinks != 1 {
+        return Err(Error::InsecurePermissions);
+    }
+    let mut current = security_descriptor(file)?;
+    with_descriptor(0, |sd, sid| {
+        // Accept loose or inherited grants only on a current-user-owned file.
+        // SAFETY: both descriptors and the handle stay live through the call.
+        unsafe {
+            require_owner(current.as_mut_ptr().cast(), sid)?;
+            let code = SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                sd.Dacl,
+                null(),
+            );
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code as i32).into());
+            }
+        }
+        verify_private(file)
+    })
+}
+
+// Elevated tokens may default to a group owner. Exercise the inherited-DACL
+// case on a genuinely user-owned file without relaxing restrict's SID check.
+#[cfg(test)]
+pub(crate) fn create_inherited_fixture(path: &Path) -> Result<(), Error> {
+    use std::io::Write;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    let dir = Parent::pin(path.parent().unwrap())?;
+    let mut file = dir.new_temp(path.file_name().unwrap())?;
+    verify_private(&file)?;
+    file.write_all(b"example")?;
+    with_descriptor(0, |sd, _| {
+        // SAFETY: the handle and explicit user ACE stay live through this call.
+        let code = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                sd.Dacl,
+                null(),
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32).into());
+        }
+        Ok(())
+    })
+}
+
+// Change the sole user ACE on an isolated private directory or file. Use
+// a protected legacy DACL so this fixture exercises direct replacement.
+#[cfg(test)]
+pub(crate) fn set_fixture_access(path: &Path, mask: u32) -> Result<(), Error> {
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut data = security_descriptor(&file)?;
+    let sd = data.as_mut_ptr().cast();
+    let (mut present, mut defaulted, mut acl) = (0, 0, null_mut());
+    // SAFETY: the validated single allow ACE resides in the mutable OS
+    // descriptor, which stays live until the synchronous write completes.
+    unsafe {
+        succeeded(GetSecurityDescriptorDacl(
+            sd,
+            &mut present,
+            &mut acl,
+            &mut defaulted,
+        ))?;
+        assert!(present != 0 && !acl.is_null() && (*acl).AceCount == 1);
+        let mut ace = null_mut();
+        succeeded(GetAce(acl, 0, &mut ace))?;
+        assert_eq!(
+            (*ace.cast::<ACE_HEADER>()).AceType as u32,
+            ACCESS_ALLOWED_ACE_TYPE
+        );
+        (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask = mask;
+        succeeded(SetSecurityDescriptorControl(
+            sd,
+            SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ,
+            0,
+        ))?;
+        let status = NtSetSecurityObject(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(status) as i32).into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_existing(path: &Path, temp: &Path) -> io::Result<()> {
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (target, source) = (wide(path), wide(temp));
+    // SAFETY: canonical NUL-terminated paths, no backup or reserved arguments.
+    unsafe {
+        succeeded(ReplaceFileW(
+            target.as_ptr(),
+            source.as_ptr(),
+            null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            null(),
+            null(),
+        ))
+    }
+}
+
+pub(crate) fn dead(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    // SAFETY: only query a process handle and close it on success.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        CloseHandle(process);
+        exited
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +680,10 @@ mod tests {
                     &mut len,
                 ))?;
                 succeeded(SetSecurityDescriptorOwner(sd, foreign, 0))?;
+                assert!(matches!(
+                    require_owner(sd, sid),
+                    Err(Error::InsecurePermissions)
+                ));
                 assert!(matches!(
                     verify_descriptor(sd, sid, Kind::Directory),
                     Err(Error::InsecurePermissions)
