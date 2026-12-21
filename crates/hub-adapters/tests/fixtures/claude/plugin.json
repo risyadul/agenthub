@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "bundled": {"command": "npx", "args": ["--yes", "@example/tools@latest", "serve"]}
+  }
+}

@@ -65,6 +65,8 @@ fn run() -> Result<u8, Error> {
                         .help("Prune old journals without rolling back"),
                 ),
         )
+        .subcommand(commands::runtime::command("run-mcp"))
+        .subcommand(commands::runtime::command("mcp-headers"))
         .subcommand(commands::secret::command());
     let cli = match command.try_get_matches() {
         Ok(cli) => cli,
@@ -74,9 +76,23 @@ fn run() -> Result<u8, Error> {
             eprintln!("Invalid secret command. See agenthub secret --help. Supply values only through stdin.");
             return Ok(2);
         }
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().any(|arg| arg == "run-mcp" || arg == "mcp-headers") =>
+        {
+            eprintln!("Invalid MCP helper command. See agenthub run-mcp --help or agenthub mcp-headers --help.");
+            return Ok(2);
+        }
         Err(error) => error.exit(),
     };
     let env = HostEnv::from_process();
+    if let Some((name @ ("run-mcp" | "mcp-headers"), args)) = cli.subcommand() {
+        let dir = cli
+            .get_one::<PathBuf>("data-dir")
+            .ok_or(Error::InvalidDataDir)?;
+        let paths = HostPaths::with_data_dir(&env, dir)?;
+        return commands::runtime::run(&paths, name, args);
+    }
     let paths = match cli.get_one::<PathBuf>("data-dir") {
         Some(dir) => HostPaths::with_data_dir(&env, dir)?,
         None => HostPaths::resolve(&env)?,

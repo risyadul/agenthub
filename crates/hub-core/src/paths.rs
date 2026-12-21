@@ -286,8 +286,8 @@ impl HostPaths {
     }
 
     /// Launchers must use the exact canonical argument supplied at sync.
-    pub(crate) fn check_launch_dir(&self) -> Result<(), Error> {
-        if !self.explicit_data || self.data_source.as_os_str() != self.data.as_os_str() {
+    pub fn check_launch_dir(&self) -> Result<(), Error> {
+        if !self.explicit_data || !self.data.is_dir() || !same_root(&self.data_source, &self.data) {
             return Err(Error::InvalidDataDir);
         }
         self.check_secret_paths()
@@ -301,7 +301,7 @@ impl HostPaths {
             return Err(Error::InvalidState);
         }
         let (config, data) = checked_roots(recorded, &self.data)?;
-        if config.as_os_str() != recorded.as_os_str()
+        if !same_root(recorded, &config)
             || data != self.data
             || (config.try_exists()? && !config.is_dir())
         {
@@ -381,6 +381,22 @@ impl HostPaths {
         }
         Ok(path)
     }
+}
+
+// Compare spellings, not components (which would erase "." and extra
+// separators). Windows canonicalize adds a verbatim prefix to DOS paths.
+pub(crate) fn same_root(input: &Path, canonical: &Path) -> bool {
+    if input.as_os_str() == canonical.as_os_str() {
+        return true;
+    }
+    #[cfg(windows)]
+    if let (Some(input), Some(real)) = (input.to_str(), canonical.to_str()) {
+        if let Some(unc) = real.strip_prefix(r"\\?\UNC\") {
+            return input.strip_prefix(r"\\") == Some(unc);
+        }
+        return real.strip_prefix(r"\\?\") == Some(input);
+    }
+    false
 }
 
 fn checked_roots(config: &Path, data: &Path) -> Result<(PathBuf, PathBuf), Error> {

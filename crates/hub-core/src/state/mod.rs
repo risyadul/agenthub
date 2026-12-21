@@ -1,6 +1,7 @@
 //! Ownership is local to a resolved harness file. Never persist a whole
 //! harness document, even temporarily, as a backup.
 pub mod applied_snapshot;
+pub mod helper;
 pub use applied_snapshot::{AppliedSnapshot, RuntimeSpec};
 mod store;
 use crate::{redact, Error};
@@ -266,7 +267,12 @@ pub struct Journal {
 
 impl FilePatch {
     pub fn trusted_previous(&self, key: &str, previous: &Value) -> bool {
-        !has_plain_maps(previous)
+        // Generated commands can contain opaque absolute paths. Never
+        // extend that exception to lookalikes in an unmanaged preimage.
+        let generated = helper::stdio(previous)
+            || previous.get("headersHelper").is_some()
+            || previous.get("http_headers_helper").is_some();
+        (!generated && !has_plain_maps(previous))
             || self.before.keys.get(key).is_some_and(|owner| {
                 canonical_hash(previous, self.harness.mutable_fields()) == owner.sha256
             })
@@ -423,12 +429,32 @@ pub fn has_plain_maps(entry: &Value) -> bool {
     })
 }
 
+fn valid_names(names: &Value) -> bool {
+    names.as_array().is_some_and(|items| {
+        items.iter().all(|v| {
+            v.as_str().is_some_and(|name| {
+                format!("env://{name}")
+                    .parse::<crate::config::SecretUri>()
+                    .is_ok()
+            })
+        })
+    })
+}
+
 /// New adapter fields must be considered explicitly before persistence.
 pub fn safe_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
     };
+    let wrapper = helper::stdio(entry);
     obj.iter().all(|(k, v)| match k.as_str() {
+        "command" | "args" if wrapper => true,
+        "headersHelper" => helper::headers(entry, HarnessId::Claude),
+        "http_headers_helper" => helper::headers(entry, HarnessId::Codex),
+        "env_vars" if wrapper => valid_names(v),
+        "http_headers_helper_env_vars" if helper::headers(entry, HarnessId::Codex) => {
+            valid_names(v)
+        }
         "url" | "serverUrl" => v
             .as_str()
             .is_some_and(|s| redact::public_endpoint(s) && redact::safe_inline(s, false)),

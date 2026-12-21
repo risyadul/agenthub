@@ -1303,9 +1303,7 @@ fn r2_retry_cleans_retired_prefix_after_independent_journal_removal() {
 
 fn interrupt_secret_sync(f: &Fixture) -> String {
     use hub_adapters::{ClaudeAdapter, HarnessAdapter};
-    use hub_core::state::{
-        applied_snapshot::placeholder_entry, AppliedSnapshot, Entries, Journal, RuntimeSpec, Store,
-    };
+    use hub_core::state::{AppliedSnapshot, Entries, Journal, RuntimeSpec, Store};
     f.configure("command='tool'\nsecret_env={KEY='secret://demo/KEY'}");
     let mut store = Store::open(&f.paths).unwrap();
     // PR 5 requires explicit confirmation of a first claim. Model an
@@ -1327,7 +1325,14 @@ fn interrupt_secret_sync(f: &Fixture) -> String {
     snapshot
         .servers
         .insert("demo".into(), RuntimeSpec::from_entry(&entry).unwrap());
-    placeholder_entry(&mut entry, ClaudeAdapter.id()).unwrap();
+    hub_adapters::bind_helpers(
+        &ClaudeAdapter,
+        &f.paths,
+        std::path::Path::new(env!("CARGO_BIN_EXE_agenthub")),
+        "demo",
+        &mut entry,
+    )
+    .unwrap();
     let plan = ClaudeAdapter
         .plan(
             path,
@@ -1493,3 +1498,6 @@ fn warn_005_recovered_previews_require_a_private_snapshot_destination() {
         "secret://demo/KEY"
     );
 }
+
+#[path = "workflow/shims.rs"]
+mod shims;

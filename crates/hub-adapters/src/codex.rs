@@ -136,6 +136,9 @@ impl HarnessAdapter for CodexAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Codex
     }
+    fn headers_helper(&self) -> Option<&'static str> {
+        Some("http_headers_helper")
+    }
     fn binary(&self) -> &'static str {
         "codex"
     }
@@ -235,7 +238,6 @@ impl HarnessAdapter for CodexAdapter {
                 entry[field] = field_value(item);
             }
         }
-        // Preserve maps for validation and placeholder rendering.
         for field in [
             "env",
             "headers",

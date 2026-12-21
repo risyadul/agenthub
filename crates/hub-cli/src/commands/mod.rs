@@ -1,5 +1,8 @@
 pub mod init;
+mod mcp_headers;
 pub mod rollback;
+mod run_mcp;
+pub mod runtime;
 pub mod secret;
 pub mod status;
 pub mod sync;
@@ -11,8 +14,7 @@ use hub_core::{
     config::{Config, Kind},
     planner::{Plan, Resolution},
     state::{
-        applied_snapshot::placeholder_entry, AppliedSnapshot, Choice, Edit, Entries, FilePatch,
-        Ownership, Retention, RuntimeSpec, Store,
+        AppliedSnapshot, Choice, Edit, Entries, FilePatch, Ownership, Retention, RuntimeSpec, Store,
     },
     Error, HostPaths,
 };
@@ -183,11 +185,23 @@ impl<'a> Session<'a> {
             if !targets.insert(session.path.clone()) {
                 return Err(Error::InvalidDestination);
             }
-            let desired = adapter.desired_with_notices(&config, &mut session.notices)?;
-            let mut native = desired.clone();
-            for entry in native.values_mut() {
-                placeholder_entry(entry, adapter.id())?;
-            }
+            let mut desired = adapter.desired_with_notices(&config, &mut session.notices)?;
+            let plugins =
+                hub_core::plugins::Plugins::discover(paths, adapter.id(), session.raw.as_deref())?;
+            let notice = |source: &str| {
+                format!(
+                    "{} {} COVERED_BY_PLUGIN",
+                    adapter.id().name(),
+                    hub_core::redact::text(source)
+                )
+            };
+            desired.retain(|source, logical| {
+                if plugins.contains(logical) {
+                    session.notices.push(notice(source));
+                    return false;
+                }
+                true
+            });
             // Resolve persisted aliases and exclusions before assigning an
             // unqualified CLI choice. An already resolved target cannot
             // claim a later collision in another harness.
@@ -195,7 +209,7 @@ impl<'a> Session<'a> {
             if multiple && !choices.is_empty() {
                 let unresolved = adapter
                     .target(session.path.clone(), &session.entries, &session.ownership)
-                    .sync(native.clone(), &BTreeMap::new())?;
+                    .sync(desired.clone(), &BTreeMap::new())?;
                 let names = hub_core::planner::DisplayNames::new(
                     &session.entries,
                     &unresolved.patch,
@@ -221,6 +235,33 @@ impl<'a> Session<'a> {
                 selected.clone_from(choices);
                 used.extend(choices.keys().cloned());
             }
+            let mut native = Entries::new();
+            let exe = std::env::current_exe()?;
+            for (source, logical) in &desired {
+                let lower = source.to_ascii_lowercase();
+                let name = match selected.get(&lower) {
+                    Some(Resolution::Rename(alias)) => alias,
+                    None => match session.ownership.choices.get(&lower) {
+                        Some(Choice::Rename(alias)) => alias,
+                        _ => source,
+                    },
+                    _ => source,
+                };
+                let key = session
+                    .entries
+                    .keys()
+                    .chain(session.ownership.keys.keys())
+                    .find(|key| key.eq_ignore_ascii_case(name))
+                    .unwrap_or(name);
+                let mut emitted = logical.clone();
+                hub_adapters::bind_helpers(adapter, paths, &exe, key, &mut emitted)?;
+                if plugins.covers(logical, &emitted) {
+                    session.notices.push(notice(source));
+                } else {
+                    native.insert(source.clone(), emitted);
+                }
+            }
+            desired.retain(|name, _| native.contains_key(name));
             let mut plan = adapter.plan(
                 session.path.clone(),
                 &session.entries,
@@ -320,7 +361,7 @@ impl<'a> Session<'a> {
                 continue;
             }
             let spec = RuntimeSpec::from_entry(&entry)?;
-            // Changing just a URI leaves the native placeholder identical,
+            // Changing just a URI leaves the native command identical,
             // but still needs a transaction and its own rollback boundary.
             if before.get(key) != Some(&spec) && !plan.patch.edits.contains_key(key) {
                 let live = self.entries.get(key).cloned();
@@ -341,12 +382,6 @@ impl<'a> Session<'a> {
                 plan.patch.edits.contains_key(key) || !plan.patch.after.keys.contains_key(key)
             })
             .collect();
-        if after.values().any(RuntimeSpec::has_secrets) {
-            self.notices.push(format!(
-                "{} uses placeholders until runtime helpers are installed.",
-                self.adapter.id().name()
-            ));
-        }
         snapshot.replace_runtime(self.adapter.id(), after);
         self.snapshot = Some(snapshot.clone());
         Ok(())

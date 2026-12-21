@@ -5,9 +5,12 @@ pub mod fs;
 pub mod paths;
 pub mod permissions;
 pub mod planner;
+pub mod plugins;
 pub mod redact;
 pub mod skills;
 pub mod state;
+#[cfg(windows)]
+pub mod win_job;
 
 pub use paths::{HostEnv, HostPaths};
 
@@ -21,6 +24,8 @@ pub enum Error {
     Config(#[from] config::ConfigError),
     #[error("UnsupportedTargetShape: expected a supported harness configuration")]
     UnsupportedTargetShape,
+    #[error("ambiguous active plugin version. Select one installation in the harness")]
+    AmbiguousPluginVersion,
     #[error("invalid or unsupported server configuration")]
     InvalidServer,
     #[error("cannot sync or roll back this entry safely. Use secret references or resolve the collision with rename or exclude")]

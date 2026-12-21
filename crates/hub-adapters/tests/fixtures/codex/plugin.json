@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "bundled": {"url": "HTTPS://EXAMPLE.invalid:443/tools/"}
+  }
+}

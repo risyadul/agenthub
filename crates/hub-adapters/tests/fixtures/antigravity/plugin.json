@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "bundled": {"serverUrl": "https://example.invalid/tools/"}
+  }
+}

@@ -29,6 +29,12 @@ jobs:
           test ! -r "$parent"
           echo "TMPDIR=$parent/private" >> "$GITHUB_ENV"
       - run: cargo test --workspace
+      - name: Record CLI cold starts
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo build --release -p hub-cli --features headless-no-ui
+          python3 scripts/ci/cold-start.py
 
   public-hygiene:
     if: github.event.deleted != true

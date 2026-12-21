@@ -488,6 +488,13 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
     Ok(())
 }
 
+pub(crate) fn check_plugin_file(file: &File) -> Result<(), Error> {
+    if info(file)?.nNumberOfLinks != 1 {
+        return Err(Error::InvalidDestination);
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_private(file: &File) -> Result<(), Error> {
     let data = info(file)?;
     if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || data.nNumberOfLinks != 1 {

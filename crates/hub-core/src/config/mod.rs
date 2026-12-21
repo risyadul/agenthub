@@ -273,6 +273,9 @@ pub fn effective_name<'a>(
 
 /// OAuth is a native harness setting. No credentials are resolved here.
 fn validate_server(server: &dyn TableLike, inherited_http: bool) -> Result<bool, ConfigError> {
+    if server.contains_key("secret_args") {
+        return Err(ConfigError::Shape);
+    }
     let http = match server.get("transport").or_else(|| server.get("type")) {
         Some(value) => match value.as_str() {
             Some("http" | "streamable-http" | "streamable_http") => true,
