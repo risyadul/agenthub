@@ -549,16 +549,26 @@ async function audit() {
     await press('t')
     await page.locator('.patch .removed').filter({ hasText: 'local-docs' }).waitFor()
     await tabTo(page.getByRole('button', { name: 'Apply sync' }))
-    await press('Enter')
+    // The disabled plan can already say “Latest · Skills” during the overview refresh.
+    // Reuse the browser's new preview so a second reader can't contend for its lock.
+    const [apply, overview, syncPreview] = await Promise.all([
+      page.waitForResponse(url + 'api/v1/sync/apply'),
+      page.waitForResponse(url + 'api/v1/overview'),
+      page.waitForResponse(url + 'api/v1/sync/preview'),
+      press('Enter'),
+    ])
+    assert.equal(apply.status(), 200, 'sync/apply')
+    assert.equal(overview.status(), 200, 'overview')
+    assert.equal(syncPreview.status(), 200, 'sync/preview')
+    const { rollback: history }: Review = await syncPreview.json()
     await page.getByText('Restart to load server changes').waitFor()
-    await page
+    await page.locator('.collision').waitFor({ state: 'detached' })
+    await txSelect
       .getByRole('option', { name: /Latest · Skills/ })
       .first()
       .waitFor({ state: 'attached' })
-    await page.locator('.collision').waitFor({ state: 'detached' })
     assert(!readFileSync(file, 'utf8').includes(secrets[1]))
     await clean()
-    const history = (await post('sync/preview', {})).rollback
     const tx = history.find((t) => t.plaintext_available)!
     assert(tx)
     await tabTo(txSelect)
