@@ -1,11 +1,18 @@
-use super::{canonical_hash, Entries, FilePatch, Journal, Ledger, Pending};
+use super::{canonical_hash, Entries, FilePatch, HarnessId, Journal, Ledger, Ownership, Pending};
 use crate::{
     fs::{CasFileWriter, ProcessLock},
     permissions::{assert_private_file, platform},
     Error, HostPaths,
 };
+use serde::{
+    de::{DeserializeOwned, IgnoredAny},
+    Deserialize,
+};
 use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
     fs,
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +38,8 @@ pub struct Store<'a> {
     lock: ProcessLock,
     original: Option<Vec<u8>>,
     pub ledger: Ledger,
+    dirty: bool,
+    discard_on_save: Option<String>,
 }
 
 fn journal_path(tx: &str) -> Result<PathBuf, Error> {
@@ -45,6 +54,147 @@ fn read(paths: &HostPaths, relative: &Path) -> Result<Option<Vec<u8>>, Error> {
     }
     assert_private_file(&path)?;
     Ok(Some(fs::read(path)?))
+}
+
+// Recovery and retention need only transaction identity, never the entry
+// values. Stream past edits without loading or admitting them for replay.
+#[derive(Deserialize)]
+struct JournalHeader<F> {
+    tx_id: String,
+    created_at: u64,
+    files: F,
+}
+
+#[derive(Deserialize)]
+struct JournalTarget {
+    harness: HarnessId,
+    path: PathBuf,
+}
+
+// Only the edit names and ownership changes matter for stale inverses.
+// Ignore the entry payloads and layout, including for the same target.
+#[derive(Deserialize)]
+struct HistoryMetadata {
+    path: PathBuf,
+    harness: HarnessId,
+    edits: BTreeMap<String, IgnoredAny>,
+    before: Ownership,
+    after: Ownership,
+}
+
+// Bound allocations even when an embedded ID, path or map key is hostile.
+// The extra byte detects growth after stat, including trailing whitespace.
+const MAX_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
+
+struct JournalBuffer(Vec<u8>);
+
+impl Write for JournalBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_JOURNAL_BYTES as usize - self.0.len();
+        if chunk.len() > remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        // Avoid doubling a nearly full buffer for a small closing delimiter.
+        if self.0.capacity() > MAX_JOURNAL_BYTES as usize / 2
+            && self.0.len() + chunk.len() > self.0.capacity()
+        {
+            self.0.reserve_exact(remaining);
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_journal(journal: &Journal) -> Result<Vec<u8>, Error> {
+    journal.validate()?;
+    let mut output = JournalBuffer(Vec::new());
+    serde_json::to_writer_pretty(&mut output, journal).map_err(|err| {
+        match err.io_error_kind() {
+            Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
+            _ => Error::InvalidState,
+        }
+    })?;
+    Ok(output.0)
+}
+
+/// Own the exact journal and bytes checked in preflight. Neither can be
+/// changed or assigned another transaction ID before the CAS write.
+pub struct PreparedJournal {
+    journal: Journal,
+    bytes: Vec<u8>,
+}
+
+impl Journal {
+    pub fn prepare(self) -> Result<PreparedJournal, Error> {
+        let bytes = encode_journal(&self)?;
+        Ok(PreparedJournal {
+            journal: self,
+            bytes,
+        })
+    }
+}
+
+fn retention_id(name: &OsStr) -> Option<&str> {
+    let tx = name.to_str()?.strip_suffix(".journal.json")?;
+    crate::config::validate_id(tx).ok()?;
+    Some(tx)
+}
+
+fn check_journal_size(file: &fs::File) -> Result<(), Error> {
+    platform::verify_private(file)?;
+    if file.metadata()?.len() > MAX_JOURNAL_BYTES {
+        return Err(Error::JournalTooLarge);
+    }
+    Ok(())
+}
+
+fn read_journal<T: DeserializeOwned>(file: &fs::File) -> Result<T, Error> {
+    check_journal_size(file)?;
+    let mut input = BufReader::new(file.take(MAX_JOURNAL_BYTES + 1));
+    let value = serde_json::from_reader(&mut input).map_err(|_| Error::InvalidState)?;
+    if input.get_ref().limit() == 0 {
+        return Err(Error::JournalTooLarge);
+    }
+    Ok(value)
+}
+
+fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeader<F>, Error> {
+    let header: JournalHeader<F> = read_journal(file)?;
+    if header.tx_id != tx {
+        return Err(Error::InvalidState);
+    }
+    Ok(header)
+}
+
+fn journal_target(paths: &HostPaths, tx: &str) -> Result<JournalTarget, Error> {
+    let path = paths.runtime_destination(&journal_path(tx)?)?;
+    let file = platform::open_target(&path, false)?;
+    let [target] = header::<[JournalTarget; 1]>(&file, tx)?.files;
+    if !target.path.is_absolute() {
+        return Err(Error::InvalidState);
+    }
+    Ok(target)
+}
+
+fn nonempty(owner: &Ownership) -> bool {
+    !owner.keys.is_empty() || !owner.choices.is_empty()
+}
+
+// Both Claude and Codex wrote path-only ledgers. After all journals
+// expire, recognize only their direct configuration names. Do not follow
+// a current file link to assign an arbitrary historical destination.
+fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Error> {
+    if path == crate::paths::resolved(paths.home()?, None)?.join(".claude.json") {
+        return Ok(HarnessId::Claude);
+    }
+    if path == crate::paths::resolved(paths.codex_home()?, None)?.join("config.toml") {
+        return Ok(HarnessId::Codex);
+    }
+    Err(Error::UnverifiedOwnership)
 }
 
 impl<'a> Store<'a> {
@@ -77,11 +227,105 @@ impl<'a> Store<'a> {
                 .collect();
         }
         Ok(Self {
+            dirty: false,
+            discard_on_save: None,
             paths,
             lock,
             original,
             ledger,
         })
+    }
+
+    /// Resolve only the selected target. Unrelated path-only records must
+    /// survive saves, retention and recovery without acquiring a harness.
+    pub fn verified_ownership(
+        &mut self,
+        path: &Path,
+        harness: HarnessId,
+        entries: &Entries,
+        mutable: &[&str],
+    ) -> Result<Ownership, Error> {
+        let Some(owner) = self.ledger.targets.get_mut(path) else {
+            return Ok(Ownership::default());
+        };
+        if let Some(bound) = owner.harness {
+            if bound != harness {
+                return Err(Error::InvalidDestination);
+            }
+            return Ok(owner.clone());
+        }
+        if !nonempty(owner) {
+            return Ok(owner.clone());
+        }
+
+        let mut retained = BTreeMap::new();
+        let mut witnessed = false;
+        for tx in &self.ledger.active {
+            let target = journal_target(self.paths, tx)?;
+            if target.path == path {
+                if target.harness != harness {
+                    return Err(Error::UnverifiedOwnership);
+                }
+                witnessed = true;
+            }
+            retained.insert(tx.as_str(), target);
+        }
+        // Without keys, only a retained writer can attest to saved choices.
+        if !witnessed && owner.keys.is_empty() {
+            return Err(Error::UnverifiedOwnership);
+        }
+        let mut inferred = false;
+        for key in owner.keys.values() {
+            match retained.get(key.last_tx.as_str()) {
+                Some(file) if file.path == path => (),
+                Some(_) => return Err(Error::UnverifiedOwnership),
+                None => inferred = true,
+            }
+        }
+        // A current path is only a candidate. It may have been reused after
+        // the old link was retired. Verify all keys before granting ownership.
+        if (inferred && direct_legacy_owner(self.paths, path)? != harness)
+            || !owner.drift(entries, mutable).is_empty()
+        {
+            return Err(Error::UnverifiedOwnership);
+        }
+        owner.harness = Some(harness);
+        self.dirty = true;
+        Ok(owner.clone())
+    }
+
+    /// Validate the pending transaction against both sides of the ledger
+    /// before dispatching recovery, including a legacy unbound after-image.
+    pub fn pending_harness(&mut self) -> Result<Option<HarnessId>, Error> {
+        let Some(pending) = self.ledger.pending.as_mut() else {
+            return Ok(None);
+        };
+        let target = journal_target(self.paths, &pending.tx_id)?;
+        if pending.rollback != self.ledger.active.contains(&pending.tx_id)
+            || target.path != pending.path
+            || pending.after.harness.is_some_and(|id| id != target.harness)
+            || self
+                .ledger
+                .targets
+                .get(&pending.path)
+                .and_then(|o| o.harness)
+                .is_some_and(|id| id != target.harness)
+        {
+            return Err(Error::InvalidState);
+        }
+        if nonempty(&pending.after) {
+            pending.after.harness = Some(target.harness);
+        }
+        Ok(Some(target.harness))
+    }
+
+    /// Persist in-memory recovery and ownership upgrades only after all
+    /// targets have passed preflight, including on an otherwise clean sync.
+    pub fn flush_changes(&mut self) -> Result<(), Error> {
+        if self.dirty {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn lock(&self) -> &ProcessLock {
@@ -97,6 +341,10 @@ impl<'a> Store<'a> {
             Ok(bytes.clone())
         })?;
         self.original = Some(bytes);
+        self.dirty = false;
+        if let Some(tx) = self.discard_on_save.take() {
+            self.discard_attempt(&tx)?;
+        }
         Ok(())
     }
 
@@ -112,11 +360,18 @@ impl<'a> Store<'a> {
         if self.ledger.pending.is_some() {
             return Err(Error::InvalidState);
         }
+        let mut after = patch.after.clone();
+        if nonempty(&after) {
+            if after.harness.is_some_and(|id| id != patch.harness) {
+                return Err(Error::InvalidState);
+            }
+            after.harness = Some(patch.harness);
+        }
         self.ledger.pending = Some(Pending {
             tx_id: tx.to_owned(),
             rollback,
             path: patch.path.clone(),
-            after: patch.after.clone(),
+            after,
             require_absent: patch.required_absences().cloned().collect(),
             previous: patch
                 .edits
@@ -180,7 +435,22 @@ impl<'a> Store<'a> {
         // identical takeover, or unknown first claim needs confirmation.
         match (before, after) {
             (true, false) => self.finish(false, persist),
-            (false, true) if !first_claim => self.finish(true, persist),
+            (false, true) if !first_claim => {
+                // The transaction images already verify touched keys. Check
+                // inherited keys too before binding an older ledger.
+                if ownership.is_some_and(|o| o.harness.is_none() && nonempty(o))
+                    && pending.after.keys.iter().any(|(key, owner)| {
+                        !pending.expected.contains_key(key)
+                            && !pending.require_absent.contains(key)
+                            && entries
+                                .get(key)
+                                .is_none_or(|v| canonical_hash(v, mutable) != owner.sha256)
+                    })
+                {
+                    return Err(Error::RecoveryRequired(pending.tx_id.clone()));
+                }
+                self.finish(true, persist)
+            }
             _ => Err(Error::RecoveryRequired(pending.tx_id.clone())),
         }
     }
@@ -193,18 +463,15 @@ impl<'a> Store<'a> {
         applied: bool,
         validate: impl FnOnce(&std::collections::BTreeSet<String>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        // Confirmation changes the ledger only. Validate transaction identity
+        // without admitting the journal's values for replay.
+        self.pending_harness()?.ok_or(Error::UnknownTransaction)?;
         let pending = self
             .ledger
             .pending
             .as_ref()
+            .filter(|pending| pending.tx_id == tx && pending.path == path)
             .ok_or(Error::UnknownTransaction)?;
-        if pending.tx_id != tx || pending.path != path {
-            return Err(Error::UnknownTransaction);
-        }
-        let journal = self.journal(tx)?;
-        if !matches!(journal.files.as_slice(), [file] if file.path == path) {
-            return Err(Error::InvalidState);
-        }
         if applied && !pending.require_absent.is_empty() {
             validate(&pending.require_absent)?;
         }
@@ -221,11 +488,14 @@ impl<'a> Store<'a> {
                 self.ledger.active.push(pending.tx_id.clone());
             }
         }
+        self.dirty = true;
+        // An aborted forward attempt can only be unlinked after the ledger
+        // clearing its intent has reached disk.
+        if !applied && !pending.rollback {
+            self.discard_on_save = Some(pending.tx_id);
+        }
         if persist {
             self.save()?;
-            if !applied && !pending.rollback {
-                self.discard_attempt(&pending.tx_id)?;
-            }
         }
         Ok(())
     }
@@ -244,7 +514,7 @@ impl<'a> Store<'a> {
         let file = parent.target(name, false)?;
         platform::verify_private(&file)?;
         let id = platform::file_identity(&file)?;
-        self.journal(tx)?;
+        header::<[JournalTarget; 1]>(&file, tx)?;
         parent.verify(dir)?;
         if !parent.remove(name, id)? {
             return Err(Error::PathChanged);
@@ -253,24 +523,100 @@ impl<'a> Store<'a> {
     }
 
     pub fn record(&self, journal: &Journal) -> Result<(), Error> {
-        journal.validate()?;
+        self.write_journal(&journal.tx_id, &encode_journal(journal)?)
+    }
+
+    pub fn record_prepared(&self, prepared: PreparedJournal) -> Result<Journal, Error> {
+        self.write_journal(&prepared.journal.tx_id, &prepared.bytes)?;
+        Ok(prepared.journal)
+    }
+
+    fn write_journal(&self, tx: &str, bytes: &[u8]) -> Result<(), Error> {
+        let path = journal_path(tx)?;
         self.paths.create_backups()?;
-        CasFileWriter::update_data(self.paths, &journal_path(&journal.tx_id)?, |old| {
+        CasFileWriter::update_data(self.paths, &path, |old| {
             if old.is_some() {
                 return Err(Error::ConcurrentWrite);
             }
-            serde_json::to_vec_pretty(journal).map_err(|_| Error::InvalidState)
+            Ok(bytes.to_vec())
         })
     }
 
     pub fn journal(&self, tx: &str) -> Result<Journal, Error> {
-        let raw = read(self.paths, &journal_path(tx)?)?.ok_or(Error::UnknownTransaction)?;
-        let journal: Journal = serde_json::from_slice(&raw).map_err(|_| Error::InvalidState)?;
+        let path = self.paths.runtime_destination(&journal_path(tx)?)?;
+        if !path.try_exists()? {
+            return Err(Error::UnknownTransaction);
+        }
+        let file = platform::open_target(&path, false)?;
+        let journal: Journal = read_journal(&file)?;
         if journal.tx_id != tx {
             return Err(Error::InvalidState);
         }
         journal.validate()?;
         Ok(journal)
+    }
+
+    /// A deletion has no live owner. Check later transactions for the same
+    /// names, including case variants, without admitting them for replay.
+    pub fn check_rollback_history(&self, tx: &str, patch: &FilePatch) -> Result<(), Error> {
+        let position = self
+            .ledger
+            .active
+            .iter()
+            .position(|id| id == tx)
+            .ok_or(Error::UnknownTransaction)?;
+        let touched = patch.touched_names();
+        for newer in &self.ledger.active[position + 1..] {
+            let path = self.paths.runtime_destination(&journal_path(newer)?)?;
+            let file = platform::open_target(&path, false)?;
+            let [other] = header::<[HistoryMetadata; 1]>(&file, newer)?.files;
+            super::validate_target(&other.path, other.harness, &other.before, &other.after)?;
+            // A retained last_tx reference is independent evidence of the
+            // target and must agree even if the newer entry is not replayed.
+            if self.ledger.targets.iter().any(|(path, owner)| {
+                (path != &other.path || owner.harness.is_some_and(|id| id != other.harness))
+                    && owner.keys.values().any(|key| &key.last_tx == newer)
+            }) {
+                return Err(Error::InvalidState);
+            }
+            if other.path != patch.path {
+                continue;
+            }
+            if other.harness != patch.harness {
+                return Err(Error::InvalidState);
+            }
+            let names = super::touched_names(&other.edits, &other.before, &other.after);
+            if !names.is_disjoint(&touched) {
+                return Err(Error::StaleTransaction);
+            }
+        }
+        Ok(())
+    }
+
+    fn retention_directory(&self) -> Result<Option<(PathBuf, platform::Parent)>, Error> {
+        let dir = self.paths.destination(Path::new("backups"))?;
+        if dir != self.paths.data_dir().join("backups") {
+            return Err(Error::InvalidDestination);
+        }
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        let parent = platform::Parent::pin(&dir)?;
+        Ok(Some((dir, parent)))
+    }
+
+    /// Scan the same private files as prune, including inactive attempts.
+    /// Pruning reopens and validates them again before considering deletion.
+    pub fn check_retention_sizes(&self) -> Result<(), Error> {
+        let Some((dir, parent)) = self.retention_directory()? else {
+            return Ok(());
+        };
+        for name in parent.names()? {
+            if retention_id(&name).is_some() {
+                check_journal_size(&parent.target(&name, false)?)?;
+            }
+        }
+        parent.verify(&dir)
     }
 
     /// The hook removes secret://backup/<tx>/... and must be idempotent.
@@ -283,25 +629,17 @@ impl<'a> Store<'a> {
         if self.ledger.pending.is_some() {
             return Err(Error::InvalidState);
         }
-        let dir = self.paths.destination(Path::new("backups"))?;
-        if dir != self.paths.data_dir().join("backups") {
-            return Err(Error::InvalidDestination);
-        }
-        if !dir.try_exists()? {
+        let Some((dir, parent)) = self.retention_directory()? else {
             return Ok(0);
-        }
-        let parent = platform::Parent::pin(&dir)?;
+        };
         let mut journals = Vec::new();
         for name in parent.names()? {
-            let Some(tx) = name.to_str().and_then(|s| s.strip_suffix(".journal.json")) else {
+            let Some(tx) = retention_id(&name) else {
                 continue;
             };
-            if crate::config::validate_id(tx).is_err() {
-                continue;
-            }
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
-            let created = self.journal(tx)?.created_at;
+            let created = header::<Vec<IgnoredAny>>(&file, tx)?.created_at;
             let modified = file
                 .metadata()?
                 .modified()?

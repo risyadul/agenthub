@@ -29,12 +29,16 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
+        self.run_with_codex_home(&self.home.path().join("custom"), args, code)
+    }
+
+    fn run_with_codex_home(&self, codex: &std::path::Path, args: &[&str], code: i32) -> String {
         let root = self.home.path();
         let output = Command::new(env!("CARGO_BIN_EXE_agenthub"))
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
-            .env("CODEX_HOME", root.join("custom"))
+            .env("CODEX_HOME", codex)
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("AppData/Roaming"))
             .env("LOCALAPPDATA", root.join("AppData/Local"))
@@ -891,3 +895,12 @@ fn reserved_number_objects_are_never_rewritten_as_numbers() {
 mod codex;
 #[path = "workflow/r2.rs"]
 mod round_two;
+
+#[path = "workflow/antigravity.rs"]
+mod antigravity;
+
+#[path = "workflow/registry.rs"]
+mod registry;
+
+#[path = "workflow/journal_limits.rs"]
+mod journal_limits;

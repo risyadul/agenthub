@@ -4,8 +4,7 @@ pub mod status;
 pub mod sync;
 
 use hub_adapters::{
-    ClaudeAdapter, CodexAdapter, CommandProbe, HarnessAdapter, HarnessId, ReloadRequirement,
-    VersionCache,
+    CommandProbe, HarnessAdapter, HarnessId, ReloadRequirement, VersionCache, ADAPTERS,
 };
 use hub_core::{
     config::{Config, Kind},
@@ -19,8 +18,6 @@ use std::{
     path::PathBuf,
 };
 
-const ADAPTERS: &[&dyn HarnessAdapter] = &[&ClaudeAdapter, &CodexAdapter];
-
 fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
     ADAPTERS
         .iter()
@@ -29,41 +26,43 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
         .ok_or(Error::InvalidState)
 }
 
-fn pending_adapter(store: &Store<'_>, tx: &str) -> Result<&'static dyn HarnessAdapter, Error> {
-    let pending = store
-        .ledger
-        .pending
-        .as_ref()
-        .filter(|pending| pending.tx_id == tx)
-        .ok_or(Error::UnknownTransaction)?;
-    let journal = store.journal(tx)?;
-    match journal.files.as_slice() {
-        [file] if file.path == pending.path => adapter_for(file.harness),
-        _ => Err(Error::InvalidState),
-    }
-}
-
 // A pending intent belongs to its journal's adapter, even if the user
 // changed enabled_harnesses before restarting the interrupted command.
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
     let mut store = Store::open(paths)?;
-    if let Some(pending) = &store.ledger.pending {
-        let adapter = pending_adapter(&store, &pending.tx_id)?;
-        let session = Session::open(paths, &store, adapter)?;
+    recover_store(paths, &mut store, write)?;
+    Ok(store)
+}
+
+fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Result<(), Error> {
+    if let Some(id) = store.pending_harness()? {
+        let adapter = adapter_for(id)?;
+        let path = adapter.target_path(paths)?;
+        let entries = adapter.read_entries(read_target(&path)?.as_deref())?;
         store.recover(
-            &session.path,
-            &session.entries,
-            session.adapter.capabilities().app_mutable_subfields,
+            &path,
+            &entries,
+            adapter.capabilities().app_mutable_subfields,
             write,
         )?;
     }
-    Ok(store)
+    Ok(())
+}
+
+fn read_target(path: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 struct Session<'a> {
     paths: &'a HostPaths,
     adapter: &'static dyn HarnessAdapter,
     path: PathBuf,
+    notices: Vec<String>,
+    rewrite: bool,
     raw: Option<Vec<u8>>,
     entries: Entries,
     profiles: hub_adapters::ProfileKeys,
@@ -73,7 +72,7 @@ struct Session<'a> {
 impl<'a> Session<'a> {
     fn plans(
         paths: &'a HostPaths,
-        store: &Store<'_>,
+        store: &mut Store<'_>,
         choices: &BTreeMap<String, Resolution>,
     ) -> Result<Vec<(Self, Plan)>, Error> {
         let hub = Config::parse(
@@ -93,6 +92,7 @@ impl<'a> Session<'a> {
         };
         let mut plans = vec![];
         let mut used = BTreeSet::new();
+        let mut routes = BTreeMap::<String, Vec<String>>::new();
         let mut targets = BTreeSet::new();
         let config = Config::parse(
             Kind::Mcp,
@@ -104,11 +104,11 @@ impl<'a> Session<'a> {
             .collect::<Vec<_>>();
         let multiple = adapters.len() > 1;
         for &adapter in adapters {
-            let session = Self::open(paths, store, adapter)?;
+            let mut session = Self::open(paths, store, adapter)?;
             if !targets.insert(session.path.clone()) {
                 return Err(Error::InvalidDestination);
             }
-            let desired = adapter.desired(&config)?;
+            let desired = adapter.desired_with_notices(&config, &mut session.notices)?;
             // Resolve persisted aliases and exclusions before assigning an
             // unqualified CLI choice. An already resolved target cannot
             // claim a later collision in another harness.
@@ -116,18 +116,25 @@ impl<'a> Session<'a> {
             if multiple && !choices.is_empty() {
                 let unresolved = adapter
                     .target(session.path.clone(), &session.entries, &session.ownership)
-                    .sync(desired.clone(), &BTreeMap::new())?
-                    .collisions;
-                for collision in unresolved {
+                    .sync(desired.clone(), &BTreeMap::new())?;
+                let names = hub_core::planner::DisplayNames::new(
+                    &session.entries,
+                    &unresolved.patch,
+                    &unresolved.collisions,
+                );
+                for collision in &unresolved.collisions {
                     let id = collision.source_key();
                     // Multiple live spellings in one target share one source.
                     if selected.contains_key(&id) {
                         continue;
                     }
                     if let Some(choice) = choices.get(&id) {
-                        if !used.insert(id.clone()) {
-                            return Err(Error::InvalidCollision);
-                        }
+                        routes.entry(id.clone()).or_default().push(format!(
+                            "{}: {}",
+                            adapter.id().name(),
+                            names.collision(collision)
+                        ));
+                        used.insert(id.clone());
                         selected.insert(id, choice.clone());
                     }
                 }
@@ -147,6 +154,14 @@ impl<'a> Session<'a> {
             }
             plans.push((session, plan));
         }
+        for matches in routes.values() {
+            if matches.len() > 1 {
+                for label in matches {
+                    eprintln!("{label}");
+                }
+                return Err(Error::InvalidCollision);
+            }
+        }
         if used.len() != choices.len() {
             return Err(Error::InvalidCollision);
         }
@@ -155,24 +170,27 @@ impl<'a> Session<'a> {
 
     fn open(
         paths: &'a HostPaths,
-        store: &Store<'_>,
+        store: &mut Store<'_>,
         adapter: &'static dyn HarnessAdapter,
     ) -> Result<Self, Error> {
         let path = adapter.target_path(paths)?;
-        let raw = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let (entries, profiles) = adapter.read_snapshot(raw.as_deref())?;
-        let ownership = store.ledger.targets.get(&path).cloned().unwrap_or_default();
+        let raw = read_target(&path)?;
+        let read = adapter.read_target(raw.as_deref())?;
+        let ownership = store.verified_ownership(
+            &path,
+            adapter.id(),
+            &read.entries,
+            adapter.capabilities().app_mutable_subfields,
+        )?;
         Ok(Self {
             paths,
             adapter,
             path,
             raw,
-            profiles,
-            entries,
+            profiles: read.profiles,
+            notices: read.rewrite_notice.into_iter().map(String::from).collect(),
+            entries: read.entries,
+            rewrite: read.rewrite_notice.is_some(),
             ownership,
         })
     }
@@ -180,7 +198,7 @@ impl<'a> Session<'a> {
     // Refuse an unrenderable change before creating a backup or committing
     // any other target. CAS will render again against its own fresh snapshot.
     fn validate_patch(&self, patch: &FilePatch) -> Result<(), Error> {
-        if !patch.edits.is_empty() {
+        if self.rewrite || !patch.edits.is_empty() {
             self.adapter.render_patch(self.raw.as_deref(), patch)?;
         }
         Ok(())
@@ -203,7 +221,7 @@ impl<'a> Session<'a> {
                     if version.version < minimum && entries.values().any(|v| v.get(field).is_some())
                     {
                         let (a, b, c) = minimum;
-                        eprintln!("warning: {name} version {major}.{minor}.{patch} is too old for {field} (requires {a}.{b}.{c} or later).");
+                        eprintln!("warning: {name} version {major}.{minor}.{patch} is too old for {field} (requires {name} {a}.{b}.{c} or later).");
                     }
                 }
                 return Err(error);
@@ -224,7 +242,10 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let mutable = self.adapter.capabilities().app_mutable_subfields;
         store.begin(tx, rollback, patch, mutable)?;
-        if let Err(error) = self.adapter.apply(self.paths, store.lock(), patch) {
+        if let Err(error) =
+            self.adapter
+                .apply_with_rewrite(self.paths, store.lock(), patch, self.rewrite)
+        {
             if !matches!(error, Error::InstallUncertain(_)) {
                 store.finish(false, true)?;
             }
@@ -240,7 +261,7 @@ impl<'a> Session<'a> {
                     println!("Restart Needed. Restart Codex CLI / Desktop session.")
                 }
                 ReloadRequirement::RestartPanel => {
-                    println!("Restart Needed. Click Restart in /mcp.")
+                    println!("Antigravity — Restart Needed. Click Restart in the /mcp panel.")
                 }
             }
         }
@@ -269,7 +290,7 @@ mod tests {
         )
         .unwrap();
         let mut store = open_store(&paths, true).unwrap();
-        let (session, plan) = Session::plans(&paths, &store, &BTreeMap::new())
+        let (session, plan) = Session::plans(&paths, &mut store, &BTreeMap::new())
             .unwrap()
             .pop()
             .unwrap();

@@ -214,7 +214,9 @@ impl HostPaths {
                 return Err(Error::PathChanged);
             }
             let binding = permissions::ConfigBinding::pin(&self.data_source, &self.data)?;
-            permissions::create_private_dir(parent, &binding)?;
+            permissions::prepare_harness_parent(target, &binding, || {
+                self.harness_destination(target)
+            })?;
         }
         Ok(())
     }

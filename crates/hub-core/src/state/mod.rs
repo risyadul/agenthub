@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-pub use store::{Retention, Store};
+pub use store::{PreparedJournal, Retention, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +46,9 @@ pub enum Choice {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ownership {
+    // Older ledgers only bound ownership to the resolved file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
     pub keys: BTreeMap<String, Owner>,
     pub choices: BTreeMap<String, Choice>,
 }
@@ -158,6 +161,26 @@ pub struct FilePatch {
     pub codex_layout: Option<CodexLayout>,
 }
 
+fn validate_target(
+    path: &std::path::Path,
+    harness: HarnessId,
+    before: &Ownership,
+    after: &Ownership,
+) -> Result<(), Error> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || [before.harness, after.harness]
+            .into_iter()
+            .flatten()
+            .any(|id| id != harness)
+    {
+        return Err(Error::InvalidState);
+    }
+    Ok(())
+}
+
 impl FilePatch {
     /// Restoring a missing owner without writing its entry is conditional
     /// on that exact spelling staying absent, even if a case variant exists.
@@ -168,25 +191,34 @@ impl FilePatch {
             .filter(|key| !self.before.keys.contains_key(*key) && !self.edits.contains_key(*key))
     }
 
-    pub fn touched_names(&self) -> std::collections::BTreeSet<String> {
-        self.edits
-            .keys()
-            .chain(
-                self.before
-                    .keys
-                    .keys()
-                    .filter(|k| !self.after.keys.contains_key(*k)),
-            )
-            .chain(
-                self.before
-                    .choices
-                    .keys()
-                    .chain(self.after.choices.keys())
-                    .filter(|k| self.before.choices.get(*k) != self.after.choices.get(*k)),
-            )
-            .map(|name| name.to_ascii_lowercase())
-            .collect()
+    pub fn touched_names(&self) -> BTreeSet<String> {
+        touched_names(&self.edits, &self.before, &self.after)
     }
+}
+
+// Shared by an admitted inverse and a metadata-only history record.
+fn touched_names<E>(
+    edits: &BTreeMap<String, E>,
+    before: &Ownership,
+    after: &Ownership,
+) -> BTreeSet<String> {
+    edits
+        .keys()
+        .chain(
+            before
+                .keys
+                .keys()
+                .filter(|key| !after.keys.contains_key(*key)),
+        )
+        .chain(
+            before
+                .choices
+                .keys()
+                .chain(after.choices.keys())
+                .filter(|k| before.choices.get(*k) != after.choices.get(*k)),
+        )
+        .map(|name| name.to_ascii_lowercase())
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +252,7 @@ impl Journal {
 
     pub(super) fn validate(&self) -> Result<(), Error> {
         for file in &self.files {
+            validate_target(&file.path, file.harness, &file.before, &file.after)?;
             for (server, edit) in &file.edits {
                 // Block accidental serialization on either side, including
                 // externally modified managed entries and deletions.
@@ -262,9 +295,11 @@ pub(crate) fn redacted_entry(entry: &Value) -> Value {
                     }
                 }
             }
-            "command" | "url" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
+            "url" | "serverUrl" if entry[key].as_str().is_some_and(redact::public_endpoint) => {}
+            "command" | "cwd" if value.as_str().is_some_and(safe_scalar) => {}
             "type" if matches!(value.as_str(), Some("stdio" | "http" | "sse")) => (),
-            "timeout" | "startup_timeout_sec" | "tool_timeout_sec" if value.is_number() => (),
+            "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec"
+                if value.is_number() => {}
             "auth" if value.as_str() == Some("oauth") => (),
             "enabled" | "disabled" if value.is_boolean() => (),
             _ => *value = redact::MASK.into(),
@@ -280,13 +315,16 @@ pub fn safe_entry(entry: &Value) -> bool {
         return false;
     };
     obj.iter().all(|(k, v)| match k.as_str() {
-        "command" | "url" | "cwd" => v.as_str().is_some_and(|s| redact::safe_inline(s, false)),
+        "url" | "serverUrl" => v
+            .as_str()
+            .is_some_and(|s| redact::public_endpoint(s) && redact::safe_inline(s, false)),
+        "command" | "cwd" => v.as_str().is_some_and(|s| redact::safe_inline(s, false)),
         "type" => matches!(v.as_str(), Some("stdio" | "http" | "sse")),
         "args" => v.as_array().is_some_and(|args| {
             args.iter()
                 .all(|arg| arg.as_str().is_some_and(|s| redact::safe_inline(s, true)))
         }),
-        "timeout" | "startup_timeout_sec" | "tool_timeout_sec" => v.is_number(),
+        "timeout" | "timeoutSeconds" | "startup_timeout_sec" | "tool_timeout_sec" => v.is_number(),
         "auth" => v.as_str() == Some("oauth"),
         "enabled" | "disabled" => v.is_boolean(),
         "env" | "headers" | "http_headers" => v.as_object().is_some_and(|m| m.is_empty()),

@@ -3,12 +3,13 @@ use hub_core::{planner, Error, HostPaths};
 use serde_json::json;
 
 pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
-    let store = super::open_store(paths, false)?;
+    let mut store = super::open_store(paths, false)?;
     let mut reports = vec![];
     let mut all_clean = true;
-    for (session, plan) in Session::plans(paths, &store, &Default::default())? {
+    for (session, plan) in Session::plans(paths, &mut store, &Default::default())? {
         let name = match session.adapter.id() {
             hub_adapters::HarnessId::Claude => "Claude Code",
+            hub_adapters::HarnessId::Antigravity => "Antigravity",
             _ => session.adapter.binary(),
         };
         let names = planner::DisplayNames::new(&session.entries, &plan.patch, &plan.collisions);
@@ -22,7 +23,8 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
             .into_iter()
             .map(|(id, kind)| (names.get(&id), kind))
             .collect();
-        let clean = drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
+        let clean =
+            !session.rewrite && drift.is_empty() && !plan.changed() && plan.collisions.is_empty();
         all_clean &= clean;
         let diff = if plan.collisions.is_empty() {
             session.adapter.diff(&session.entries, &plan.patch)?
@@ -31,6 +33,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         };
         if as_json {
             reports.push(json!({
+                "notices":session.notices, "rewrite_required":session.rewrite,
                 "harness":session.adapter.id(),"clean":clean,
                 "managed":session.ownership.keys.keys().map(|s|names.get(s)).collect::<Vec<_>>(),
                 "drift":drift,"collisions":collisions,
@@ -39,6 +42,9 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
                 "unsafe_for_backup":plan.unsafe_for_backup(),
             }));
         } else {
+            for notice in &session.notices {
+                println!("{notice}");
+            }
             println!(
                 "{name} — {}",
                 if clean { "clean" } else { "pending changes" }
@@ -53,7 +59,7 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
                 }
             }
             for collision in collisions {
-                println!("{collision}");
+                println!("{}: {collision}", session.adapter.id().name());
             }
             print!("{diff}");
             if plan.unsafe_for_backup() {

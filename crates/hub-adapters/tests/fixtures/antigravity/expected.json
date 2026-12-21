@@ -1,0 +1,31 @@
+{
+    "mcpServers": {
+        "sentry": {
+            "serverUrl": "https://sentry.example.invalid/a//b",
+            "disabled": false
+        },
+        "github": {
+            "command": "github",
+            "args": [
+                "\"//quoted\"",
+                "/* literal */",
+                "\\"
+            ],
+            "tools": {
+                "search": {
+                    "eager": true
+                }
+            }
+        },
+        "linear": {
+            "serverUrl": "https://linear.example.invalid/mcp",
+            "timeoutSeconds": 45
+        },
+        "postgres-local": {
+            "command": "postgres-local",
+            "args": [
+                "--stdio"
+            ]
+        }
+    }
+}

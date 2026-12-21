@@ -23,6 +23,16 @@ pub struct AdapterCapabilities {
     pub reload_requirement: ReloadRequirement,
 }
 
+impl AdapterCapabilities {
+    pub fn minimum_version(&self, entries: &Entries) -> Option<Version> {
+        self.min_versions
+            .iter()
+            .filter(|(field, _)| entries.values().any(|v| v.get(*field).is_some()))
+            .map(|(_, version)| *version)
+            .max()
+    }
+}
+
 pub trait VersionProbe {
     fn probe(&self, binary: &Path) -> Result<Version, Error>;
 }
@@ -86,11 +96,54 @@ impl Server<'_> {
             .and_then(|t| t.get(key))
             .or_else(|| self.base.get(key))
     }
+    pub fn is_http(&self) -> bool {
+        let transport = |table: &dyn toml_edit::TableLike| {
+            table
+                .get("transport")
+                .or_else(|| table.get("type"))
+                .and_then(Item::as_str)
+                .map(|s| s != "stdio")
+        };
+        self.overrides
+            .and_then(transport)
+            .or_else(|| transport(self.base))
+            .unwrap_or_else(|| self.get("url").is_some())
+    }
+    pub fn required(&self, key: &str) -> Result<&str, Error> {
+        self.get(key)
+            .and_then(Item::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(Error::InvalidServer)
+    }
+    pub fn http_url(&self) -> Result<&str, Error> {
+        let url = self.required("url")?;
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(Error::InvalidServer);
+        }
+        Ok(url)
+    }
+    pub fn timeout_seconds(&self) -> Option<&Item> {
+        [
+            "timeout_sec",
+            "timeout_seconds",
+            "startup_timeout_sec",
+            "timeout",
+        ]
+        .iter()
+        .find_map(|key| self.get(key))
+    }
 }
 
 /// Only profile names and server keys leave the parsed document. None
 /// denotes a profile whose server map could not be inspected.
 pub type ProfileKeys = BTreeMap<String, Option<Vec<String>>>;
+
+pub struct TargetRead {
+    pub entries: Entries,
+    pub profiles: ProfileKeys,
+    /// A required file-format migration which does not alter ownership.
+    pub rewrite_notice: Option<&'static str>,
+}
 
 pub trait HarnessAdapter {
     fn id(&self) -> HarnessId;
@@ -99,7 +152,22 @@ pub trait HarnessAdapter {
     fn is_app_managed_mcp(&self, _id: &str, _entry: &Value) -> bool {
         false
     }
-    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    /// Resolve only the primary destination, independently of migration
+    /// links or other conditions specific to an enabled harness.
+    fn canonical_target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error>;
+    fn validate_links(&self, _paths: &HostPaths, _target: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+    fn target_path(&self, paths: &HostPaths) -> Result<PathBuf, Error> {
+        let target = self.canonical_target_path(paths)?;
+        for other in crate::ADAPTERS {
+            if self.id() != other.id() && other.canonical_target_path(paths)? == target {
+                return Err(Error::InvalidDestination);
+            }
+        }
+        self.validate_links(paths, &target)?;
+        Ok(target)
+    }
     fn warnings(
         &self,
         _paths: &HostPaths,
@@ -112,6 +180,25 @@ pub trait HarnessAdapter {
         Ok((self.read_entries(raw)?, ProfileKeys::new()))
     }
     fn read_entries(&self, raw: Option<&[u8]>) -> Result<Entries, Error>;
+    fn read_target(&self, raw: Option<&[u8]>) -> Result<TargetRead, Error> {
+        let (entries, profiles) = self.read_snapshot(raw)?;
+        Ok(TargetRead {
+            entries,
+            profiles,
+            rewrite_notice: None,
+        })
+    }
+    fn read_with_notices(
+        &self,
+        raw: Option<&[u8]>,
+        notices: &mut Vec<String>,
+    ) -> Result<Entries, Error> {
+        let read = self.read_target(raw)?;
+        if let Some(notice) = read.rewrite_notice {
+            notices.push(notice.into());
+        }
+        Ok(read.entries)
+    }
     fn validate_target_shape(&self, raw: &[u8]) -> Result<(), Error> {
         self.read_entries(Some(raw)).map(drop)
     }
@@ -141,15 +228,26 @@ pub trait HarnessAdapter {
             .transpose()
     }
     fn check_version(&self, version: DetectedVersion, entries: &Entries) -> Result<(), Error> {
-        for &(field, minimum) in self.capabilities().min_versions {
-            if version.version < minimum && entries.values().any(|entry| entry.get(field).is_some())
-            {
-                return Err(Error::UnsupportedVersion);
-            }
+        if self
+            .capabilities()
+            .minimum_version(entries)
+            .is_some_and(|min| version.version < min)
+        {
+            return Err(Error::UnsupportedVersion);
         }
         Ok(())
     }
     fn desired(&self, config: &Config) -> Result<Entries, Error> {
+        self.desired_with_notices(config, &mut Vec::new())
+    }
+    fn skip_reason(&self, _server: &Server<'_>) -> Option<&'static str> {
+        None
+    }
+    fn desired_with_notices(
+        &self,
+        config: &Config,
+        notices: &mut Vec<String>,
+    ) -> Result<Entries, Error> {
         let doc = config.document();
         let mut entries = Entries::new();
         let harness = self.id().name();
@@ -165,6 +263,10 @@ pub trait HarnessAdapter {
                     .and_then(Item::as_table_like);
                 let server = Server { base, overrides };
                 if server.get("enabled").and_then(Item::as_bool) == Some(false) {
+                    continue;
+                }
+                if let Some(reason) = self.skip_reason(&server) {
+                    notices.push(format!("{} {reason}", hub_core::redact::text(name)));
                     continue;
                 }
                 entries.insert(name.into(), self.render_entry(&server)?);
@@ -250,11 +352,15 @@ pub trait HarnessAdapter {
     }
 
     /// The same CAS path installs forward and inverse semantic patches.
-    fn apply(
+    fn apply(&self, paths: &HostPaths, lock: &ProcessLock, patch: &FilePatch) -> Result<(), Error> {
+        self.apply_with_rewrite(paths, lock, patch, false)
+    }
+    fn apply_with_rewrite(
         &self,
         paths: &HostPaths,
         _lock: &ProcessLock,
         patch: &FilePatch,
+        rewrite: bool,
     ) -> Result<(), Error> {
         self.check_managed(patch)?;
         if patch.harness != self.id() || self.target_path(paths)? != patch.path {
@@ -270,21 +376,26 @@ pub trait HarnessAdapter {
         }) {
             return Err(Error::UnsafeJournal);
         }
-        if patch
+        let ledger_only = patch
             .edits
             .values()
-            .all(|edit| edit.previous.is_none() && edit.new.is_none())
-        {
+            .all(|edit| edit.previous.is_none() && edit.new.is_none());
+        if ledger_only && !rewrite {
             return self.check_absence(
                 paths,
                 &patch.path,
                 &patch.required_absences().cloned().collect(),
             );
         }
-        paths.create_harness_parent(&patch.path)?;
+        if !ledger_only {
+            paths.create_harness_parent(&patch.path)?;
+        }
         CasFileWriter::default().update(&patch.path, |raw| {
             if self.target_path(paths)? != patch.path {
                 return Err(Error::PathChanged);
+            }
+            if ledger_only && raw.is_none() {
+                return Err(Error::ConcurrentWrite);
             }
             self.render_patch(raw, patch)
         })

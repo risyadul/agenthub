@@ -1,0 +1,13 @@
+schema_version = 1
+
+[servers.linear]
+transport = "streamable-http"
+url = "https://linear.example.invalid/mcp"
+auth = "oauth"
+timeout_sec = 45
+args = []
+env = {}
+
+[servers.postgres-local]
+command = "postgres-local"
+args = ["--stdio"]

@@ -81,29 +81,35 @@ jobs:
           codex mcp list --json > codex.json
           jq -e 'any(.[]; .name == "contract" and .transport.command == "hub-fixture")' codex.json
 
-  parsers:
+  antigravity:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Install current harnesses and check isolated MCP configs
+          persist-credentials: false
+      - run: cargo build --locked -p hub-cli
+      - name: Check the generated Antigravity MCP entry
         shell: bash
         run: |
           set -euo pipefail
+          hub="$PWD/target/debug/agenthub"
           HOME="$(mktemp -d)"
           export HOME
           trap 'rm -rf "$HOME"' EXIT
+          unset XDG_CONFIG_HOME XDG_DATA_HOME
           export PATH="$HOME/bin:$PATH"
           cd "$HOME"
           curl -fsSL https://antigravity.google/cli/install.sh -o install.sh
           bash install.sh --dir "$HOME/bin"
           agy --version
-
-          # Synthetic parser fixtures use a deliberately nonexistent command.
-          mkdir -p .gemini/config
-          printf '%s\n' '{"mcpServers":{"contract":{"command":"agenthub-contract-fixture","args":[]}}}' > .gemini/config/mcp_config.json
+          "$hub" init
+          printf '%s\n' 'enabled_harnesses = ["antigravity"]' >> .config/agenthub/hub.toml
+          printf '%s\n' '[servers.github]' 'command = "hub-fixture"' >> .config/agenthub/mcp.toml
+          "$hub" sync
+          "$hub" status
+          test -f .gemini/config/mcp_config.json
           agy mcp list > agy.txt
-          grep -Eq '^contract[[:space:]]+stdio[[:space:]]+enabled[[:space:]]+agenthub-contract-fixture' agy.txt
+          grep -Eq '^github[[:space:]]+stdio[[:space:]]+enabled[[:space:]]+hub-fixture' agy.txt
