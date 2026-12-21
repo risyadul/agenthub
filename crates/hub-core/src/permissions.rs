@@ -18,6 +18,10 @@ thread_local! {
     pub(crate) static CASE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+pub(crate) fn check_private_directory(file: &fs::File) -> Result<(), Error> {
+    platform::verify_directory(file)
+}
+
 // Keep the nearest existing config ancestor open so its identity cannot be
 // recycled. Missing names inherit that directory's lookup rules.
 struct Boundary<'a> {

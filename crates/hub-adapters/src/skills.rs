@@ -1,0 +1,330 @@
+//! Harness projections share one source tree and one reversible skill journal.
+use crate::{antigravity, codex, CodexAdapter, HarnessAdapter, ADAPTERS};
+use hub_core::{
+    config::{Config, Kind},
+    planner::skills::{inventory, mounts, Plan},
+    skills::{self, direct, disjoint, harness_path, State},
+    state::HarnessId::{self, *},
+    Error, HostPaths,
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn config(paths: &HostPaths) -> Result<Config, Error> {
+    Ok(Config::parse(
+        Kind::Hub,
+        &fs::read_to_string(paths.config_dir().join("hub.toml"))?,
+    )?)
+}
+
+/// Run before even creating the process lock. Cover stale-file sweeps and
+/// MCP aliases too, including rollback when a harness is no longer enabled.
+pub fn guard_mounts(paths: &HostPaths) -> Result<(), Error> {
+    if !paths.config_dir().join("hub.toml").try_exists()? {
+        return Ok(());
+    }
+    for mount in mounts(paths, &config(paths)?)? {
+        for adapter in ADAPTERS {
+            let file = adapter.canonical_target_path(paths)?;
+            disjoint(&mount, &file)?;
+            if file.parent() == Some(mount.as_path()) {
+                return Err(Error::InvalidSkill);
+            }
+            disjoint(&mount, &harness_path(paths, adapter.skill_directory())?)?;
+        }
+        disjoint(&mount, &harness_path(paths, ".gemini/config/skills.json")?)?;
+    }
+    Ok(())
+}
+
+fn config_path(paths: &HostPaths, id: HarnessId) -> Result<PathBuf, Error> {
+    match id {
+        Codex => {
+            let target = CodexAdapter.target_path(paths)?;
+            let home = paths.codex_home()?;
+            let dir = if let Ok(rel) = home.strip_prefix(paths.home()?) {
+                fs::canonicalize(paths.home()?)?.join(rel)
+            } else {
+                if home.is_symlink() {
+                    return Err(Error::PathChanged);
+                }
+                paths.harness_destination(home)?
+            };
+            let expected = dir.join("config.toml");
+            direct(&expected)?;
+            if target != expected {
+                return Err(Error::PathChanged);
+            }
+            Ok(target)
+        }
+        Antigravity => {
+            let path = harness_path(paths, ".gemini/config/skills.json")?;
+            for adapter in ADAPTERS {
+                if adapter.canonical_target_path(paths)? == path {
+                    return Err(Error::InvalidDestination);
+                }
+            }
+            Ok(path)
+        }
+        _ => Err(Error::InvalidState),
+    }
+}
+
+fn validate(paths: &HostPaths, state: &State) -> Result<(), Error> {
+    for adapter in ADAPTERS {
+        if let Some(root) = state.roots.get(&adapter.id()) {
+            if *root != harness_path(paths, adapter.skill_directory())? {
+                return Err(Error::PathChanged);
+            }
+        }
+    }
+    for (id, path) in [
+        (Codex, &state.codex_config),
+        (Antigravity, &state.gemini_config),
+    ] {
+        if let Some(path) = path {
+            if config_path(paths, id)? != *path {
+                return Err(Error::PathChanged);
+            }
+        }
+    }
+    // A data directory can be reused with a different XDG config root.
+    // Never replay a policy inverse against a new same-named source.
+    for name in state.policies.keys() {
+        let source = paths.config_dir().join("skills").join(name);
+        if !state
+            .links
+            .values()
+            .any(|links| links.get(name).is_some_and(|link| link.source == source))
+        {
+            return Err(Error::PathChanged);
+        }
+    }
+    for name in state
+        .tracked_antigravity_excludes
+        .iter()
+        .chain(&state.tracked_codex_disables)
+        .chain(state.policies.keys())
+    {
+        skills::validate_name(name)?;
+    }
+    Ok(())
+}
+
+use skills::read_file as read;
+
+type Render = fn(Option<&[u8]>, &State, &mut State) -> Result<Option<Vec<u8>>, Error>;
+fn manifests<'a>(old: &'a State, next: &'a State) -> Vec<(HarnessId, &'a Path, Render)> {
+    let mut result: Vec<(HarnessId, &Path, Render)> = vec![];
+    if let Some(path) = next.codex_config.as_ref().or(old.codex_config.as_ref()) {
+        result.push((Codex, path, codex::disables));
+    }
+    if let Some(path) = next.gemini_config.as_ref().or(old.gemini_config.as_ref()) {
+        result.push((Antigravity, path, antigravity::exclusions));
+    }
+    result
+}
+
+fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), Error> {
+    for (id, names, dir) in [
+        (Codex, &next.tracked_codex_disables, ".agents/skills"),
+        (
+            Antigravity,
+            &next.tracked_antigravity_excludes,
+            ".gemini/config/skills",
+        ),
+        (Codex, &next.tracked_antigravity_excludes, ".agents/skills"),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let root = harness_path(paths, dir)?;
+        for name in names {
+            let path = root.join(name);
+            if let Some(link) = old.links.get(&id).and_then(|links| links.get(name)) {
+                link.verify(&path)?;
+            } else {
+                skills::linker::absent(&path)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) -> Result<(), Error> {
+    validate(paths, old)?;
+    validate(paths, &plan.after)?;
+    for (id, path, render) in manifests(old, &plan.after.clone()) {
+        skills::preflight_parent(path)?;
+        let raw = read(path)?;
+        if render(raw.as_deref(), old, &mut plan.after)? != raw {
+            plan.diff.push(format!("~ {} skill exclusions", id.name()));
+        }
+    }
+    check_exclusions(paths, old, &plan.after)?;
+    plan.check(old, rollback)
+}
+
+pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
+    let hub = config(paths)?;
+    let sources = inventory(paths, &hub, enabled)?;
+    // A dangling source with an active overlay has no safe policy inverse.
+    // Reject before any harness (including MCP) can be committed.
+    if old.policies.keys().any(|name| !sources.contains_key(name)) {
+        return Err(Error::InvalidSkill);
+    }
+    let mut plan = Plan::default();
+    for (name, skill) in &sources {
+        let mut fields = BTreeSet::new();
+        let mut warnings = vec![];
+        for adapter in ADAPTERS {
+            let id = adapter.id();
+            if skill.targets.contains(&id) {
+                let root = harness_path(paths, adapter.skill_directory())?;
+                plan.target(old, id, root, name, &skill.source);
+                adapter.skill_policy(skill, &mut fields, &mut warnings);
+            }
+        }
+        if skill.external && (skill.manual_only || skill.hide_from_menu) {
+            fields.clear();
+            warnings.push("External mount is linked read-only in v0.1. manual_only and hide_from_menu overrides are not written. Exclude unsafe harnesses or copy into skills/.".into());
+        }
+        for warning in warnings {
+            plan.notices.push(format!("{name}: {warning}"))
+        }
+        if skill.external && old.policies.contains_key(name) {
+            return Err(Error::SkillConflict);
+        }
+        plan.source(old, name, &skill.source, &fields)?;
+        if enabled.contains(&Antigravity)
+            && skill.targets.contains(&Codex)
+            && !skill.targets.contains(&Antigravity)
+        {
+            plan.after.tracked_antigravity_excludes.insert(name.clone());
+            plan.after.gemini_config = Some(config_path(paths, Antigravity)?);
+        }
+        if enabled.contains(&Codex) && !skill.targets.contains(&Codex) {
+            plan.after.tracked_codex_disables.insert(name.clone());
+            plan.after.codex_config = Some(config_path(paths, Codex)?);
+        }
+    }
+    preflight(paths, old, &mut plan, false)?;
+    Ok(plan)
+}
+
+pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Result<Plan, Error> {
+    validate(paths, old)?;
+    validate(paths, restore)?;
+    let mut plan = Plan::default();
+    plan.after = restore.clone();
+    plan.after.policies.clear();
+    let mut approved = mounts(paths, &config(paths)?)?;
+    let owned = paths.config_dir().join("skills");
+    approved.push(owned.clone());
+    for name in old
+        .policies
+        .keys()
+        .chain(restore.policies.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let fields = restore
+            .policies
+            .get(name)
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p.fields.keys().copied())
+            .collect();
+        plan.source(old, name, &owned.join(name), &fields)?;
+    }
+    for (&id, links) in &restore.links {
+        for (name, link) in links {
+            skills::validate_name(name)?;
+            if !approved.iter().any(|root| root.join(name) == link.source) {
+                return Err(Error::InvalidSkill);
+            }
+            direct(&link.source)?;
+            if !link.source.join("SKILL.md").is_file() {
+                return Err(Error::InvalidSkill);
+            }
+            skills::tree_hash::tree_hash(&link.source)?;
+            if let skills::linker::Tier::ManagedCopy { hash } = &link.tier {
+                if old.links.get(&id).and_then(|m| m.get(name)) != Some(link)
+                    && skills::tree_hash::tree_hash(&skills::backup(paths, tx, id, name)?)? != *hash
+                {
+                    return Err(Error::SkillConflict);
+                }
+            }
+        }
+    }
+    preflight(paths, old, &mut plan, true)?;
+    if plan.after != *restore {
+        return Err(Error::SkillConflict);
+    }
+    Ok(plan)
+}
+
+mod transaction;
+pub use transaction::{change, commit, recover};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_excludes_preserve_unrelated_tokens_and_ownership() {
+        let raw =
+            br#"{ "entries": {"n":1.234E+12}, "include_only":["other"], "exclude":["user"] }"#;
+        let mut new = State::default();
+        new.tracked_antigravity_excludes
+            .extend(["user".into(), "demo".into()]);
+        let bytes = antigravity::exclusions(Some(raw), &State::default(), &mut new)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new.tracked_antigravity_excludes,
+            BTreeSet::from(["demo".into()])
+        );
+        assert_eq!(
+            antigravity::exclusions(Some(&bytes), &new, &mut State::default())
+                .unwrap()
+                .unwrap(),
+            raw
+        );
+        for bad in [
+            r#"{"exclude": ["u",]}"#,
+            r#"{"exclude": [], "exclude":[]}"#,
+            r#"{/*comment*/}"#,
+        ] {
+            assert!(antigravity::exclusions(
+                Some(bad.as_bytes()),
+                &State::default(),
+                &mut State::default()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn codex_cst_roundtrip() {
+        for raw in [
+            "# note\n[[skills.config]]\nname='user' # stay\nenabled=false\n",
+            "# settings\r\n[ui]\r\nmode='basic' # keep",
+        ] {
+            let mut new = State::default();
+            new.tracked_codex_disables.insert("demo".into());
+            let bytes = codex::disables(Some(raw.as_bytes()), &State::default(), &mut new)
+                .unwrap()
+                .unwrap();
+            assert!(bytes.starts_with(raw.as_bytes()));
+            assert_eq!(
+                codex::disables(Some(&bytes), &new, &mut State::default())
+                    .unwrap()
+                    .unwrap(),
+                raw.as_bytes()
+            );
+        }
+    }
+}

@@ -66,6 +66,26 @@ fn field_value(item: &Item) -> Value {
 }
 
 impl HarnessAdapter for CodexAdapter {
+    fn skill_directory(&self) -> &'static str {
+        ".agents/skills"
+    }
+    fn skill_policy(
+        &self,
+        skill: &hub_core::planner::skills::Skill,
+        fields: &mut std::collections::BTreeSet<hub_core::skills::policies::Field>,
+        notices: &mut Vec<String>,
+    ) {
+        use hub_core::skills::policies::Field;
+        if skill.manual_only {
+            fields.insert(Field::AllowImplicitInvocation);
+        }
+        if skill.hide_from_menu {
+            notices.push(
+                "hide_from_menu is unsupported on Codex. Enabled skills remain in the / selector."
+                    .into(),
+            );
+        }
+    }
     fn id(&self) -> HarnessId {
         HarnessId::Codex
     }
@@ -376,4 +396,143 @@ fn shadow_warnings(
             redact::text(key)
         ));
     }
+}
+
+// The generated tables have a narrow ownership boundary. Never take over
+// an existing rule or remove a table that gained user-authored fields.
+pub(crate) fn disables(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+) -> Result<Option<Vec<u8>>, Error> {
+    disables_with_undo(raw, old, next, &mut Default::default())
+}
+
+pub(crate) fn disables_with_undo(
+    raw: Option<&[u8]>,
+    old: &hub_core::skills::State,
+    next: &mut hub_core::skills::State,
+    undo: &mut hub_core::skills::ManifestUndo,
+) -> Result<Option<Vec<u8>>, Error> {
+    let doc = document(raw)?;
+    let text =
+        std::str::from_utf8(raw.unwrap_or_default()).map_err(|_| Error::UnsupportedTargetShape)?;
+    let mut result = text.to_owned();
+    let mut remaining = old.tracked_codex_disables.clone();
+    let mut removals = Vec::new();
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let block =
+        |name: &str| format!("[[skills.config]]{nl}name = \"{name}\"{nl}enabled = false{nl}");
+    if let Some(skills) = doc.get("skills") {
+        if let Some(config) = table(skills)?.get("config") {
+            for rule in config
+                .as_array_of_tables()
+                .ok_or(Error::UnsupportedTargetShape)?
+            {
+                let Some(name) = rule.get("name").and_then(Item::as_str) else {
+                    continue;
+                };
+                if remaining.remove(name) {
+                    let start = rule.span().ok_or(Error::UnsupportedTargetShape)?.start;
+                    let expected = block(name);
+                    if rule.len() != 2 || !text[start..].starts_with(&expected) {
+                        return Err(Error::SkillConflict);
+                    }
+                    if !next.tracked_codex_disables.contains(name) {
+                        removals.push(start..start + expected.len());
+                    }
+                } else if old.tracked_codex_disables.contains(name)
+                    || next.tracked_codex_disables.remove(name)
+                        && rule.get("enabled").and_then(Item::as_bool) != Some(false)
+                {
+                    return Err(Error::SkillConflict);
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(Error::SkillConflict);
+    }
+    let separator = removals.first().map(|span| span.start);
+    for span in removals.into_iter().rev() {
+        undo.insertions
+            .push((span.start, result[span.clone()].to_owned()));
+        result.replace_range(span, "")
+    }
+    let active = !next.tracked_codex_disables.is_empty();
+    next.created_codex_file =
+        active && (next.created_codex_file || raw.is_none() || old.created_codex_file);
+    next.codex_separator = active && (old.codex_separator || next.codex_separator);
+    if !active {
+        next.codex_config = None;
+        if old.codex_separator {
+            if let Some(pos) =
+                separator.filter(|&pos| pos == result.len() && result[..pos].ends_with(nl))
+            {
+                undo.insertions.push((pos - nl.len(), nl.into()));
+                result.replace_range(pos - nl.len()..pos, "");
+            }
+        }
+    }
+    // Replay removed blocks in their original order. Resolve positions via
+    // fresh CST spans so unrelated comments and strings never become syntax.
+    let mut insertions = next
+        .tracked_codex_disables
+        .difference(&old.tracked_codex_disables)
+        .collect::<Vec<_>>();
+    insertions.sort_by_key(|name| next.codex_slots.get(*name).copied().unwrap_or(usize::MAX));
+    for name in insertions {
+        hub_core::skills::validate_name(name)?;
+        let doc = document(Some(result.as_bytes()))?;
+        let rules = doc
+            .get("skills")
+            .and_then(|v| v.get("config"))
+            .and_then(Item::as_array_of_tables);
+        let at = next
+            .codex_slots
+            .get(name)
+            .and_then(|slot| rules?.get(*slot)?.span())
+            .map(|s| s.start);
+        let initial = result.len();
+        if let Some(start) = at {
+            result.insert_str(start, &block(name));
+        } else {
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push_str(nl);
+                next.codex_separator = true
+            }
+            result.push_str(&block(name));
+        }
+        undo.deletions
+            .push((at.unwrap_or(initial), result.len() - initial));
+    }
+    let final_doc = document(Some(result.as_bytes()))?;
+    if next.codex_slots.is_empty() && active {
+        if next.tracked_codex_disables == old.tracked_codex_disables {
+            next.codex_slots.clone_from(&old.codex_slots);
+        } else {
+            let rules = final_doc
+                .get("skills")
+                .and_then(|v| v.get("config"))
+                .and_then(Item::as_array_of_tables)
+                .ok_or(Error::InvalidState)?;
+            for (index, rule) in rules.iter().enumerate() {
+                if let Some(name) = rule
+                    .get("name")
+                    .and_then(Item::as_str)
+                    .filter(|k| next.tracked_codex_disables.contains(*k))
+                {
+                    next.codex_slots.insert(name.into(), index);
+                }
+            }
+        }
+    }
+    if result == text {
+        return Ok(raw.map(Vec::from));
+    }
+    Ok(if old.created_codex_file && result.is_empty() {
+        None
+    } else {
+        Some(result.into_bytes())
+    })
 }

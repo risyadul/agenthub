@@ -11,8 +11,14 @@ pub fn run(
     recovery: Option<bool>,
 ) -> Result<u8, Error> {
     if let Some(applied) = recovery {
+        hub_adapters::skills::guard_mounts(paths)?;
         let mut store = Store::open(paths)?;
         let tx = tx.ok_or(Error::UnknownTransaction)?;
+        if store.ledger.pending_skills.is_some() {
+            hub_adapters::skills::recover(paths, &mut store, &tx, applied)?;
+            println!("Recovered skill transaction {tx}.");
+            return Ok(0);
+        }
         let adapter =
             super::adapter_for(store.pending_harness()?.ok_or(Error::UnknownTransaction)?)?;
         let path = adapter.target_path(paths)?;
@@ -34,6 +40,20 @@ pub fn run(
         .filter(|id| active.contains(id))
         .ok_or(Error::UnknownTransaction)?;
     let journal = store.journal(&tx)?;
+    if let Some(change) = &journal.skills {
+        if change.after != store.ledger.skills {
+            return Err(Error::StaleTransaction);
+        }
+        store.check_skill_history(&tx)?;
+        let plan = hub_adapters::skills::inverse(paths, &change.after, &change.before, &tx)?;
+        super::check_skill_versions(&change.after, &change.before, &mut Default::default())?;
+        for line in &plan.diff {
+            println!("{line}")
+        }
+        hub_adapters::skills::commit(paths, &mut store, &journal, true)?;
+        println!("Rolled back skill transaction {tx}");
+        return Ok(0);
+    }
     let [file] = journal.files.as_slice() else {
         return Err(Error::InvalidState);
     };

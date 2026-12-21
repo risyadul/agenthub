@@ -14,6 +14,24 @@ fn document(raw: Option<&[u8]>) -> Result<json::Document, Error> {
 }
 
 impl HarnessAdapter for ClaudeAdapter {
+    fn skill_directory(&self) -> &'static str {
+        ".claude/skills"
+    }
+    fn skill_policy(
+        &self,
+        skill: &hub_core::planner::skills::Skill,
+        fields: &mut std::collections::BTreeSet<hub_core::skills::policies::Field>,
+        notices: &mut Vec<String>,
+    ) {
+        use hub_core::skills::policies::Field;
+        if skill.manual_only {
+            fields.insert(Field::DisableModelInvocation);
+        }
+        if skill.hide_from_menu {
+            fields.insert(Field::UserInvocable);
+        }
+        let _ = notices;
+    }
     fn id(&self) -> HarnessId {
         HarnessId::Claude
     }

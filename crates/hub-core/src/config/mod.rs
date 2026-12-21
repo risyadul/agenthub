@@ -158,11 +158,13 @@ fn validate(kind: Kind, doc: &DocumentMut) -> Result<(), ConfigError> {
                         }
                         "overrides" => {
                             for (id, entry) in table(value)?.iter() {
+                                crate::skills::validate_name(id)?;
                                 register(&mut ids, id)?;
                                 table(entry)?;
                             }
                         }
                         id => {
+                            crate::skills::validate_name(id)?;
                             register(&mut ids, id)?;
                             table(value)?;
                         }

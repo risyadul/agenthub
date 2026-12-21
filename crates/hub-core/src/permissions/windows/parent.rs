@@ -50,6 +50,15 @@ impl Parent {
         open_target(&self.path.join(name), restricted)
     }
 
+    pub(crate) fn skill_directory(&self, name: &OsStr) -> Result<(), Error> {
+        with_descriptor(Kind::Directory.flags(), |sd, _| {
+            relative(self.dir(), name, Request::Directory, Some(sd), || {
+                Ok(Vec::new())
+            })
+            .map(drop)
+        })
+    }
+
     pub(crate) fn new_temp(&self, name: &OsStr) -> Result<File, Error> {
         with_descriptor(0, |sd, _| {
             relative(self.dir(), name, Request::Temp, Some(sd), || Ok(Vec::new()))

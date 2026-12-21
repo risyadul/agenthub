@@ -6,12 +6,17 @@ pub mod paths;
 pub mod permissions;
 pub mod planner;
 pub mod redact;
+pub mod skills;
 pub mod state;
 
 pub use paths::{HostEnv, HostPaths};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("invalid skill name, source, policy or unsafe skill path")]
+    InvalidSkill,
+    #[error("unmanaged skill collision or managed skill drift. Refusing to overwrite or delete")]
+    SkillConflict,
     #[error(transparent)]
     Config(#[from] config::ConfigError),
     #[error("UnsupportedTargetShape: expected a supported harness configuration")]

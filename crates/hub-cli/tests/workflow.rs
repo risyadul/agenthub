@@ -904,3 +904,5 @@ mod registry;
 
 #[path = "workflow/journal_limits.rs"]
 mod journal_limits;
+#[path = "workflow/skills.rs"]
+mod skills;

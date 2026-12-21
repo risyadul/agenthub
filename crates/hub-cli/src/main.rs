@@ -30,7 +30,7 @@ fn run() -> Result<u8, Error> {
         )
         .subcommand(
             Command::new("sync")
-                .about("Reconcile managed MCP servers")
+                .about("Reconcile managed MCP servers and skills")
                 .after_help(PROFILE_SCOPE)
                 .arg(
                     Arg::new("dry-run")
@@ -55,7 +55,7 @@ fn run() -> Result<u8, Error> {
                         .long("recover")
                         .requires("tx")
                         .value_parser(["applied", "aborted"])
-                        .help("Confirm an interrupted install without changing the harness. Aborted discards the uninstalled forward journal"),
+                        .help("Confirm an MCP install or resume (applied) or compensate (aborted) an interrupted skill transaction"),
                 )
                 .arg(
                     Arg::new("prune")

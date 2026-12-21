@@ -59,10 +59,25 @@ fn read(paths: &HostPaths, relative: &Path) -> Result<Option<Vec<u8>>, Error> {
 // Recovery and retention need only transaction identity, never the entry
 // values. Stream past edits without loading or admitting them for replay.
 #[derive(Deserialize)]
-struct JournalHeader<F> {
+struct JournalHeader<F, S = IgnoredAny> {
     tx_id: String,
     created_at: u64,
     files: F,
+    skills: Option<S>,
+}
+
+#[derive(Deserialize)]
+struct Cleanup {
+    before: CopyInventory,
+    after: CopyInventory,
+}
+#[derive(Deserialize)]
+struct CopyInventory {
+    links: BTreeMap<HarnessId, BTreeMap<String, CopyMetadata>>,
+}
+#[derive(Deserialize)]
+struct CopyMetadata {
+    tier: crate::skills::linker::Tier,
 }
 
 #[derive(Deserialize)]
@@ -111,12 +126,13 @@ impl Write for JournalBuffer {
 
 fn encode_journal(journal: &Journal) -> Result<Vec<u8>, Error> {
     journal.validate()?;
+    encode_bounded(journal)
+}
+fn encode_bounded(value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
     let mut output = JournalBuffer(Vec::new());
-    serde_json::to_writer_pretty(&mut output, journal).map_err(|err| {
-        match err.io_error_kind() {
-            Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
-            _ => Error::InvalidState,
-        }
+    serde_json::to_writer_pretty(&mut output, value).map_err(|err| match err.io_error_kind() {
+        Some(io::ErrorKind::FileTooLarge) => Error::JournalTooLarge,
+        _ => Error::InvalidState,
     })?;
     Ok(output.0)
 }
@@ -129,6 +145,9 @@ pub struct PreparedJournal {
 }
 
 impl Journal {
+    pub fn check_size(&self) -> Result<(), Error> {
+        encode_journal(self).map(drop)
+    }
     pub fn prepare(self) -> Result<PreparedJournal, Error> {
         let bytes = encode_journal(&self)?;
         Ok(PreparedJournal {
@@ -170,11 +189,22 @@ fn header<F: DeserializeOwned>(file: &fs::File, tx: &str) -> Result<JournalHeade
     Ok(header)
 }
 
-fn journal_target(paths: &HostPaths, tx: &str) -> Result<JournalTarget, Error> {
+// Classify a journal using only the metadata needed by the caller.
+// Never admit a skill payload while verifying an MCP provenance chain.
+fn history<T: DeserializeOwned>(paths: &HostPaths, tx: &str) -> Result<Option<T>, Error> {
     let path = paths.runtime_destination(&journal_path(tx)?)?;
     let file = platform::open_target(&path, false)?;
-    let [target] = header::<[JournalTarget; 1]>(&file, tx)?.files;
-    if !target.path.is_absolute() {
+    let mut h = header::<Vec<T>>(&file, tx)?;
+    match (h.files.len(), h.skills.is_some()) {
+        (1, false) => Ok(h.files.pop()),
+        (0, true) => Ok(None),
+        _ => Err(Error::InvalidState),
+    }
+}
+
+fn journal_target(paths: &HostPaths, tx: &str) -> Result<Option<JournalTarget>, Error> {
+    let target = history::<JournalTarget>(paths, tx)?;
+    if target.as_ref().is_some_and(|t| !t.path.is_absolute()) {
         return Err(Error::InvalidState);
     }
     Ok(target)
@@ -261,7 +291,12 @@ impl<'a> Store<'a> {
         let mut retained = BTreeMap::new();
         let mut witnessed = false;
         for tx in &self.ledger.active {
-            let target = journal_target(self.paths, tx)?;
+            let Some(target) = journal_target(self.paths, tx)? else {
+                if owner.keys.values().any(|k| &k.last_tx == tx) {
+                    return Err(Error::UnverifiedOwnership);
+                }
+                continue;
+            };
             if target.path == path {
                 if target.harness != harness {
                     return Err(Error::UnverifiedOwnership);
@@ -300,7 +335,7 @@ impl<'a> Store<'a> {
         let Some(pending) = self.ledger.pending.as_mut() else {
             return Ok(None);
         };
-        let target = journal_target(self.paths, &pending.tx_id)?;
+        let target = journal_target(self.paths, &pending.tx_id)?.ok_or(Error::InvalidState)?;
         if pending.rollback != self.ledger.active.contains(&pending.tx_id)
             || target.path != pending.path
             || pending.after.harness.is_some_and(|id| id != target.harness)
@@ -345,6 +380,15 @@ impl<'a> Store<'a> {
         if let Some(tx) = self.discard_on_save.take() {
             self.discard_attempt(&tx)?;
         }
+        #[cfg(feature = "cas-test-hooks")]
+        if self
+            .ledger
+            .pending_skills
+            .as_ref()
+            .is_some_and(|p| p.in_flight.is_some())
+        {
+            crate::skills::fail_at("intent")?
+        }
         Ok(())
     }
 
@@ -357,7 +401,7 @@ impl<'a> Store<'a> {
         patch: &FilePatch,
         mutable: &[&str],
     ) -> Result<(), Error> {
-        if self.ledger.pending.is_some() {
+        if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
         let mut after = patch.after.clone();
@@ -522,6 +566,134 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    pub fn begin_skills(
+        &mut self,
+        journal: &Journal,
+        rollback: bool,
+        files: BTreeMap<PathBuf, [Option<String>; 2]>,
+        rollback_undo: BTreeMap<HarnessId, crate::skills::ManifestUndo>,
+        total: usize,
+    ) -> Result<(), Error> {
+        if self.ledger.pending.is_some()
+            || self.ledger.pending_skills.is_some()
+            || self.ledger.active.contains(&journal.tx_id) != rollback
+        {
+            return Err(Error::InvalidState);
+        }
+        let change = journal.skills.as_ref().ok_or(Error::InvalidState)?;
+        if self.ledger.skills
+            != *(if rollback {
+                &change.after
+            } else {
+                &change.before
+            })
+        {
+            return Err(Error::StaleTransaction);
+        }
+        if self.ledger.skill_artifact.is_some() {
+            return Err(Error::InvalidState);
+        }
+        let mut identities = BTreeMap::new();
+        for (id, links) in &self.ledger.skills.links {
+            let root = self
+                .ledger
+                .skills
+                .roots
+                .get(id)
+                .ok_or(Error::InvalidState)?;
+            for (name, link) in links {
+                crate::skills::validate_name(name)?;
+                let path = root.join(name);
+                let identity = crate::skills::artifact::identity(&path)?;
+                link.verify(&path)?;
+                identities.insert(path, identity);
+            }
+        }
+        // Bind parents already owned by the starting state in the same
+        // durable image as the initial cursor. Compensation must never
+        // establish a fresh claim from a matching YAML fingerprint.
+        for (name, policies) in &self.ledger.skills.policies {
+            if policies[1].remove_agents() {
+                crate::skills::validate_name(name)?;
+                let parent = self
+                    .paths
+                    .config_dir()
+                    .join("skills")
+                    .join(name)
+                    .join("agents");
+                identities.insert(parent.clone(), crate::skills::artifact::identity(&parent)?);
+            }
+        }
+        if !rollback_undo.is_empty() {
+            if !rollback {
+                return Err(Error::InvalidState);
+            }
+            // Rollback compensation must obey the same allocation ceiling.
+            encode_bounded(&rollback_undo)?;
+        }
+        self.ledger.pending_skills = Some(crate::skills::Pending {
+            rollback_undo,
+            identities,
+            tx_id: journal.tx_id.clone(),
+            files,
+            total,
+            completed: 0,
+            in_flight: None,
+            rollback,
+        });
+        self.save()
+    }
+
+    pub fn checkpoint_skills(&mut self, index: usize, side: usize) -> Result<(), Error> {
+        let pending = self
+            .ledger
+            .pending_skills
+            .as_mut()
+            .ok_or(Error::InvalidState)?;
+        if side > 1 || pending.in_flight != Some(index) || index >= pending.total {
+            return Err(Error::InvalidState);
+        }
+        pending.completed = index + side;
+        pending.in_flight = None;
+        self.save()?;
+        #[cfg(feature = "cas-test-hooks")]
+        crate::skills::interrupt()?;
+        Ok(())
+    }
+
+    pub fn finish_skills(&mut self, tx: &str, applied: bool) -> Result<(), Error> {
+        let pending = self
+            .ledger
+            .pending_skills
+            .take()
+            .filter(|p| p.tx_id == tx)
+            .ok_or(Error::UnknownTransaction)?;
+        let change = self.journal(tx)?.skills.ok_or(Error::InvalidState)?;
+        if self.ledger.skill_artifact.is_some()
+            || pending.in_flight.is_some()
+            || pending.completed != if applied { pending.total } else { 0 }
+            || pending.rollback != self.ledger.active.contains(&tx.to_owned())
+            || self.ledger.skills
+                != *(if pending.rollback {
+                    &change.after
+                } else {
+                    &change.before
+                })
+        {
+            return Err(Error::InvalidState);
+        }
+        if applied {
+            if pending.rollback {
+                self.ledger.active.retain(|id| id != tx);
+                self.ledger.skills = change.before;
+            } else {
+                self.ledger.active.push(tx.to_owned());
+                self.ledger.skills = change.after;
+            }
+        }
+        self.save()
+    }
+
     pub fn record(&self, journal: &Journal) -> Result<(), Error> {
         self.write_journal(&journal.tx_id, &encode_journal(journal)?)
     }
@@ -556,6 +728,34 @@ impl<'a> Store<'a> {
         Ok(journal)
     }
 
+    fn history_metadata(&self, tx: &str) -> Result<Option<HistoryMetadata>, Error> {
+        let other = history::<HistoryMetadata>(self.paths, tx)?;
+        if let Some(file) = &other {
+            super::validate_target(&file.path, file.harness, &file.before, &file.after)?;
+        }
+        if self.ledger.targets.iter().any(|(path, owner)| {
+            owner.keys.values().any(|key| key.last_tx == tx)
+                && other.as_ref().is_none_or(|file| {
+                    path != &file.path || owner.harness.is_some_and(|id| id != file.harness)
+                })
+        }) {
+            return Err(Error::InvalidState);
+        }
+        Ok(other)
+    }
+
+    pub fn check_skill_history(&self, tx: &str) -> Result<(), Error> {
+        for newer in self.ledger.active.iter().rev() {
+            if newer == tx {
+                return Ok(());
+            }
+            if self.history_metadata(newer)?.is_none() {
+                return Err(Error::StaleTransaction);
+            }
+        }
+        Err(Error::UnknownTransaction)
+    }
+
     /// A deletion has no live owner. Check later transactions for the same
     /// names, including case variants, without admitting them for replay.
     pub fn check_rollback_history(&self, tx: &str, patch: &FilePatch) -> Result<(), Error> {
@@ -567,18 +767,9 @@ impl<'a> Store<'a> {
             .ok_or(Error::UnknownTransaction)?;
         let touched = patch.touched_names();
         for newer in &self.ledger.active[position + 1..] {
-            let path = self.paths.runtime_destination(&journal_path(newer)?)?;
-            let file = platform::open_target(&path, false)?;
-            let [other] = header::<[HistoryMetadata; 1]>(&file, newer)?.files;
-            super::validate_target(&other.path, other.harness, &other.before, &other.after)?;
-            // A retained last_tx reference is independent evidence of the
-            // target and must agree even if the newer entry is not replayed.
-            if self.ledger.targets.iter().any(|(path, owner)| {
-                (path != &other.path || owner.harness.is_some_and(|id| id != other.harness))
-                    && owner.keys.values().any(|key| &key.last_tx == newer)
-            }) {
-                return Err(Error::InvalidState);
-            }
+            let Some(other) = self.history_metadata(newer)? else {
+                continue;
+            };
             if other.path != patch.path {
                 continue;
             }
@@ -589,6 +780,22 @@ impl<'a> Store<'a> {
             if !names.is_disjoint(&touched) {
                 return Err(Error::StaleTransaction);
             }
+        }
+        Ok(())
+    }
+
+    pub fn resume_prune(&mut self) -> Result<(), Error> {
+        if let Some(work) = &self.ledger.skill_artifact {
+            let path = work.destination.clone();
+            let backup_dir = self.paths.destination(Path::new("backups"))?;
+            if self.ledger.pending_skills.is_some()
+                || path.parent() != Some(backup_dir.as_path())
+                || backup_dir != self.paths.data_dir().join("backups")
+                || path.extension().is_none_or(|s| s != "copy")
+            {
+                return Err(Error::InvalidState);
+            }
+            crate::skills::artifact::resume(self, &path)?;
         }
         Ok(())
     }
@@ -626,12 +833,13 @@ impl<'a> Store<'a> {
         retention: Retention,
         mut remove_secrets: impl FnMut(&str) -> Result<(), Error>,
     ) -> Result<usize, Error> {
-        if self.ledger.pending.is_some() {
+        if self.ledger.pending.is_some() || self.ledger.pending_skills.is_some() {
             return Err(Error::InvalidState);
         }
         let Some((dir, parent)) = self.retention_directory()? else {
             return Ok(0);
         };
+        self.resume_prune()?;
         let mut journals = Vec::new();
         for name in parent.names()? {
             let Some(tx) = retention_id(&name) else {
@@ -639,14 +847,23 @@ impl<'a> Store<'a> {
             };
             let file = parent.target(&name, false)?;
             let id = platform::file_identity(&file)?;
-            let created = header::<Vec<IgnoredAny>>(&file, tx)?.created_at;
+            let info: JournalHeader<Vec<IgnoredAny>, Cleanup> = read_journal(&file)?;
+            if info.tx_id != tx {
+                return Err(Error::InvalidState);
+            }
             let modified = file
                 .metadata()?
                 .modified()?
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            journals.push((created.min(modified), tx.to_owned(), name, id));
+            journals.push((
+                info.created_at.min(modified),
+                tx.to_owned(),
+                name,
+                id,
+                info.skills,
+            ));
         }
         // A crash between journal creation and begin, or between ledger
         // cleanup and unlink, must never evict a usable inverse.
@@ -662,7 +879,7 @@ impl<'a> Store<'a> {
             .map_err(|_| Error::InvalidState)?
             .as_secs();
         let mut count = 0;
-        for (index, (stamp, tx, name, id)) in journals.into_iter().enumerate() {
+        for (index, (stamp, tx, name, id, skills)) in journals.into_iter().enumerate() {
             if index < retention.count && now.saturating_sub(stamp) <= retention.age.as_secs() {
                 continue;
             }
@@ -675,6 +892,25 @@ impl<'a> Store<'a> {
                 self.save()?;
             }
             remove_secrets(&tx)?;
+            if let Some(change) = skills {
+                for (prefix, state) in [("", change.before), ("undo-", change.after)] {
+                    for (id, links) in state.links {
+                        for (name, link) in links {
+                            if let crate::skills::linker::Tier::ManagedCopy { hash } = link.tier {
+                                let path = crate::skills::backup(
+                                    self.paths,
+                                    &format!("{prefix}{tx}"),
+                                    id,
+                                    &name,
+                                )?;
+                                if path.try_exists()? {
+                                    crate::skills::linker::remove_backup(self, &path, &hash)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             parent.verify(&dir)?;
             if !parent.remove(&name, id)? {
                 return Err(Error::PathChanged);

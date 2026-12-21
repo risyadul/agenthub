@@ -29,12 +29,19 @@ fn adapter_for(id: HarnessId) -> Result<&'static dyn HarnessAdapter, Error> {
 // A pending intent belongs to its journal's adapter, even if the user
 // changed enabled_harnesses before restarting the interrupted command.
 fn open_store(paths: &HostPaths, write: bool) -> Result<Store<'_>, Error> {
+    hub_adapters::skills::guard_mounts(paths)?;
     let mut store = Store::open(paths)?;
     recover_store(paths, &mut store, write)?;
     Ok(store)
 }
 
 fn recover_store(paths: &HostPaths, store: &mut Store<'_>, write: bool) -> Result<(), Error> {
+    if let Some(pending) = &store.ledger.pending_skills {
+        return Err(Error::RecoveryRequired(pending.tx_id.clone()));
+    }
+    if write {
+        store.resume_prune()?;
+    }
     if let Some(id) = store.pending_harness()? {
         let adapter = adapter_for(id)?;
         let path = adapter.target_path(paths)?;
@@ -55,6 +62,26 @@ fn read_target(path: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn check_skill_versions(
+    old: &hub_core::skills::State,
+    next: &hub_core::skills::State,
+    cache: &mut VersionCache,
+) -> Result<(), Error> {
+    if next.tracked_antigravity_excludes == old.tracked_antigravity_excludes {
+        return Ok(());
+    }
+    let adapter = adapter_for(HarnessId::Antigravity)?;
+    if let Some(version) = adapter.detect_version(cache, &CommandProbe)? {
+        for &(field, (a, b, c)) in adapter.capabilities().min_versions {
+            if matches!(field, "skills.json" | ".agents/skills") && version.version < (a, b, c) {
+                eprintln!("warning: {field} requires agy {a}.{b}.{c} or later.");
+                return Err(Error::UnsupportedVersion);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Session<'a> {
@@ -90,6 +117,12 @@ impl<'a> Session<'a> {
                 .map(|id| id.as_str().ok_or(Error::InvalidServer))
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        if enabled
+            .iter()
+            .any(|name| !ADAPTERS.iter().any(|a| a.id().name() == *name))
+        {
+            return Err(Error::InvalidServer);
+        }
         let mut plans = vec![];
         let mut used = BTreeSet::new();
         let mut routes = BTreeMap::<String, Vec<String>>::new();
@@ -330,3 +363,94 @@ mod tests {
         assert_eq!(fs::read(target).unwrap(), EXTERNAL);
     }
 }
+
+#[cfg(test)]
+mod skill_recovery {
+    use super::*;
+    fn partial(count: usize, applied: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let paths = HostPaths::resolve(&hub_core::HostEnv::isolated(temp.path())).unwrap();
+        init::run(&paths).unwrap();
+        let src = paths.config_dir().join("skills/demo");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "body").unwrap();
+        fs::write(paths.config_dir().join("hub.toml"),"schema_version=1\nenabled_harnesses=['claude','codex']\n[skills.demo]\nmanual_only=true\n").unwrap();
+        hub_core::skills::INTERRUPT_AFTER.set(Some(count));
+        assert!(sync::run(&paths, false, vec![]).is_err());
+        let tx = Store::open(&paths)
+            .unwrap()
+            .ledger
+            .pending_skills
+            .unwrap()
+            .tx_id;
+        let first = temp.path().join(".claude/skills/demo");
+        let second = temp.path().join(".agents/skills/demo");
+        assert_eq!(first.exists(), count == 3);
+        assert!(!second.exists());
+        assert!(fs::read_to_string(src.join("SKILL.md"))
+            .unwrap()
+            .contains("disable-model-invocation"));
+        let md = src.join("SKILL.md");
+        let projected = fs::read(&md).unwrap();
+        fs::write(&md, "a later edit").unwrap();
+        assert!(rollback::run(&paths, Some(tx.clone()), false, Some(applied)).is_err());
+        assert_eq!(fs::read(&md).unwrap(), b"a later edit");
+        assert_eq!(
+            Store::open(&paths)
+                .unwrap()
+                .ledger
+                .pending_skills
+                .unwrap()
+                .tx_id,
+            tx
+        );
+        fs::write(&md, projected).unwrap();
+        rollback::run(&paths, Some(tx), false, Some(applied)).unwrap();
+        assert_eq!(first.exists(), applied);
+        assert_eq!(second.exists(), applied);
+        assert_eq!(src.join("agents/openai.yaml").exists(), applied);
+        if !applied {
+            assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
+            sync::run(&paths, false, vec![]).unwrap();
+        }
+        // The same boundary must be reversible when the interrupted
+        // operation itself is an inverse.
+        hub_core::skills::INTERRUPT_AFTER.set(Some(count));
+        assert!(rollback::run(&paths, None, false, None).is_err());
+        let pending = Store::open(&paths).unwrap().ledger.pending_skills.unwrap();
+        assert!(pending.rollback);
+        rollback::run(&paths, Some(pending.tx_id), false, Some(applied)).unwrap();
+        if !applied {
+            assert!(first.exists() && second.exists());
+            rollback::run(&paths, None, false, None).unwrap();
+        }
+        assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), b"body");
+        assert!(!first.exists() && !second.exists() && !src.join("agents").exists());
+        let state = Store::open(&paths).unwrap().ledger;
+        assert!(state.skills.empty() && state.active.is_empty() && state.pending_skills.is_none());
+    }
+    #[test]
+    fn r1_block_003_policy_apply() {
+        partial(1, true)
+    }
+    #[test]
+    fn r1_block_003_policy_abort() {
+        partial(1, false)
+    }
+    #[test]
+    fn r1_block_003_link_apply() {
+        partial(3, true)
+    }
+    #[test]
+    fn r1_block_003_link_abort() {
+        partial(3, false)
+    }
+}
+
+#[cfg(test)]
+mod round2;

@@ -5,8 +5,21 @@ use serde_json::json;
 pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
     let mut store = super::open_store(paths, false)?;
     let mut reports = vec![];
-    let mut all_clean = true;
-    for (session, plan) in Session::plans(paths, &mut store, &Default::default())? {
+    let plans = Session::plans(paths, &mut store, &Default::default())?;
+    let enabled = plans.iter().map(|(s, _)| s.adapter.id()).collect();
+    let skills = hub_adapters::skills::plan(paths, &store.ledger.skills, &enabled)?;
+    let mut all_clean = skills.after == store.ledger.skills;
+    if !as_json {
+        for line in skills.notices.iter().chain(&skills.diff) {
+            println!("{line}")
+        }
+        for (id, links) in &store.ledger.skills.links {
+            for name in links.keys() {
+                println!("Managed {} skill {name}", id.name())
+            }
+        }
+    }
+    for (session, plan) in plans {
         let name = match session.adapter.id() {
             hub_adapters::HarnessId::Claude => "Claude Code",
             hub_adapters::HarnessId::Antigravity => "Antigravity",
@@ -68,11 +81,22 @@ pub fn run(paths: &HostPaths, as_json: bool) -> Result<u8, Error> {
         }
     }
     if as_json {
-        let report = match reports.len() {
+        let mut report = match reports.len() {
             0 => json!({"enabled":false,"clean":true}),
             1 => reports.pop().unwrap(),
             _ => json!({"clean":all_clean,"harnesses":reports}),
         };
+        if !skills.after.empty() || !store.ledger.skills.empty() || !skills.notices.is_empty() {
+            report["clean"] = json!(all_clean);
+            let managed: std::collections::BTreeMap<_, _> = store
+                .ledger
+                .skills
+                .links
+                .iter()
+                .map(|(id, m)| (id.name(), m.keys().collect::<Vec<_>>()))
+                .collect();
+            report["skills"] = json!({"managed":managed,"notices":skills.notices,"diff":skills.diff,"clean":skills.after==store.ledger.skills});
+        }
         println!("{report}");
     }
     Ok(if all_clean { 0 } else { 2 })
