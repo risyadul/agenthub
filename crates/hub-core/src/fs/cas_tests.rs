@@ -122,7 +122,7 @@ fn post_apply_reread_detects_overwrite() {
     let result = CasFileWriter::default().apply(
         || Ok(path.clone()),
         None,
-        |_| Ok(b"patch".to_vec()),
+        |_| Ok(Some(b"patch".to_vec())),
         || fs::write(&path, b"overwrite").unwrap(),
     );
     assert!(matches!(result, Err(Error::VerificationFailed)));
@@ -915,9 +915,32 @@ fn windows_cleanup_survives_staged_dacl_without_delete() {
     });
     // First attempt conflicts, then the live target denies replacement.
     assert_eq!(calls, 2);
-    assert!(result.is_err());
+    // A denied direct rename leaves the target untouched. The session
+    // must be able to discard its intent instead of asking for recovery.
+    assert!(matches!(result, Err(Error::Io(_))));
     assert_eq!(fs::read(&path).unwrap(), b"new");
     assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
     platform::set_fixture_access(&path, FILE_ALL_ACCESS).unwrap();
     platform::set_fixture_access(parent, FILE_ALL_ACCESS).unwrap();
+}
+
+#[test]
+fn check_revalidates_after_a_missing_entry_appears_without_rewriting_it() {
+    let dir = crate::private_tempdir();
+    let path = dir.path().canonicalize().unwrap().join("fixture.json");
+    CasFileWriter::check(&path, |raw| {
+        assert!(raw.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert!(!path.exists());
+    let result = CasFileWriter::check(&path, |raw| {
+        if raw.is_some() {
+            return Err(Error::ConcurrentWrite);
+        }
+        fs::write(&path, b"external")?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::ConcurrentWrite)));
+    assert_eq!(fs::read(&path).unwrap(), b"external");
 }

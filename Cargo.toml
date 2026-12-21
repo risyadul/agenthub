@@ -17,9 +17,10 @@ repository = "https://github.com/risyadul/agenthub"
 [workspace.dependencies]
 tempfile = "3"
 toml_edit = "0.23"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"
 getrandom = "0.4"
 xattr = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }

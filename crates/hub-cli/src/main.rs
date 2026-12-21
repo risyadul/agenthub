@@ -1,7 +1,99 @@
-fn main() {
-    clap::Command::new("agenthub")
+mod commands;
+use clap::{Arg, ArgAction, Command};
+use hub_core::{Error, HostEnv, HostPaths};
+use std::{path::PathBuf, process::ExitCode};
+
+fn run() -> Result<u8, Error> {
+    let cli = Command::new("agenthub")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Manage local agent harness configuration")
         .arg_required_else_help(true)
+        .subcommand_required(true)
+        .arg(
+            Arg::new("data-dir")
+                .long("data-dir")
+                .global(true)
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Absolute path to private runtime data"),
+        )
+        .subcommand(
+            Command::new("init")
+                .about("Create missing configuration files and private runtime storage"),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Report drift and preview pending changes")
+                .arg(Arg::new("json").long("json").action(ArgAction::SetTrue)),
+        )
+        .subcommand(
+            Command::new("sync")
+                .about("Reconcile managed MCP servers")
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Preview changes and exit 2 if any are pending"),
+                )
+                .arg(
+                    Arg::new("collision")
+                        .long("collision")
+                        .action(ArgAction::Append)
+                        .value_name("SERVER=takeover|rename:ALIAS|exclude")
+                        .help("Resolve a first-sync collision. May be repeated"),
+                ),
+        )
+        .subcommand(
+            Command::new("rollback")
+                .about("Undo the latest or a specified transaction")
+                .arg(Arg::new("tx").long("tx").value_name("ID"))
+                .arg(
+                    Arg::new("recover")
+                        .long("recover")
+                        .requires("tx")
+                        .value_parser(["applied", "aborted"])
+                        .help("Confirm an interrupted install without changing the harness. Aborted discards the uninstalled forward journal"),
+                )
+                .arg(
+                    Arg::new("prune")
+                        .long("prune")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("tx")
+                        .help("Prune old journals without rolling back"),
+                ),
+        )
         .get_matches();
+    let env = HostEnv::from_process();
+    let paths = match cli.get_one::<PathBuf>("data-dir") {
+        Some(dir) => HostPaths::with_data_dir(&env, dir)?,
+        None => HostPaths::resolve(&env)?,
+    };
+    match cli.subcommand() {
+        Some(("init", _)) => commands::init::run(&paths),
+        Some(("status", args)) => commands::status::run(&paths, args.get_flag("json")),
+        Some(("sync", args)) => commands::sync::run(
+            &paths,
+            args.get_flag("dry-run"),
+            args.get_many::<String>("collision")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        ),
+        Some(("rollback", args)) => commands::rollback::run(
+            &paths,
+            args.get_one::<String>("tx").cloned(),
+            args.get_flag("prune"),
+            args.get_one::<String>("recover").map(|s| s == "applied"),
+        ),
+        _ => unreachable!(),
+    }
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("agenthub: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

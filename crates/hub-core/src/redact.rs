@@ -49,6 +49,108 @@ static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
 
+fn sensitive_word(token: &str) -> bool {
+    opaque(token)
+        || PREFIXES
+            .iter()
+            .any(|p| token.trim_start_matches('-').starts_with(p))
+}
+
+fn sensitive_segment(segment: &str) -> bool {
+    WORD.find_iter(segment)
+        .any(|word| sensitive_word(word.as_str()))
+}
+
+fn sensitive_path(path: &str) -> bool {
+    // Keep the whole-path opaque check for base64 containing slashes.
+    sensitive_segment(path)
+        || path
+            .split('/')
+            .any(|s| sensitive_segment(s) || sensitive_assignment(s))
+}
+
+fn masked_path(path: &str) -> &str {
+    if sensitive_path(path) {
+        MASK
+    } else {
+        path
+    }
+}
+
+// Mask the entire expression for sensitive shell parameters, including
+// non-assigning defaults and alternate values. Outside braces, require an
+// assignment or colon operator so ordinary hyphenated words remain usable.
+fn sensitive_assignment(input: &str) -> bool {
+    static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        let name = "(?:key|token|secret|pass|auth|credential|header)";
+        let expansion = format!(r"\$\{{[!#]?[a-z0-9_]*{name}");
+        let assignment =
+            format!(r#"{name}[a-z0-9_.-]*(?:\[[a-z0-9_]+\])?["']?[ \t]*(?:\+?=|:[=+?-])"#);
+        Regex::new(&format!("(?i-u:{expansion}|{assignment})")).unwrap()
+    });
+    ASSIGNMENT.is_match(input)
+}
+
+// The slash joins two independently checked npm names. The complete
+// argument can be long enough to trip the generic opaque-token rule.
+fn safe_package(input: &str) -> bool {
+    static PACKAGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$").unwrap());
+    // Only admit exact numeric pins. A tag or arbitrary suffix could
+    // otherwise smuggle credentials past the package exception.
+    static PIN: LazyLock<Regex> = LazyLock::new(|| {
+        let component = "(?:0|[1-9][0-9]{0,8})";
+        Regex::new(&format!(r"^{component}\.{component}\.{component}$")).unwrap()
+    });
+    let Some(scoped) = input.strip_prefix('@') else {
+        return false;
+    };
+    let package = match scoped.split_once('@') {
+        Some((package, version)) if PIN.is_match(version) => package,
+        Some(_) => return false,
+        None => scoped,
+    };
+    PACKAGE.is_match(package) && !package.split('/').any(sensitive_segment)
+}
+
+pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
+    if input.contains(['\r', '\n'])
+        || MAP.is_match(input)
+        || BEARER.is_match(input)
+        || sensitive_assignment(input)
+    {
+        return false;
+    }
+    if argument && input.starts_with('@') && input.contains('/') {
+        return safe_package(input);
+    }
+    if input.split_ascii_whitespace().any(|part| {
+        let part = part.trim_matches(['\'', '"']);
+        let flag = flag_name(part);
+        secret_flag(flag)
+            || attached_short(part)
+            || (flag != "--path"
+                && !LONG_OPTION.is_match(flag)
+                && part
+                    .strip_prefix(['+', '-'])
+                    .is_some_and(|s| attached_short(s) || secret_flag(flag_name(s))))
+    }) {
+        return false;
+    }
+    if let Some((scheme, rest)) = input.split_once("://") {
+        if sensitive_segment(scheme)
+            || input.contains(['@', '?', '#'])
+            || input.contains(char::is_whitespace)
+            || input.matches("://").count() != 1
+        {
+            return false;
+        }
+        let end = rest.find('/').unwrap_or(rest.len());
+        return !sensitive_path(&rest[end..]);
+    }
+    !sensitive_segment(input)
+}
+
 fn url(input: &str) -> String {
     let (scheme, rest) = input.split_once("://").unwrap();
     if rest.contains("://") {
@@ -70,7 +172,7 @@ fn url(input: &str) -> String {
         output.push_str(authority);
     }
     if let Some((base, query)) = path.split_once('?') {
-        output.push_str(&words(base));
+        output.push_str(masked_path(base));
         output.push('?');
         for part in query.split_inclusive(['&', ';']) {
             let param = part.trim_end_matches(['&', ';']);
@@ -82,7 +184,7 @@ fn url(input: &str) -> String {
             output.push_str(&part[param.len()..]);
         }
     } else {
-        output.push_str(&words(path));
+        output.push_str(masked_path(path));
     }
     output
 }
@@ -90,8 +192,7 @@ fn url(input: &str) -> String {
 fn words(input: &str) -> String {
     WORD.replace_all(input, |m: &Captures<'_>| {
         let token = &m[0];
-        let bare = token.trim_start_matches('-');
-        if opaque(token) || PREFIXES.iter().any(|p| bare.starts_with(p)) {
+        if sensitive_word(token) {
             MASK.to_owned()
         } else {
             token.to_owned()
@@ -155,7 +256,7 @@ impl Arguments {
             &mut self.hide_next,
             flag && (name == arg || arg.strip_prefix(name) == Some("=")),
         );
-        if hide || opaque(arg) || opaque(name) || attached_short(arg) {
+        if hide || sensitive_assignment(arg) || opaque(arg) || opaque(name) || attached_short(arg) {
             return MASK.into();
         }
         if flag && name != arg {
@@ -195,7 +296,13 @@ fn json_item(value: &mut Json, field: &str) {
             let mut args = Arguments::default();
             for v in array {
                 if let Json::String(s) = v {
-                    *s = args.structured(s)
+                    if field == "args" && s.starts_with('@') && s.contains('/') {
+                        if std::mem::take(&mut args.hide_next) || !safe_package(s) {
+                            *s = MASK.into();
+                        }
+                    } else {
+                        *s = args.structured(s)
+                    }
                 } else if std::mem::take(&mut args.hide_next) {
                     *v = MASK.into()
                 } else {
@@ -313,7 +420,7 @@ static ARG: LazyLock<Regex> = LazyLock::new(|| {
 /// Free-form CLI text and diff fragments. Prefer json/toml whenever the
 /// enclosing document is available. Fail closed on partial sensitive maps.
 pub fn text(input: &str) -> String {
-    if MAP.is_match(input) || BEARER.is_match(input) {
+    if MAP.is_match(input) || BEARER.is_match(input) || sensitive_assignment(input) {
         return MASK.into();
     }
     // A leading sign may be part of an argument, or it may be a diff

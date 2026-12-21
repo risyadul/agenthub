@@ -12,10 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 clap = "4"
+hub-core = { path = "../hub-core" }
+hub-adapters = { path = "../hub-adapters" }
+serde_json.workspace = true
 hub-server = { path = "../hub-server" }
 
 [features]
 headless-no-ui = ["hub-server/headless-no-ui"]
 
 [dev-dependencies]
+hub-core = { path = "../hub-core", features = ["cas-test-hooks"] }
 tempfile.workspace = true

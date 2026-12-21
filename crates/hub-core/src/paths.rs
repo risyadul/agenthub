@@ -101,6 +101,7 @@ fn absolute(value: &Option<PathBuf>) -> Option<PathBuf> {
 
 #[derive(Debug)]
 pub struct HostPaths {
+    home: Option<PathBuf>,
     config_source: PathBuf,
     data_source: PathBuf,
     config: PathBuf,
@@ -163,8 +164,50 @@ impl HostPaths {
             data_source,
             config,
             data,
-            codex: absolute(&env.codex).or_else(|| home.map(|h| h.join(".codex"))),
+            codex: absolute(&env.codex).or_else(|| home.as_ref().map(|h| h.join(".codex"))),
+            home,
         })
+    }
+
+    pub fn home(&self) -> Result<&Path, Error> {
+        self.home.as_deref().ok_or(Error::MissingDirectory("home"))
+    }
+
+    pub fn harness_destination(&self, path: &Path) -> Result<PathBuf, Error> {
+        self.recheck()?;
+        if !path.is_absolute() {
+            return Err(Error::InvalidDestination);
+        }
+        let target = resolved(path, None)?;
+        // A harness symlink must not designate a file the stale sweep
+        // could remove while this same session still plans against it.
+        if target
+            .file_name()
+            .and_then(crate::fs::cas_writer::writer_pid)
+            .is_some()
+            || permissions::overlaps(&self.data, &target)?
+            || permissions::overlaps(&self.config, &target)?
+        {
+            return Err(Error::InvalidDestination);
+        }
+        Ok(target)
+    }
+
+    pub fn create_config_dir(&self) -> Result<(), Error> {
+        self.recheck()?;
+        let binding = permissions::ConfigBinding::pin(&self.data_source, &self.data)?;
+        permissions::create_private_dir(&self.config, &binding)?;
+        self.recheck()
+    }
+
+    pub(crate) fn create_backups(&self) -> Result<(), Error> {
+        let binding = permissions::ConfigBinding::pin(&self.config_source, &self.config)?;
+        let dir = self.destination(Path::new("backups"))?;
+        if dir != self.data.join("backups") {
+            return Err(Error::InvalidDestination);
+        }
+        permissions::create_private_dir(&dir, &binding)?;
+        self.recheck()
     }
 
     pub fn config_dir(&self) -> &Path {

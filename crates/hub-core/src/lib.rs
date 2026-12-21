@@ -4,12 +4,32 @@ pub mod config;
 pub mod fs;
 pub mod paths;
 pub mod permissions;
+pub mod planner;
 pub mod redact;
+pub mod state;
 
 pub use paths::{HostEnv, HostPaths};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+    #[error("UnsupportedTargetShape: expected a supported harness configuration")]
+    UnsupportedTargetShape,
+    #[error("invalid or unsupported server configuration")]
+    InvalidServer,
+    #[error("cannot sync or take over secret-bearing entries until backup secret storage is available. Use rename or exclude for a collision")]
+    UnsafeJournal,
+    #[error("invalid ownership ledger or rollback journal")]
+    InvalidState,
+    #[error("no matching active rollback transaction")]
+    UnknownTransaction,
+    #[error("transaction conflicts with later changes. Roll back newer changes first")]
+    StaleTransaction,
+    #[error("cannot detect a supported harness version")]
+    UnsupportedVersion,
+    #[error("invalid collision choice or duplicate server alias")]
+    InvalidCollision,
     #[error("cannot determine an absolute {0} directory")]
     MissingDirectory(&'static str),
     #[error("--data-dir must be an absolute directory path")]
@@ -26,6 +46,10 @@ pub enum Error {
     LockBusy,
     #[error("file kept changing during update")]
     ConcurrentWrite,
+    #[error("install outcome is uncertain. Run status to check recovery")]
+    InstallUncertain(#[source] Box<Error>),
+    #[error("transaction {0} requires recovery. Inspect the target and journal, then use rollback --tx {0} --recover applied or --recover aborted to confirm the install outcome")]
+    RecoveryRequired(String),
     #[error("replacement content did not survive verification")]
     VerificationFailed,
     #[error(transparent)]

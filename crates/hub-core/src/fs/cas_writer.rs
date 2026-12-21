@@ -16,6 +16,14 @@ use std::{
 const PREFIX: &str = ".agenthub-tmp-";
 const RETRIES: usize = 3;
 
+#[cfg(feature = "cas-test-hooks")]
+thread_local! {
+    /// One-shot hook for the public harness writer. Runtime ledger and
+    /// journal writes use update_data and never consume this hook.
+    pub static AFTER_HARNESS_INSTALL: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PermissionMode {
     #[default]
@@ -38,18 +46,49 @@ impl CasFileWriter {
     pub fn update(
         &self,
         path: &Path,
-        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else {
             std::env::current_dir()?.join(path)
         };
-        self.apply(
+        let mut installed = false;
+        let result = self.apply(
             || crate::paths::resolved(&absolute, None),
             None,
-            patch,
-            || {},
+            |raw| patch(raw).map(Some),
+            || {
+                installed = true;
+                #[cfg(feature = "cas-test-hooks")]
+                if let Some(hook) = AFTER_HARNESS_INSTALL.take() {
+                    hook(&absolute);
+                }
+            },
+        );
+        // Verification, reopening and path checks can all fail after rename.
+        // Never report such failures as a definite non-installation.
+        if installed {
+            result.map_err(|err| Error::InstallUncertain(Box::new(err)))
+        } else {
+            result
+        }
+    }
+
+    /// Check a harness precondition against a stable snapshot without
+    /// replacing, reformatting or creating the file.
+    pub fn check(
+        path: &Path,
+        mut validate: impl FnMut(Option<&[u8]>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !path.is_absolute() {
+            return Err(Error::InvalidDestination);
+        }
+        Self::default().apply(
+            || crate::paths::resolved(path, None),
+            None,
+            |raw| validate(raw).map(|()| None),
+            || unreachable!(),
         )
     }
 
@@ -58,13 +97,13 @@ impl CasFileWriter {
     pub fn update_data(
         paths: &HostPaths,
         relative: &Path,
-        patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
         paths.create_data_dir()?;
         Self::new(PermissionMode::EnforceRestricted).apply(
             || paths.runtime_destination(relative),
             Some(paths),
-            patch,
+            |raw| patch(raw).map(Some),
             || {},
         )
     }
@@ -73,7 +112,7 @@ impl CasFileWriter {
         &self,
         resolve: impl Fn() -> Result<PathBuf, Error>,
         runtime: Option<&HostPaths>,
-        mut patch: impl FnMut(Option<&[u8]>) -> Result<Vec<u8>, Error>,
+        mut patch: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, Error>,
         after_replace: impl FnOnce(),
     ) -> Result<(), Error> {
         let path = resolve()?;
@@ -152,6 +191,20 @@ impl CasFileWriter {
                     platform::verify_private(&file)?;
                 }
             }
+            let Some(output) = output else {
+                let current = open(&parent, name, false)?;
+                if !same_snapshot(&original, &current)?
+                    || current.as_ref().map(read).transpose()? != bytes
+                {
+                    continue;
+                }
+                recheck()?;
+                // The directory entry can change while reading a handle.
+                if !same_snapshot(&current, &open(&parent, name, false)?)? {
+                    continue;
+                }
+                return Ok(());
+            };
             let random =
                 getrandom::u64().map_err(|_| io::Error::other("cannot generate temporary name"))?;
             let sibling = OsString::from(format!("{PREFIX}{}-{random:016x}", std::process::id()));
@@ -271,6 +324,11 @@ impl CasFileWriter {
                 Err(e) if original.is_none() && e.kind() == io::ErrorKind::AlreadyExists => {
                     continue
                 }
+                // ReplaceFileW can fail after modifying either file.
+                #[cfg(windows)]
+                Err(err) if original.is_some() && !direct_rename => {
+                    return Err(Error::InstallUncertain(Box::new(err.into())));
+                }
                 result => result?,
             }
             temp.armed = false;
@@ -355,7 +413,7 @@ impl Drop for Temp<'_> {
     }
 }
 
-fn writer_pid(name: &OsStr) -> Option<u32> {
+pub(crate) fn writer_pid(name: &OsStr) -> Option<u32> {
     let (pid, random) = name.to_str()?.strip_prefix(PREFIX)?.split_once('-')?;
     let value = pid.parse::<u32>().ok()?;
     (value > 0
