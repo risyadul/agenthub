@@ -261,7 +261,13 @@ fn replace_values(raw: &[u8], patch: &FilePatch, after: &Entries) -> Result<Vec<
         serde_json::from_str(root.get("mcpServers").ok_or(Error::ConcurrentWrite)?.get())
             .map_err(|_| Error::UnsupportedTargetShape)?;
     let mut spans = vec![];
-    for key in patch.edits.keys() {
+    for (key, edit) in &patch.edits {
+        // A change of ownership or runtime can leave the native entry
+        // identical. The live preimage has already passed planner::patched.
+        // Keep its exact tokens and still verify the complete result below.
+        if edit.previous == edit.new {
+            continue;
+        }
         let body = servers.get(key).ok_or(Error::ConcurrentWrite)?.get();
         let offset = body.as_ptr() as usize - raw.as_ptr() as usize;
         spans.push((offset, offset + body.len(), key));

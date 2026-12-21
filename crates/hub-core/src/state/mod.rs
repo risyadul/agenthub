@@ -44,6 +44,10 @@ pub type Entries = BTreeMap<String, Value>;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
+    /// Attest which logical source actually installed a renamed key.
+    /// Old choices alone cannot prove that the alias is still in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_source: Option<String>,
     pub sha256: String,
     pub last_tx: String,
 }
@@ -567,6 +571,28 @@ pub enum Drift {
 }
 
 impl Ownership {
+    /// Reconcile the installed source with the saved rename. A legacy ledger
+    /// with an unverified alias needs sync before any single-server operation.
+    pub fn logical_name<'a>(&'a self, key: &'a str) -> Result<&'a str, Error> {
+        let installed = self.keys.get(key).ok_or(Error::InvalidState)?;
+        let mut aliases = self
+            .choices
+            .iter()
+            .filter_map(|(name, choice)| match choice {
+                Choice::Rename(alias) if alias.eq_ignore_ascii_case(key) => Some(name.as_str()),
+                _ => None,
+            });
+        match (
+            installed.alias_source.as_deref(),
+            aliases.next(),
+            aliases.next(),
+        ) {
+            (None, None, None) => Ok(key),
+            (Some(source), Some(name), None) if source == name => Ok(name),
+            _ => Err(Error::UnverifiedOwnership),
+        }
+    }
+
     pub fn drift(&self, entries: &Entries, mutable: &[&str]) -> BTreeMap<String, Drift> {
         self.keys
             .iter()
@@ -630,6 +656,7 @@ mod tests {
             patch.before.keys.insert(
                 key.into(),
                 Owner {
+                    alias_source: None,
                     sha256: digest.clone(),
                     last_tx: "prior".into(),
                 },

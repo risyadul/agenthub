@@ -22,6 +22,8 @@ import type { Harness, Overview } from './api/generated'
 import { McpView } from './views/McpView'
 import { SkillsView } from './views/SkillsView'
 import { ImportView } from './views/ImportView'
+import { SyncView } from './views/SyncView'
+import { EjectDialog } from './views/EjectDialog'
 import { doctor } from './api/client'
 import { count, groups, inventory, labels, type Group } from './inventory'
 
@@ -48,16 +50,35 @@ export function Dashboard({
   data,
   dark,
   toggle,
-  refresh,
+  loadInventory,
 }: {
   data: Overview
   dark: boolean
   toggle: () => void
-  refresh: () => Promise<void>
+  loadInventory: (afterEject?: boolean) => Promise<boolean>
 }) {
   const [view, setView] = useState('Overview')
   const [version, reload] = useState(0)
+  const [eject, openEject] = useState(false)
+  const [stale, setStale] = useState(false)
+  const refreshOnClose = useRef(false)
+  async function refresh() {
+    if (await loadInventory()) setStale(false)
+  }
+  async function refreshAfterEject() {
+    const success = await loadInventory(true)
+    setStale(!success)
+    // A retry must only read the overview. Defer reloading the view
+    // behind the modal until dismissal if the first refresh failed.
+    if (!success) refreshOnClose.current = true
+    else if (!refreshOnClose.current) reload((v) => v + 1)
+    return success
+  }
   function navigate(name: string) {
+    if (name === 'Eject') {
+      openEject(true)
+      return
+    }
     setView(name)
     window.scrollTo(0, 0)
   }
@@ -71,17 +92,7 @@ export function Dashboard({
     dialog.current?.showModal()
   }
   function list(group: Group) {
-    show(
-      groups[group],
-      <>
-        <Items rows={rows} group={group} />
-        {group === 'pending' && (
-          <p>
-            Run <code>agenthub sync --dry-run</code> to inspect the full diff.
-          </p>
-        )}
-      </>,
-    )
+    show(groups[group], <Items rows={rows} group={group} />)
   }
   async function diagnostics() {
     try {
@@ -155,7 +166,10 @@ export function Dashboard({
       <main>
         <div className="page-title between">
           <div>
-            <h1>{{ MCP: 'MCP servers', Import: 'First-run import' }[view] ?? view}</h1>
+            <h1>
+              {{ MCP: 'MCP servers', Import: 'First-run import', Sync: 'Sync review' }[view] ??
+                view}
+            </h1>
             <p>
               {
                 {
@@ -164,7 +178,6 @@ export function Dashboard({
                   Skills: 'Choose which harnesses can use each skill.',
                   Import: 'Review existing connections and skills before importing.',
                   Sync: 'Preview pending changes.',
-                  Eject: 'Return to standalone harness configurations.',
                 }[view]
               }
             </p>
@@ -186,22 +199,17 @@ export function Dashboard({
             </Button>
           </div>
         </div>
+        {stale && !eject && (
+          <p role="alert">Inventory may be out of date. Use Refresh to reload it.</p>
+        )}
         {view === 'MCP' ? (
           <McpView key={version} refresh={refresh} />
         ) : view === 'Skills' ? (
           <SkillsView key={version} refresh={refresh} />
         ) : view === 'Import' ? (
           <ImportView key={version} refresh={refresh} />
-        ) : view === 'Sync' || view === 'Eject' ? (
-          <section className="panel box">
-            <h2>{view} in the terminal</h2>
-            <p>
-              Dashboard controls are coming soon. Run{' '}
-              <code>{view === 'Sync' ? 'agenthub sync --dry-run' : 'agenthub eject --help'}</code>{' '}
-              to review your options.
-            </p>
-            {view === 'Sync' && <Items group="pending" rows={rows} />}
-          </section>
+        ) : view === 'Sync' ? (
+          <SyncView key={version} refresh={refresh} />
         ) : (
           <>
             <section className="banner">
@@ -235,7 +243,7 @@ export function Dashboard({
                 </Button>
               )}
               {rows.length > 0 && (
-                <Button className="primary" onClick={() => list('pending')}>
+                <Button className="primary" onClick={() => navigate('Sync')}>
                   {pending ? 'Review changes' : 'View sync status'}
                   <ArrowRight />
                 </Button>
@@ -315,6 +323,18 @@ export function Dashboard({
           </>
         )}
       </main>
+      {eject && (
+        <EjectDialog
+          close={() => {
+            openEject(false)
+            if (refreshOnClose.current) {
+              refreshOnClose.current = false
+              reload((v) => v + 1)
+            }
+          }}
+          refresh={refreshAfterEject}
+        />
+      )}
       <dialog ref={dialog} className="popup" aria-labelledby="title">
         <div className="between">
           <h2 id="title">{details?.title}</h2>

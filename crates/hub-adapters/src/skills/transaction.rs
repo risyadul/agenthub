@@ -316,15 +316,16 @@ impl Run<'_> {
                         return Err(Error::SkillConflict);
                     }
                 }
+                // A replacement must still be authorized while the original
+                // is intact, including after a potentially slow copy backup.
+                if let Some(next) = new {
+                    ApprovedSources::check_replacement(self.paths, name, &next.source)?;
+                }
                 prev.remove_tracked(Some(store), path)?;
             }
         }
         if let Some(next) = new {
-            let mut approved = mounts(self.paths, &config(self.paths)?)?;
-            approved.push(self.paths.config_dir().join("skills"));
-            if !approved.iter().any(|root| root.join(name) == next.source) {
-                return Err(Error::PathChanged);
-            }
+            ApprovedSources::check_replacement(self.paths, name, &next.source)?;
             self.paths.create_harness_parent(path)?;
             if let Tier::ManagedCopy { hash } = &next.tier {
                 let saved = backup(!reverse)?;
@@ -420,7 +421,7 @@ impl Run<'_> {
                 }
             }
         }
-        check_exclusions(self.paths, &current, to)?;
+        check_exclusions(self.paths, &current, to, false)?;
         let mut order: Vec<_> = if applied {
             (done..steps.len()).collect()
         } else {
@@ -487,7 +488,7 @@ impl Run<'_> {
                 }
             }
         }
-        check_exclusions(self.paths, to, to)?;
+        check_exclusions(self.paths, to, to, false)?;
         store.finish_skills(self.tx, applied)
     }
 }
@@ -598,7 +599,7 @@ pub fn commit(
     guard_mounts(paths)?;
     let [old, next] = endpoints(journal, rollback)?;
     let actions = steps(paths, old, next, journal, None)?;
-    check_exclusions(paths, old, next)?;
+    check_exclusions(paths, old, next, rollback)?;
     let mut files = Images::new();
     let mut rollback_undo = BTreeMap::new();
     for action in &actions {

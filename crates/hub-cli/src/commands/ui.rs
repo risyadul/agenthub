@@ -72,10 +72,11 @@ pub fn run(paths: HostPaths, args: &ArgMatches) -> Result<u8, Error> {
     let idle =
         (!args.get_flag("keep-alive")).then(|| *args.get_one::<Duration>("idle-timeout").unwrap());
     hub_server::run(
-        paths,
+        paths.for_dashboard(),
         Options { browser, idle },
         overview,
         super::adopt::dashboard,
+        super::review::dashboard,
     )?;
     Ok(0)
 }

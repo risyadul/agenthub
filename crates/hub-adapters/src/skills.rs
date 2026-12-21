@@ -13,35 +13,92 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn config(paths: &HostPaths) -> Result<Config, Error> {
-    Ok(Config::parse(
-        Kind::Hub,
-        &fs::read_to_string(paths.config_dir().join("hub.toml"))?,
-    )?)
+// Use the same pinned leaf for mount guards, planning and installation.
+// A missing config is allowed only for callers that can run before init.
+fn read_hub(paths: &HostPaths) -> Result<Option<Config>, Error> {
+    let Some(bytes) = hub_core::adopt::read(&paths.config_dir().join("hub.toml"))? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSkill)?;
+    Ok(Some(Config::parse(Kind::Hub, text)?))
+}
+
+pub fn hub_config(paths: &HostPaths) -> Result<Config, Error> {
+    read_hub(paths)?.ok_or(Error::ConcurrentWrite)
 }
 
 /// Run before even creating the process lock. Cover stale-file sweeps and
 /// MCP aliases too, including rollback when a harness is no longer enabled.
 pub fn guard_mounts(paths: &HostPaths) -> Result<(), Error> {
-    if !paths.config_dir().join("hub.toml").try_exists()? {
-        return Ok(());
+    if let Some(hub) = read_hub(paths)? {
+        guard_config(paths, &hub)?;
     }
-    guard_config(paths, &config(paths)?)
+    Ok(())
 }
 
 pub fn guard_config(paths: &HostPaths, hub: &Config) -> Result<(), Error> {
-    for mount in mounts(paths, hub)? {
+    checked_mounts(paths, hub).map(drop)
+}
+
+fn checked_mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
+    let roots = mounts(paths, hub)?;
+    for mount in &roots {
         for adapter in ADAPTERS {
             let file = adapter.canonical_target_path(paths)?;
-            disjoint(&mount, &file)?;
+            disjoint(mount, &file)?;
             if file.parent() == Some(mount.as_path()) {
                 return Err(Error::InvalidSkill);
             }
-            disjoint(&mount, &harness_path(paths, adapter.skill_directory())?)?;
+            disjoint(mount, &harness_path(paths, adapter.skill_directory())?)?;
         }
-        disjoint(&mount, &harness_path(paths, ".gemini/config/skills.json")?)?;
+        disjoint(mount, &harness_path(paths, ".gemini/config/skills.json")?)?;
     }
-    Ok(())
+    Ok(roots)
+}
+
+/// Reload authorization independently of the frozen content digests.
+/// A discovered mount can grant access to individual skills only.
+struct ApprovedSources {
+    owned: PathBuf,
+    external: Vec<PathBuf>,
+    hub: Config,
+}
+
+impl ApprovedSources {
+    fn load(paths: &HostPaths) -> Result<Self, Error> {
+        let hub = hub_config(paths)?;
+        Ok(Self {
+            owned: paths.config_dir().join("skills"),
+            external: checked_mounts(paths, &hub)?,
+            hub,
+        })
+    }
+
+    fn contains(&self, name: &str, source: &Path) -> bool {
+        if self.owned.join(name) == source {
+            return true;
+        }
+        let Some(index) = self
+            .external
+            .iter()
+            .position(|root| root.join(name) == source)
+        else {
+            return false;
+        };
+        let Some(include) = hub_core::planner::skills::mount_include(&self.hub, index) else {
+            return true;
+        };
+        include
+            .as_array()
+            .is_some_and(|names| names.iter().any(|value| value.as_str() == Some(name)))
+    }
+
+    fn check_replacement(paths: &HostPaths, name: &str, source: &Path) -> Result<(), Error> {
+        if !Self::load(paths)?.contains(name, source) {
+            return Err(Error::PathChanged);
+        }
+        direct(source)
+    }
 }
 
 fn config_path(paths: &HostPaths, id: HarnessId) -> Result<PathBuf, Error> {
@@ -132,7 +189,12 @@ fn manifests<'a>(old: &'a State, next: &'a State) -> Vec<(HarnessId, &'a Path, R
     result
 }
 
-fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), Error> {
+fn check_exclusions(
+    paths: &HostPaths,
+    old: &State,
+    next: &State,
+    rollback: bool,
+) -> Result<(), Error> {
     for (id, names, dir) in [
         (Codex, &next.tracked_codex_disables, ".agents/skills"),
         (
@@ -149,7 +211,7 @@ fn check_exclusions(paths: &HostPaths, old: &State, next: &State) -> Result<(), 
         for name in names {
             let path = root.join(name);
             if let Some(link) = old.links.get(&id).and_then(|links| links.get(name)) {
-                link.verify(&path)?;
+                link.verify_preflight(&path, rollback)?;
             } else {
                 skills::linker::absent(&path)?
             }
@@ -168,7 +230,7 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
             plan.diff.push(format!("~ {} skill exclusions", id.name()));
         }
     }
-    check_exclusions(paths, old, &plan.after)?;
+    check_exclusions(paths, old, &plan.after, rollback)?;
     plan.check(old, rollback)
 }
 
@@ -176,6 +238,26 @@ pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Re
     let mut plan = project(paths, old, enabled)?;
     preflight(paths, old, &mut plan, false)?;
     Ok(plan)
+}
+
+/// A harness version probe can run while an editor revokes a mount or
+/// narrows its include list. Check the whole batch before preparing even
+/// the first link. The executor still checks each replacement at install.
+pub fn verify_installations(paths: &HostPaths, before: &State, after: &State) -> Result<(), Error> {
+    let approved = ApprovedSources::load(paths)?;
+    for (id, links) in &after.links {
+        let prior = before.links.get(id);
+        for (name, link) in links {
+            if prior.and_then(|installed| installed.get(name)) == Some(link) {
+                continue;
+            }
+            if !approved.contains(name, &link.source) {
+                return Err(Error::ConcurrentWrite);
+            }
+            direct(&link.source)?;
+        }
+    }
+    Ok(())
 }
 
 /// Read the same desired assignments as sync without requiring an installable
@@ -194,7 +276,7 @@ pub fn overview(
 }
 
 fn project(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
-    let hub = config(paths)?;
+    let hub = hub_config(paths)?;
     let sources = inventory(paths, &hub, enabled)?;
     // A dangling source with an active overlay has no safe policy inverse.
     // Reject before any harness (including MCP) can be committed.
@@ -245,9 +327,7 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
     let mut plan = Plan::default();
     plan.after = restore.clone();
     plan.after.policies.clear();
-    let mut approved = mounts(paths, &config(paths)?)?;
-    let owned = paths.config_dir().join("skills");
-    approved.push(owned.clone());
+    let approved = ApprovedSources::load(paths)?;
     for name in old
         .policies
         .keys()
@@ -261,12 +341,12 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
             .flatten()
             .flat_map(|p| p.fields.keys().copied())
             .collect();
-        plan.source(old, name, &owned.join(name), &fields)?;
+        plan.source(old, name, &approved.owned.join(name), &fields)?;
     }
     for (&id, links) in &restore.links {
         for (name, link) in links {
             skills::validate_name(name)?;
-            if !approved.iter().any(|root| root.join(name) == link.source) {
+            if !approved.contains(name, &link.source) {
                 return Err(Error::InvalidSkill);
             }
             direct(&link.source)?;
@@ -294,8 +374,7 @@ pub fn inverse(paths: &HostPaths, old: &State, restore: &State, tx: &str) -> Res
 /// place, and use the normal pinned, recoverable copy transaction.
 pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
     validate(paths, old)?;
-    let mut approved = mounts(paths, &config(paths)?)?;
-    approved.push(paths.config_dir().join("skills"));
+    let approved = ApprovedSources::load(paths)?;
     let mut after = old.clone();
     for (id, links) in &mut after.links {
         let root = old.roots.get(id).ok_or(Error::InvalidState)?;
@@ -306,7 +385,7 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
                 continue;
             }
             skills::preflight_parent(&root.join(name))?;
-            if !approved.iter().any(|base| base.join(name) == link.source) {
+            if !approved.contains(name, &link.source) {
                 return Err(Error::InvalidSkill);
             }
             direct(&link.source)?;
@@ -318,8 +397,39 @@ pub fn detach(paths: &HostPaths, old: &State) -> Result<skills::Change, Error> {
             };
         }
     }
-    check_exclusions(paths, old, &after)?;
+    check_exclusions(paths, old, &after, false)?;
     change(old.clone(), after, None)
+}
+
+/// External editors do not hold the hub lock. A version probe can take long
+/// enough for a link or its contents to change after the revision check.
+/// Never replace the approved digest with a fresh one.
+pub fn verify_detach(paths: &HostPaths, change: &skills::Change) -> Result<(), Error> {
+    use skills::linker::Tier;
+    validate(paths, &change.before)?;
+    let approved = ApprovedSources::load(paths)?;
+    for (id, links) in &change.before.links {
+        let root = change.before.roots.get(id).ok_or(Error::InvalidState)?;
+        let after = change.after.links.get(id).ok_or(Error::InvalidState)?;
+        for (name, link) in links {
+            link.verify(&root.join(name))?;
+            if matches!(link.tier, Tier::ManagedCopy { .. }) {
+                continue;
+            }
+            let frozen = after.get(name).ok_or(Error::InvalidState)?;
+            let Tier::ManagedCopy { hash } = &frozen.tier else {
+                return Err(Error::InvalidState);
+            };
+            if frozen.source != link.source || !approved.contains(name, &frozen.source) {
+                return Err(Error::ConcurrentWrite);
+            }
+            direct(&link.source)?;
+            if skills::tree_hash::tree_hash(&link.source)? != *hash {
+                return Err(Error::ConcurrentWrite);
+            }
+        }
+    }
+    Ok(())
 }
 
 mod transaction;

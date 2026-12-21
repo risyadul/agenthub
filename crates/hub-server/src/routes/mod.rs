@@ -1,8 +1,10 @@
 mod adopt;
+mod eject;
 mod mcp;
 pub(crate) mod overview;
 mod secrets;
 mod skills;
+mod sync;
 
 use crate::App;
 use axum::{
@@ -18,7 +20,13 @@ use std::collections::BTreeSet;
 use toml_edit::{Array, Item, TableLike};
 
 pub(super) fn editor() -> Router<App> {
+    // A complete collision batch must fit in a single atomic review.
+    let batch = axum::extract::DefaultBodyLimit::max(128 * 1024);
     Router::new()
+        .route("/api/v1/sync/preview", post(sync::preview).layer(batch))
+        .route("/api/v1/sync/apply", post(sync::apply).layer(batch))
+        .route("/api/v1/sync/rollback", post(sync::rollback))
+        .route("/api/v1/eject", post(eject::run))
         .route(
             "/api/v1/mcp",
             get(mcp::list)

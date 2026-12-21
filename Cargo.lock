@@ -364,11 +364,13 @@ name = "hub-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom",
  "hub-adapters",
  "hub-core",
  "hub-secrets",
  "hub-server",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

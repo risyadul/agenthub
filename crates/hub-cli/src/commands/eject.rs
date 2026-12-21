@@ -96,6 +96,53 @@ fn detach(
     let mut store = Store::open(paths)?;
     store.check_retention_sizes()?;
     super::recover_store(paths, &mut store, false)?;
+    let skills = prepare_skills(paths, &store, copy)?;
+    execute(
+        paths,
+        store,
+        Options {
+            server,
+            policy,
+            inherit,
+            skills,
+            dry: false,
+        },
+        &mut Default::default(),
+    )
+}
+
+pub(super) fn prepare_skills(
+    paths: &HostPaths,
+    store: &Store<'_>,
+    copy: bool,
+) -> Result<Option<hub_core::skills::Change>, Error> {
+    if !copy || store.ledger.skills.empty() {
+        return Ok(None);
+    }
+    hub_adapters::skills::detach(paths, &store.ledger.skills).map(Some)
+}
+
+pub(super) struct Options<'a> {
+    pub server: Option<&'a str>,
+    pub policy: Policy,
+    pub inherit: bool,
+    pub skills: Option<hub_core::skills::Change>,
+    pub dry: bool,
+}
+
+pub(super) fn execute(
+    paths: &HostPaths,
+    mut store: Store<'_>,
+    options: Options<'_>,
+    report: &mut hub_server::dto::Review,
+) -> Result<u8, Error> {
+    let Options {
+        server,
+        policy,
+        inherit,
+        skills,
+        dry,
+    } = options;
     let mut snapshot = store.applied_snapshot()?;
     let mut versions = Default::default();
     let mut actions = vec![];
@@ -105,11 +152,7 @@ fn detach(
     // staged mcp.toml, infer a target from a shim, or follow a moved alias.
     let targets = store.ledger.targets.clone();
     for (path, owner) in targets {
-        let has_choice = match server {
-            Some(name) => owner.choices.contains_key(&name.to_ascii_lowercase()),
-            None => !owner.choices.is_empty(),
-        };
-        if !has_choice && !owner.keys.keys().any(|k| selected(&owner, k, server)) {
+        if !hub_core::eject::targeted(&owner, server)? {
             continue;
         }
         let adapter = match owner.harness {
@@ -138,7 +181,7 @@ fn detach(
         let files = FileSecretStore::under_lock(paths, store.lock());
         let mut sensitive = false;
         for (key, owner) in &patch.before.keys {
-            if !selected(&patch.before, key, server) {
+            if !selected(&patch.before, key, server)? {
                 continue;
             }
             let live = session.entries.get(key).ok_or(Error::StaleTransaction)?;
@@ -153,7 +196,16 @@ fn detach(
                 && !inherit;
             let entry = native(id, live, &spec, policy, inherit, |uri| {
                 sensitive = true;
-                stored(&files, uri)
+                if dry {
+                    Ok(PLACEHOLDER.into())
+                } else {
+                    stored(&files, uri)
+                }
+            }).inspect_err(|err|{
+                if dry && matches!(err,Error::UnsupportedBinding){
+                    let label=match id { HarnessId::Claude=>"Claude Code", HarnessId::Codex=>"Codex", HarnessId::Antigravity=>"Antigravity" };
+                    report.notices.push(format!("{label} cannot represent these environment bindings. Choose another server or remove secret-bearing entries."));
+                }
             })?;
             session.runtime_before.insert(key.clone(), spec);
             patch.after.keys.remove(key);
@@ -188,7 +240,9 @@ fn detach(
             }
         }
         adapter.check_managed(&patch)?;
-        session.check_version(&patch, &mut versions)?;
+        if !dry {
+            session.check_version(&patch, &mut versions)?;
+        }
         let mut install = Install::new(sensitive);
         if sensitive && id == HarnessId::Codex {
             let mut masked = patch.clone();
@@ -200,6 +254,11 @@ fn detach(
         } else if !patch.edits.is_empty() {
             adapter.prepare_patch(session.raw.as_deref(), &mut patch)?;
         }
+        let mut row = super::review::summary(&session, &patch, !dry);
+        if dry {
+            super::review::project(&mut row, &patch, true)?;
+        }
+        report.harnesses.push(row);
         let mut history = patch.clone();
         let mut hashes = BTreeMap::new();
         for (key, edit) in &mut history.edits {
@@ -217,14 +276,25 @@ fn detach(
     if actions.is_empty() && server.is_some() {
         return Err(Error::NotSynced);
     }
-    let skills = if copy && !store.ledger.skills.empty() {
+    let skills = if let Some(change) = skills {
+        // All version probes have finished. Check the reviewed source
+        // digests before publishing any MCP or skill transaction.
+        if !dry {
+            hub_adapters::skills::verify_detach(paths, &change)?;
+        }
         let mut journal = Journal::new(vec![])?;
-        journal.skills = Some(hub_adapters::skills::detach(paths, &store.ledger.skills)?);
+        journal.skills = Some(change);
         journal.detached_skills = true;
         Some(journal.prepare()?)
     } else {
         None
     };
+    if manual {
+        report.notices.push("Antigravity does not expand variables. Replace <SET_IN_MCP_CONFIG> manually before use.".into());
+    }
+    if dry {
+        return Ok(0);
+    }
     if warn {
         environment_warning();
     }
@@ -245,6 +315,7 @@ fn detach(
     super::recover_preparation(paths, &mut store)?;
     for (session, patch, prepared) in actions {
         let journal = store.record_prepared(prepared)?;
+        report.transactions.push(journal.tx_id.clone());
         session.commit(
             &mut store,
             &journal.tx_id,
@@ -270,6 +341,7 @@ fn detach(
     if let Some(prepared) = skills {
         let journal = store.record_prepared(prepared)?;
         hub_adapters::skills::commit(paths, &mut store, &journal, false)?;
+        report.transactions.push(journal.tx_id.clone());
         println!("Detached managed skills in transaction {}.", journal.tx_id);
     }
     super::prune(paths, &mut store)?;
@@ -451,6 +523,7 @@ mod tests {
                 owner.keys.insert(
                     "demo".into(),
                     Owner {
+                        alias_source: None,
                         sha256: adapter.canonical_hash(&entry),
                         last_tx: "prior".into(),
                     },

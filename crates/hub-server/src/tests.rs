@@ -41,6 +41,10 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         auth: Arc::new(Mutex::new(security::Auth::new(None))),
         overview: |_| Ok(dto::Overview::default()),
         adopt: |_, _| Ok(Default::default()),
+        transactions: |paths, _| {
+            let _guard = hub_core::fs::ProcessLock::try_existing(paths)?;
+            Ok(Default::default())
+        },
     };
     let launch = browser::issue(&app, true).unwrap();
     let file = fs::read_dir(&run)
@@ -190,6 +194,10 @@ fn owner(home: &tempfile::TempDir) -> App {
         auth: Arc::new(Mutex::new(security::Auth::new(None))),
         overview: |_| Ok(dto::Overview::default()),
         adopt: |_, _| Ok(Default::default()),
+        transactions: |paths, _| {
+            let _guard = hub_core::fs::ProcessLock::try_existing(paths)?;
+            Ok(Default::default())
+        },
     }
 }
 

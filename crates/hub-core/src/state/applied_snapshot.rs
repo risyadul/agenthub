@@ -407,6 +407,7 @@ mod tests {
         use serde_json::json;
         let entry = json!({"command":"tool"});
         let mut owner = Owner {
+            alias_source: None,
             sha256: canonical_hash(&entry, &[]),
             last_tx: "legacy".into(),
         };

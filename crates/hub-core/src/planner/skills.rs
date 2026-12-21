@@ -68,6 +68,15 @@ pub fn mounts(paths: &HostPaths, hub: &Config) -> Result<Vec<PathBuf>, Error> {
     Ok(result)
 }
 
+/// Mount indexes correspond to the declaration order returned by mounts.
+pub fn mount_include(hub: &Config, index: usize) -> Option<&Item> {
+    hub.document()
+        .get("skills")?
+        .get("external_sources")?
+        .get(index)?
+        .get("include")
+}
+
 pub fn inventory(
     paths: &HostPaths,
     hub: &Config,
@@ -87,9 +96,7 @@ pub fn inventory(
         }
         // A discovered mount names individual linked skills. Never expand
         // the trust boundary to arbitrary siblings on a subsequent sync.
-        let include = index
-            .checked_sub(1)
-            .and_then(|i| settings?.get("external_sources")?.get(i)?.get("include"));
+        let include = index.checked_sub(1).and_then(|i| mount_include(hub, i));
         let names = if let Some(include) = include {
             include
                 .as_array()
@@ -275,8 +282,9 @@ impl Plan {
             let root = before.roots.get(&id).ok_or(Error::InvalidState)?;
             for (name, link) in links {
                 skills::validate_name(name)?;
-                skills::preflight_parent(&root.join(name))?;
-                link.verify(&root.join(name))?;
+                let destination = root.join(name);
+                skills::preflight_parent(&destination)?;
+                link.verify_preflight(&destination, rollback)?;
                 if self.after.links.get(&id).and_then(|m| m.get(name)) != Some(link) {
                     if let Tier::ManagedCopy { hash } = &link.tier {
                         linker::preflight_removal(&root.join(name), hash)?

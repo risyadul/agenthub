@@ -378,6 +378,21 @@ impl<'a> Store<'a> {
         Self::load(paths, ProcessLock::try_lock(paths)?)
     }
 
+    /// A fresh configuration can be previewed without creating process.lock.
+    /// Never interpret an existing ledger without its corresponding lock.
+    pub fn try_preview(paths: &'a HostPaths) -> Result<Option<Self>, Error> {
+        paths.check_secret_paths()?;
+        if let Some(lock) = ProcessLock::try_existing(paths)? {
+            return Self::load(paths, lock).map(Some);
+        }
+        for file in ["state.json", "applied-mcp.json"] {
+            if paths.runtime_destination(Path::new(file))?.try_exists()? {
+                return Err(Error::LockBusy);
+            }
+        }
+        Ok(None)
+    }
+
     fn load(paths: &'a HostPaths, lock: ProcessLock) -> Result<Self, Error> {
         let (original, ledger) = Ledger::read_for_preview(paths)?;
         Ok(Self {
@@ -933,6 +948,13 @@ impl<'a> Store<'a> {
         Ok(journal)
     }
 
+    /// Validate the target provenance before trying current replay rules.
+    /// Legacy entries can be unsafe to replay even when their history is valid.
+    pub fn rollback_candidate(&self, tx: &str) -> Result<Journal, Error> {
+        self.history_metadata(tx)?;
+        self.journal(tx)
+    }
+
     fn history_metadata(&self, tx: &str) -> Result<Option<HistoryMetadata>, Error> {
         let other = history::<HistoryMetadata>(self.paths, tx)?;
         if let Some(file) = &other {
@@ -1187,6 +1209,7 @@ mod tests {
         owner.keys.insert(
             "demo".into(),
             crate::state::Owner {
+                alias_source: None,
                 sha256: canonical_hash(&old, &[]),
                 last_tx: "old".into(),
             },

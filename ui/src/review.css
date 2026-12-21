@@ -1,0 +1,192 @@
+.review-tabs,
+.collision,
+.eject-layout {
+  display: grid;
+  gap: 14px;
+}
+.review-tabs {
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+.review-tabs button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px;
+  background: var(--surface);
+  font-weight: 650;
+  border: 1px solid var(--input-line);
+  border-radius: var(--btn);
+}
+.review-tabs small {
+  margin-left: auto;
+}
+.review-tabs button[aria-pressed='true'] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--accent);
+  background: var(--soft);
+}
+.review-tabs button[aria-pressed='true'] small {
+  color: var(--accent);
+  background: var(--surface);
+}
+.collision {
+  padding: 20px;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) 190px;
+  background: color-mix(in srgb, #f7a12f 11%, var(--surface));
+  border-radius: var(--radius);
+}
+.collision > svg {
+  color: var(--alert);
+}
+.collision label {
+  grid-column: 2/-1;
+}
+.collision input {
+  background: var(--surface);
+  border-color: var(--input-line);
+  margin-top: 6px;
+}
+.collision select {
+  margin: 0;
+}
+.patch {
+  max-width: 100%;
+  min-width: 0;
+  background: var(--rail);
+  color: var(--ink);
+  font: 13px/1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+  padding: 10px 0;
+}
+.patch span {
+  display: block;
+  padding: 0 14px;
+}
+.patch .context {
+  color: var(--dim);
+}
+.patch .added {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 7%, var(--surface));
+}
+.patch .removed {
+  color: var(--alert);
+  background: color-mix(in srgb, #f7a12f 10%, var(--surface));
+}
+.rollback label,
+.eject-layout > *,
+.eject-layout label,
+.eject fieldset,
+.eject article {
+  min-width: 0;
+}
+.popup.eject {
+  width: 1000px;
+  max-width: 94vw;
+  max-height: 92dvh;
+}
+.eject-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
+  gap: 28px;
+}
+.native {
+  padding: 18px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  max-height: 530px;
+  overflow: auto;
+}
+.native h3,
+.guide h3 {
+  margin: 0;
+}
+.native .patch {
+  font-size: 12px;
+  margin-block: 8px;
+}
+.native summary {
+  color: var(--accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+.policy-option {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 12px;
+  padding-block: 10px;
+  cursor: pointer;
+}
+.policy-option input {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--input-line);
+  border-radius: 50%;
+  margin-top: 2px;
+}
+.policy-option input:checked {
+  border: 5px solid var(--accent);
+}
+.policy-option span span {
+  display: block;
+  color: var(--dim);
+  font-size: 13px;
+}
+@media (max-width: 830px) {
+  .eject-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .native {
+    max-height: none;
+  }
+  .popup.eject {
+    padding: 18px;
+  }
+}
+@media (max-width: 640px) {
+  .review-tabs {
+    gap: 6px;
+    grid-template-columns: 1fr;
+  }
+  .review-tabs button {
+    padding: 9px 12px;
+  }
+  .collision {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 14px;
+  }
+  .collision select,
+  .collision label {
+    grid-column: 1/-1;
+  }
+  .patch {
+    font-size: 12px;
+  }
+  .native {
+    padding: 12px;
+  }
+  .rollback select {
+    font-size: 13px;
+  }
+}
+/* Keep disabled actions legible without the active button fill. */
+[data-slot='button']:disabled {
+  opacity: 1;
+  background: var(--rail);
+  color: var(--dim);
+  border-color: var(--input-line);
+}
+.transaction-id {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: all;
+  margin-top: -9px;
+}

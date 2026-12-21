@@ -135,6 +135,46 @@ fn probe() {
     fs::write("observed", values.join("/")).unwrap();
 }
 
+// fs::copy has closed its writer, but a concurrent fork can retain the
+// writable descriptor until exec. Only retry a refused launch, never a
+// nonzero exit from a command that has already run.
+fn launch_copy(
+    mut launch: impl FnMut() -> std::io::Result<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "linux")]
+    for millis in [1, 2, 4, 8, 16, 32, 64, 128] {
+        match launch() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
+            result => return result,
+        }
+    }
+    launch()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn copied_cli_recovers_after_last_writer_closes() {
+    let f = Fixture::new();
+    let path = f.home.path().join("agenthub");
+    fs::copy(env!("CARGO_BIN_EXE_agenthub"), &path).unwrap();
+    let mut writer = Some(fs::OpenOptions::new().write(true).open(&path).unwrap());
+    let mut command = Command::new(&path);
+    command.arg("--version");
+    let output = launch_copy(|| {
+        let result = command.output();
+        if writer.take().is_some() {
+            assert!(result
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy));
+        }
+        result
+    })
+    .unwrap();
+    assert!(output.status.success());
+}
+
 fn prepare(f: &Fixture, custom: bool, canary: &str) -> PathBuf {
     let root = f.home.path();
     let data = if custom {
@@ -183,16 +223,16 @@ secret_headers={{First='secret://demo/one',Second='env://INPUT'}}"#
         fs::create_dir(&bin).unwrap();
         let exe = bin.join(format!("agenthub{}", std::env::consts::EXE_SUFFIX));
         fs::copy(env!("CARGO_BIN_EXE_agenthub"), &exe).unwrap();
-        let output = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .env_clear()
             .envs(
                 f.command(&[])
                     .get_envs()
                     .filter_map(|(key, value)| Some((key, value?))),
             )
-            .args(["sync", "--data-dir", dir])
-            .output()
-            .unwrap();
+            .args(["sync", "--data-dir", dir]);
+        let output = launch_copy(|| command.output()).unwrap();
         assert!(output.status.success(), "{output:?}");
     } else {
         f.run(&["sync", "--data-dir", dir], 0);

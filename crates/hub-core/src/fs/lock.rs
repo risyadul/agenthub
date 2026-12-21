@@ -35,7 +35,7 @@ impl Drop for ProcessLock {
 impl ProcessLock {
     /// Reuse the transaction lock for nested secret and snapshot updates.
     pub fn verify(&self, paths: &HostPaths) -> Result<(), Error> {
-        paths.create_data_dir()?;
+        paths.verify_data_dir()?;
         let parent = platform::Parent::pin(paths.data_dir())?;
         if !parent.matches(LOCK_NAME.as_ref(), self.id)? {
             return Err(Error::PathChanged);
@@ -143,6 +143,18 @@ impl ProcessLock {
 mod tests {
     use super::*;
     use crate::{permissions::assert_private_file, HostEnv};
+    #[cfg(unix)]
+    #[test]
+    fn preview_cannot_recreate_a_moved_data_root() {
+        let home = crate::private_tempdir();
+        let paths = HostPaths::resolve(&HostEnv::isolated(home.path())).unwrap();
+        drop(ProcessLock::lock(&paths).unwrap());
+        let lock = ProcessLock::try_existing(&paths).unwrap().unwrap();
+        std::fs::rename(paths.data_dir(), home.path().join("moved")).unwrap();
+        assert!(lock.verify(&paths).is_err());
+        assert!(!paths.data_dir().exists());
+    }
+
     #[test]
     fn contention_and_release() {
         let temp = crate::private_tempdir();

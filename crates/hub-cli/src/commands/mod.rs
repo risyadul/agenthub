@@ -3,6 +3,8 @@ pub mod doctor;
 pub mod eject;
 pub mod init;
 mod mcp_headers;
+mod review;
+mod revision;
 pub mod rollback;
 mod run_mcp;
 pub mod runtime;
@@ -145,10 +147,16 @@ impl<'a> Session<'a> {
         store: &mut Store<'_>,
         choices: &BTreeMap<String, Resolution>,
     ) -> Result<Vec<(Self, Plan)>, Error> {
-        let hub = Config::parse(
-            Kind::Hub,
-            &fs::read_to_string(paths.config_dir().join("hub.toml"))?,
-        )?;
+        Self::scoped_plans(paths, Some(store), choices, &BTreeMap::new())
+    }
+
+    fn scoped_plans(
+        paths: &'a HostPaths,
+        mut store: Option<&mut Store<'_>>,
+        choices: &BTreeMap<String, Resolution>,
+        scoped: &review::Choices,
+    ) -> Result<Vec<(Self, Plan)>, Error> {
+        let hub = hub_adapters::skills::hub_config(paths)?;
         // Preserve the existing Claude-only default. A new adapter must
         // never expand the write scope of an existing installation.
         let enabled = match hub.document().get("enabled_harnesses") {
@@ -179,14 +187,18 @@ impl<'a> Session<'a> {
             .filter(|a| enabled.contains(&a.id().name()))
             .collect::<Vec<_>>();
         let multiple = adapters.len() > 1;
-        let stored = store.applied_snapshot()?;
+        let stored = store
+            .as_ref()
+            .map(|s| s.applied_snapshot())
+            .transpose()?
+            .flatten();
         let migrating = stored.is_none();
-        if migrating && store.ledger.snapshot_required {
+        if migrating && store.as_ref().is_some_and(|s| s.ledger.snapshot_required) {
             return Err(Error::InvalidState);
         }
         let mut snapshot = stored.unwrap_or_else(|| AppliedSnapshot::empty(paths));
         for &adapter in adapters {
-            let mut session = Self::open(paths, store, adapter)?;
+            let mut session = Self::read(paths, store.as_deref_mut(), adapter)?;
             if !targets.insert(session.path.clone()) {
                 return Err(Error::InvalidDestination);
             }
@@ -239,6 +251,22 @@ impl<'a> Session<'a> {
             } else {
                 selected.clone_from(choices);
                 used.extend(choices.keys().cloned());
+            }
+            if let Some(local) = scoped.get(&adapter.id()) {
+                let baseline = adapter
+                    .target(session.path.clone(), &session.entries, &session.ownership)
+                    .sync(desired.clone(), &BTreeMap::new())?;
+                for (selector, decision) in local {
+                    let id = baseline
+                        .collisions
+                        .iter()
+                        .map(|c| c.source_key())
+                        .find(|name| name == selector || revision::handle(name) == *selector)
+                        .ok_or(Error::InvalidCollision)?;
+                    if selected.insert(id, decision.clone()).is_some() {
+                        return Err(Error::InvalidCollision);
+                    }
+                }
             }
             let mut native = Entries::new();
             let exe = std::env::current_exe()?;
@@ -295,7 +323,11 @@ impl<'a> Session<'a> {
                 return Err(Error::InvalidCollision);
             }
         }
-        if used.len() != choices.len() {
+        if used.len() != choices.len()
+            || scoped
+                .keys()
+                .any(|id| !plans.iter().any(|(s, _)| s.adapter.id() == *id))
+        {
             return Err(Error::InvalidCollision);
         }
         Ok(plans)
@@ -306,15 +338,27 @@ impl<'a> Session<'a> {
         store: &mut Store<'_>,
         adapter: &'static dyn HarnessAdapter,
     ) -> Result<Self, Error> {
+        Self::read(paths, Some(store), adapter)
+    }
+    fn read(
+        paths: &'a HostPaths,
+        store: Option<&mut Store<'_>>,
+        adapter: &'static dyn HarnessAdapter,
+    ) -> Result<Self, Error> {
         let path = adapter.target_path(paths)?;
         let raw = read_target(&path)?;
         let read = adapter.read_target(raw.as_deref())?;
-        let ownership = store.verified_ownership(
-            &path,
-            adapter.id(),
-            &read.entries,
-            adapter.capabilities().app_mutable_subfields,
-        )?;
+        let ownership = store
+            .map(|store| {
+                store.verified_ownership(
+                    &path,
+                    adapter.id(),
+                    &read.entries,
+                    adapter.capabilities().app_mutable_subfields,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             paths,
             adapter,
