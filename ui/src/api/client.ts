@@ -1,26 +1,26 @@
-import type { Doctor, Exchange, Overview, Session, Tab } from './generated'
+import type { Doctor, Overview, Session } from './generated'
 
 const storageKey = 'agenthub.session'
 export const hasSession = () => !!sessionStorage.getItem(storageKey)
 
 export class StoreBusy extends Error {}
 
-async function request(path: string, body?: Exchange | Tab) {
+async function request(path: string, body?: object, method = body ? 'POST' : 'GET') {
   const token = sessionStorage.getItem(storageKey)
   const response = await fetch('/api/v1/' + path, {
-    method: body ? 'POST' : 'GET',
+    method,
     credentials: 'omit',
     redirect: 'error',
     keepalive: path === 'auth/close',
     headers: {
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body && { 'Content-Type': 'application/json', 'X-AgentHub-CSRF': '1' }),
       ...(token && path !== 'auth/exchange' && { Authorization: 'Bearer ' + token }),
     },
     body: JSON.stringify(body),
   })
   if (response.status === 401 && token === sessionStorage.getItem(storageKey))
     sessionStorage.removeItem(storageKey)
-  if (response.status === 503) throw new StoreBusy()
+  if (response.status === 503 || response.status === 409) throw new StoreBusy()
   if (!response.ok) throw new Error('Request failed')
   return response
 }
@@ -56,4 +56,8 @@ export function registerTab(disconnected: () => void) {
     window.removeEventListener('pagehide', close)
     window.removeEventListener('pageshow', restore)
   }
+}
+
+export async function api<T = void>(path: string, method = 'GET', body?: object): Promise<T> {
+  return (await request(path, body, method)).json()
 }

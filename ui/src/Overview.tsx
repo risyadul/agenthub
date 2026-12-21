@@ -7,6 +7,8 @@ import {
   Clock3,
   FileDiff,
   LayoutGrid,
+  Import,
+  Unplug,
   Monitor,
   Moon,
   RefreshCw,
@@ -17,6 +19,9 @@ import {
 import { Button } from '@/components/ui/button'
 import { Brand, Mark, Traces } from './Art'
 import type { Harness, Overview } from './api/generated'
+import { McpView } from './views/McpView'
+import { SkillsView } from './views/SkillsView'
+import { ImportView } from './views/ImportView'
 import { doctor } from './api/client'
 import { count, groups, inventory, labels, type Group } from './inventory'
 
@@ -48,9 +53,15 @@ export function Dashboard({
   data: Overview
   dark: boolean
   toggle: () => void
-  refresh: () => void
+  refresh: () => Promise<void>
 }) {
-  const rows = data.harnesses
+  const [view, setView] = useState('Overview')
+  const [version, reload] = useState(0)
+  function navigate(name: string) {
+    setView(name)
+    window.scrollTo(0, 0)
+  }
+  const rows = data.initialized ? data.harnesses : []
   const affected = rows.filter((r) => r.pending.length).length
   const pending = inventory(rows, 'pending').length
   const dialog = useRef<HTMLDialogElement>(null)
@@ -97,17 +108,31 @@ export function Dashboard({
         <div className="bar">
           <Brand />
           <nav aria-label="Dashboard">
-            <button aria-current="page" onClick={() => window.scrollTo(0, 0)}>
-              <LayoutGrid />
-              Overview
-            </button>
-            {(Object.keys(groups) as Group[]).map((group) => {
-              const Icon = icons[group]
+            {Object.entries({
+              Overview: LayoutGrid,
+              MCP: Boxes,
+              Skills: BookOpen,
+              Import,
+              Sync: FileDiff,
+              Eject: Unplug,
+            }).map(([name, Icon]) => {
+              const group =
+                name === 'MCP'
+                  ? 'servers'
+                  : name === 'Skills'
+                    ? 'skills'
+                    : name === 'Sync'
+                      ? 'pending'
+                      : null
               return (
-                <button key={group} onClick={() => list(group)}>
+                <button
+                  key={name}
+                  aria-current={name === view ? 'page' : undefined}
+                  onClick={() => navigate(name)}
+                >
                   <Icon />
-                  {group === 'pending' ? 'Pending' : groups[group]}
-                  <small>{inventory(rows, group).length}</small>
+                  {name}
+                  {group && <small>{inventory(rows, group).length}</small>}
                 </button>
               )
             })}
@@ -130,11 +155,28 @@ export function Dashboard({
       <main>
         <div className="page-title between">
           <div>
-            <h1>Overview</h1>
-            <p>Managed servers and skills on this device</p>
+            <h1>{{ MCP: 'MCP servers', Import: 'First-run import' }[view] ?? view}</h1>
+            <p>
+              {
+                {
+                  Overview: 'Managed servers and skills on this device',
+                  MCP: 'Configure a connection and choose where it runs.',
+                  Skills: 'Choose which harnesses can use each skill.',
+                  Import: 'Review existing connections and skills before importing.',
+                  Sync: 'Preview pending changes.',
+                  Eject: 'Return to standalone harness configurations.',
+                }[view]
+              }
+            </p>
           </div>
           <div className="flex gap-3">
-            <Button className="secondary" onClick={refresh}>
+            <Button
+              className="secondary"
+              onClick={async () => {
+                await refresh()
+                reload((v) => v + 1)
+              }}
+            >
               <RefreshCw />
               Refresh
             </Button>
@@ -144,109 +186,132 @@ export function Dashboard({
             </Button>
           </div>
         </div>
-        <section className="banner">
-          <Traces />
-          <h2>
-            {!data.initialized
-              ? 'Set up AgentHub'
-              : !rows.length
-                ? 'No harnesses enabled'
-                : pending
-                  ? count(pending, 'pending change')
-                  : 'No pending changes'}
-          </h2>
-          <p>
-            {!data.initialized ? (
-              <>
-                Run <code>agenthub init</code> in your terminal, then refresh.
-              </>
-            ) : !rows.length ? (
-              'Choose harnesses in hub.toml, then refresh.'
-            ) : pending ? (
-              'Review updates for ' +
-              affected +
-              (affected === 1 ? ' harness' : ' harnesses') +
-              ' before syncing.'
-            ) : (
-              'Your managed servers are up to date.'
-            )}
-          </p>
-          {rows.length > 0 && (
-            <Button className="primary" onClick={() => list('pending')}>
-              {pending ? 'Review changes' : 'View sync status'}
-              <ArrowRight />
-            </Button>
-          )}
-        </section>
-        {rows.length > 0 && (
+        {view === 'MCP' ? (
+          <McpView key={version} refresh={refresh} />
+        ) : view === 'Skills' ? (
+          <SkillsView key={version} refresh={refresh} />
+        ) : view === 'Import' ? (
+          <ImportView key={version} refresh={refresh} />
+        ) : view === 'Sync' || view === 'Eject' ? (
+          <section className="panel box">
+            <h2>{view} in the terminal</h2>
+            <p>
+              Dashboard controls are coming soon. Run{' '}
+              <code>{view === 'Sync' ? 'agenthub sync --dry-run' : 'agenthub eject --help'}</code>{' '}
+              to review your options.
+            </p>
+            {view === 'Sync' && <Items group="pending" rows={rows} />}
+          </section>
+        ) : (
           <>
-            <section className="harnesses">
+            <section className="banner">
+              <Traces />
               <h2>
-                Harnesses <small>{rows.length}</small>
+                {!data.initialized
+                  ? 'Set up AgentHub'
+                  : !rows.length
+                    ? 'No harnesses enabled'
+                    : pending
+                      ? count(pending, 'pending change')
+                      : 'No pending changes'}
               </h2>
-              <div className="panel">
-                {rows.map((row) => (
-                  <button
-                    className="harness"
-                    key={row.id}
-                    onClick={() =>
-                      show(
-                        labels[row.id] + ' assignments',
-                        <>
-                          {(['servers', 'skills', 'pending'] as const).map((group) => (
-                            <section key={group}>
-                              <h3>{groups[group]}</h3>
-                              <Items group={group} rows={[row]} />
-                            </section>
-                          ))}
-                        </>,
-                      )
-                    }
-                  >
-                    <span className="flex items-center gap-3">
-                      <Mark index={Object.keys(labels).indexOf(row.id)} />
-                      <strong>{labels[row.id]}</strong>
-                    </span>
-                    <span>{count(row.servers.length, 'server')}</span>
-                    <span>{count(row.skills.length, 'skill')}</span>
-                    {row.pending.length ? (
-                      <span className="status waiting">
-                        <Clock3 />
-                        {row.pending.length} pending
-                      </span>
-                    ) : (
-                      <span className="status">
-                        <CircleCheck />
-                        In sync
-                      </span>
-                    )}
-                    <ArrowRight className="more" />
-                  </button>
-                ))}
-              </div>
+              <p>
+                {!data.initialized ? (
+                  <>Import existing servers and skills, or add your first MCP server.</>
+                ) : !rows.length ? (
+                  'Choose harnesses in hub.toml, then refresh.'
+                ) : pending ? (
+                  'Review updates for ' +
+                  affected +
+                  (affected === 1 ? ' harness' : ' harnesses') +
+                  ' before syncing.'
+                ) : (
+                  'Your managed servers are up to date.'
+                )}
+              </p>
+              {!data.initialized && (
+                <Button className="primary" onClick={() => navigate('Import')}>
+                  Review import <ArrowRight />
+                </Button>
+              )}
+              {rows.length > 0 && (
+                <Button className="primary" onClick={() => list('pending')}>
+                  {pending ? 'Review changes' : 'View sync status'}
+                  <ArrowRight />
+                </Button>
+              )}
             </section>
-            <div className="inventory">
-              {(['servers', 'skills'] as const).map((group) => (
-                <section key={group}>
-                  <div className="between">
-                    <h2>
-                      {groups[group]} <small>{inventory(rows, group).length}</small>
-                    </h2>
-                    <button
-                      className="text-action"
-                      onClick={() => list(group)}
-                      aria-label={'View all ' + groups[group]}
-                    >
-                      View all
-                      <ArrowRight />
-                    </button>
-                  </div>
+            {rows.length > 0 && (
+              <>
+                <section className="harnesses">
+                  <h2>
+                    Harnesses <small>{rows.length}</small>
+                  </h2>
                   <div className="panel">
-                    <Items rows={rows} group={group} limit={3} />
+                    {rows.map((row) => (
+                      <button
+                        className="harness"
+                        key={row.id}
+                        onClick={() =>
+                          show(
+                            labels[row.id] + ' assignments',
+                            <>
+                              {(['servers', 'skills', 'pending'] as const).map((group) => (
+                                <section key={group}>
+                                  <h3>{groups[group]}</h3>
+                                  <Items group={group} rows={[row]} />
+                                </section>
+                              ))}
+                            </>,
+                          )
+                        }
+                      >
+                        <span className="flex items-center gap-3">
+                          <Mark index={Object.keys(labels).indexOf(row.id)} />
+                          <strong>{labels[row.id]}</strong>
+                        </span>
+                        <span>{count(row.servers.length, 'server')}</span>
+                        <span>{count(row.skills.length, 'skill')}</span>
+                        {row.pending.length ? (
+                          <span className="status waiting">
+                            <Clock3 />
+                            {row.pending.length} pending
+                          </span>
+                        ) : (
+                          <span className="status">
+                            <CircleCheck />
+                            In sync
+                          </span>
+                        )}
+                        <ArrowRight className="more" />
+                      </button>
+                    ))}
                   </div>
                 </section>
-              ))}
-            </div>
+                <div className="inventory">
+                  {(['servers', 'skills'] as const).map((group) => (
+                    <section key={group}>
+                      <div className="between">
+                        <h2>
+                          {groups[group]} <small>{inventory(rows, group).length}</small>
+                        </h2>
+                        <button
+                          className="text-action"
+                          onClick={() => list(group)}
+                          aria-label={'View all ' + groups[group]}
+                        >
+                          View all
+                          <ArrowRight />
+                        </button>
+                      </div>
+                      <div className="panel">
+                        <Items rows={rows} group={group} limit={3} />
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              </>
+            )}
           </>
         )}
       </main>

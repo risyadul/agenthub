@@ -4,6 +4,7 @@
 @import '@fontsource/ibm-plex-mono/latin-400.css';
 @import './relay.css';
 @import './small.css';
+@import './views.css';
 @layer base {
   :root {
     --mono: 'IBM Plex Mono', monospace;

@@ -116,7 +116,7 @@ impl Server {
         let host = &self.host;
         let mut socket = TcpStream::connect(host).unwrap();
         let body = serde_json::json!({"nonce":self.code}).to_string();
-        write!(socket,"POST /api/v1/auth/exchange HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        write!(socket,"POST /api/v1/auth/exchange HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-AgentHub-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         let json = |response: &str| {

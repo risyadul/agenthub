@@ -239,19 +239,8 @@ fn direct_legacy_owner(paths: &HostPaths, path: &Path) -> Result<HarnessId, Erro
     Err(Error::UnverifiedOwnership)
 }
 
-impl<'a> Store<'a> {
-    pub fn open(paths: &'a HostPaths) -> Result<Self, Error> {
-        paths.check_secret_paths()?;
-        Self::load(paths, ProcessLock::lock(paths)?)
-    }
-
-    /// Read-only dashboard requests must not queue behind a transaction.
-    pub fn try_open(paths: &'a HostPaths) -> Result<Self, Error> {
-        paths.check_secret_paths()?;
-        Self::load(paths, ProcessLock::try_lock(paths)?)
-    }
-
-    fn load(paths: &'a HostPaths, lock: ProcessLock) -> Result<Self, Error> {
+impl Ledger {
+    fn read_for_preview(paths: &HostPaths) -> Result<(Option<Vec<u8>>, Self), Error> {
         let original = read(paths, Path::new("state.json"))?;
         let mut ledger: Ledger = original
             .as_deref()
@@ -306,27 +295,24 @@ impl<'a> Store<'a> {
                 return Err(Error::InvalidState);
             }
         }
-        Ok(Self {
-            dirty: false,
-            discard_on_save: None,
-            paths,
-            lock,
-            original,
-            preview_snapshot: None,
-            ledger,
-        })
+        Ok((original, ledger))
     }
 
-    /// Resolve only the selected target. Unrelated path-only records must
-    /// survive saves, retention and recovery without acquiring a harness.
-    pub fn verified_ownership(
+    /// Load ownership without creating a process lock, repairing a journal,
+    /// or persisting any inferred legacy harness bindings.
+    pub fn preview(paths: &HostPaths) -> Result<Self, Error> {
+        Self::read_for_preview(paths).map(|(_, ledger)| ledger)
+    }
+
+    pub fn project_ownership(
         &mut self,
+        paths: &HostPaths,
         path: &Path,
         harness: HarnessId,
         entries: &Entries,
         mutable: &[&str],
     ) -> Result<Ownership, Error> {
-        let Some(owner) = self.ledger.targets.get_mut(path) else {
+        let Some(owner) = self.targets.get_mut(path) else {
             return Ok(Ownership::default());
         };
         if let Some(bound) = owner.harness {
@@ -341,8 +327,8 @@ impl<'a> Store<'a> {
 
         let mut retained = BTreeMap::new();
         let mut witnessed = false;
-        for tx in &self.ledger.active {
-            let Some(target) = journal_target(self.paths, tx)? else {
+        for tx in &self.active {
+            let Some(target) = journal_target(paths, tx)? else {
                 if owner.keys.values().any(|k| &k.last_tx == tx) {
                     return Err(Error::UnverifiedOwnership);
                 }
@@ -370,14 +356,60 @@ impl<'a> Store<'a> {
         }
         // A current path is only a candidate. It may have been reused after
         // the old link was retired. Verify all keys before granting ownership.
-        if (inferred && direct_legacy_owner(self.paths, path)? != harness)
+        if (inferred && direct_legacy_owner(paths, path)? != harness)
             || !owner.drift(entries, mutable).is_empty()
         {
             return Err(Error::UnverifiedOwnership);
         }
         owner.harness = Some(harness);
-        self.dirty = true;
         Ok(owner.clone())
+    }
+}
+
+impl<'a> Store<'a> {
+    pub fn open(paths: &'a HostPaths) -> Result<Self, Error> {
+        paths.check_secret_paths()?;
+        Self::load(paths, ProcessLock::lock(paths)?)
+    }
+
+    /// Read-only dashboard requests must not queue behind a transaction.
+    pub fn try_open(paths: &'a HostPaths) -> Result<Self, Error> {
+        paths.check_secret_paths()?;
+        Self::load(paths, ProcessLock::try_lock(paths)?)
+    }
+
+    fn load(paths: &'a HostPaths, lock: ProcessLock) -> Result<Self, Error> {
+        let (original, ledger) = Ledger::read_for_preview(paths)?;
+        Ok(Self {
+            dirty: false,
+            discard_on_save: None,
+            paths,
+            lock,
+            original,
+            preview_snapshot: None,
+            ledger,
+        })
+    }
+
+    /// Resolve only the selected target. Unrelated path-only records must
+    /// survive saves, retention and recovery without acquiring a harness.
+    pub fn verified_ownership(
+        &mut self,
+        path: &Path,
+        harness: HarnessId,
+        entries: &Entries,
+        mutable: &[&str],
+    ) -> Result<Ownership, Error> {
+        let unbound = self
+            .ledger
+            .targets
+            .get(path)
+            .is_some_and(|owner| owner.harness.is_none());
+        let owner = self
+            .ledger
+            .project_ownership(self.paths, path, harness, entries, mutable)?;
+        self.dirty |= unbound && owner.harness.is_some();
+        Ok(owner)
     }
 
     /// Validate the pending transaction against both sides of the ledger

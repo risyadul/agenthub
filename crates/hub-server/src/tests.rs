@@ -40,6 +40,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         runtime,
         auth: Arc::new(Mutex::new(security::Auth::new(None))),
         overview: |_| Ok(dto::Overview::default()),
+        adopt: |_, _| Ok(Default::default()),
     };
     let launch = browser::issue(&app, true).unwrap();
     let file = fs::read_dir(&run)
@@ -95,6 +96,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
             .header("host", host)
             .header("origin", origin)
             .header("sec-fetch-site", site)
+            .header("x-agenthub-csrf", "1")
             .header("content-type", mime)
             .body(Body::from(json!({"nonce":nonce}).to_string()))
             .unwrap()
@@ -136,6 +138,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
         let req = Request::post(format!("/api/v1/auth/{path}"))
             .header("host", host)
             .header("origin", origin)
+            .header("x-agenthub-csrf", "1")
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {session}"))
             .body(Body::from(r#"{"tab_id":"test"}"#))
@@ -145,6 +148,7 @@ async fn guarded_bootstrap_replay_expiry_and_private_launcher() {
     let admin = Request::post("/api/v1/auth/bootstrap")
         .header("host", host)
         .header("origin", origin)
+        .header("x-agenthub-csrf", "1")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {session}"))
         .body(Body::from("true"))
@@ -185,6 +189,7 @@ fn owner(home: &tempfile::TempDir) -> App {
         runtime: Arc::new(runtime),
         auth: Arc::new(Mutex::new(security::Auth::new(None))),
         overview: |_| Ok(dto::Overview::default()),
+        adopt: |_, _| Ok(Default::default()),
     }
 }
 
@@ -266,3 +271,5 @@ async fn reuse_retries_against_new_generation_and_launches_private_file() {
     app.auth.lock().unwrap().pending.clear();
     assert!(!requesting());
 }
+
+mod editor;

@@ -44,9 +44,10 @@ fn secret_flag(flag: &str) -> bool {
         .any(|part| name.contains(part))
 }
 
-// Distinguish lower-case, multi-word option syntax from opaque arguments.
+// The exception is only for option names. A trailing '=' without an
+// assignment value can be padding on an opaque token.
 static LONG_OPTION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}=?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^--[a-z]+[0-9]{0,2}([-_][a-z]+){2,}$").unwrap());
 
 fn opaque(word: &str) -> bool {
     word.len() >= 24
@@ -58,6 +59,27 @@ static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+/-]+={0
 static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^ \t\r\n"<>]+"#).unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u:\bbearer)[ \t]+").unwrap());
+
+// Match the assignment grammar in ui/src/lib/stdio.ts. LONG_OPTION only
+// exempts known name shapes from opacity checks. Never strip an unchecked
+// name, or a separator that could be terminal padding.
+fn checked_operand(mut arg: &str) -> Option<&str> {
+    static OPTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^--[A-Za-z][A-Za-z0-9_-]*$").unwrap());
+    while let Some((name, value)) = arg.split_once('=') {
+        if !OPTION.is_match(name) || value.is_empty() || value.starts_with('=') {
+            break;
+        }
+        if secret_flag(name) || sensitive_word(name) {
+            return None;
+        }
+        if secret_flag(flag_name(value)) || attached_short(value) {
+            return None;
+        }
+        arg = value;
+    }
+    Some(arg)
+}
 
 fn sensitive_word(token: &str) -> bool {
     opaque(token)
@@ -148,6 +170,9 @@ pub(crate) fn safe_inline(input: &str, argument: bool) -> bool {
     }) {
         return false;
     }
+    let Some(input) = checked_operand(input) else {
+        return false;
+    };
     if let Some((scheme, rest)) = input.split_once("://") {
         if sensitive_segment(scheme)
             || input.contains(['@', '?', '#'])
@@ -216,7 +241,11 @@ fn scalar(input: &str) -> String {
     if BEARER.is_match(input) || PREFIXES.iter().any(|p| input.starts_with(p)) {
         return MASK.into();
     }
-    let mut output = String::new();
+    let Some(value) = checked_operand(input) else {
+        return MASK.into();
+    };
+    let mut output = input[..input.len() - value.len()].to_owned();
+    let input = value;
     let mut start = 0;
     for found in URL.find_iter(input) {
         output.push_str(&words(&input[start..found.start()]));

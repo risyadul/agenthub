@@ -1,6 +1,6 @@
 //! The original directories stay in place. Register verified copies using
 //! the normal managed-copy tier, with a single new canonical source.
-use super::names;
+use super::{names, Review};
 use crate::{
     config::Config,
     fs::CasFileWriter,
@@ -29,11 +29,22 @@ struct Candidate {
     label: &'static str,
     external: bool,
 }
+#[derive(serde::Serialize)]
+pub struct Group {
+    pub name: String,
+    pub copies: Vec<&'static str>,
+    pub diffs: Vec<String>,
+    pub external: bool,
+}
+
 #[derive(Default)]
 pub struct Skills {
+    pub groups: Vec<Group>,
+    pub review: Review,
+    broken: BTreeMap<(&'static str, String), (crate::skills::pinned::Entry, PathBuf)>,
     copies: Vec<(PathBuf, PathBuf, String)>,
     claims: State,
-    dangling: BTreeSet<(&'static str, String)>,
+    pub dangling: BTreeSet<(&'static str, String)>,
     pub notices: Vec<String>,
 }
 
@@ -69,6 +80,17 @@ impl Skills {
         hub: &mut Config,
         enabled: &BTreeSet<HarnessId>,
     ) -> Result<Self, Error> {
+        Self::choose(paths, hub, enabled, &Default::default(), None)
+    }
+
+    pub fn choose(
+        paths: &HostPaths,
+        hub: &mut Config,
+        enabled: &BTreeSet<HarnessId>,
+        choices: &BTreeMap<String, String>,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<Self, Error> {
+        let mut remaining = choices.clone();
         let mut plan = Self::default();
         let mut groups: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
         let roots = roots(paths)?;
@@ -127,6 +149,11 @@ impl Skills {
                             continue;
                         };
                         if !dest.try_exists()? {
+                            plan.review.observe(
+                                &serde_json::to_vec(&entry).map_err(|_| Error::InvalidSkill)?,
+                            );
+                            plan.review.observe(dest.as_os_str().as_encoded_bytes());
+                            plan.broken.insert((label, name.to_owned()), (entry, dest));
                             plan.dangling.insert((label, name.to_owned()));
                             plan.notices.push(format!("{label} {name} dangling link queued for cleanup. Review before removal."));
                             continue;
@@ -202,20 +229,56 @@ impl Skills {
             }
             let first = &candidates[0];
             let tree = tree_hash::import_tree(&first.source)?;
-            let mut drift = false;
+            let mut group = Group {
+                name: name.clone(),
+                copies: candidates.iter().map(|c| c.label).collect(),
+                diffs: vec![],
+                external: candidates.iter().any(|c| c.external),
+            };
+            let mut hashes = BTreeMap::from([(first.label, tree_hash::digest(&tree))]);
             for other in &candidates[1..] {
                 let next = tree_hash::import_tree(&other.source)?;
+                hashes.insert(other.label, tree_hash::digest(&next));
                 if tree != next
                     || (first.external || other.external) && first.source != other.source
                 {
-                    drift = true;
-                    drift_diff(&mut plan.notices, &name, first, other, &tree, &next)?;
+                    let diff = drift_diff(&mut plan.notices, &name, first, other, &tree, &next)?;
+                    group
+                        .diffs
+                        .push(format!("{} / {} {diff}", first.label, other.label));
                 }
             }
-            if drift {
+            for c in &candidates {
+                plan.review.observe(c.label.as_bytes());
+                plan.review.observe(c.source.as_os_str().as_encoded_bytes());
+                plan.review.observe(hashes[c.label].as_bytes());
+            }
+            let drift = !group.diffs.is_empty();
+            let external = group.external;
+            plan.groups.push(group);
+            if selected.is_some_and(|names| !names.contains(&name)) {
                 continue;
             }
-            let hash = tree_hash::digest(&tree);
+            if drift && selected.is_some() && !remaining.contains_key(&name) {
+                return Err(Error::SkillConflict);
+            }
+            let first = if drift {
+                let Some(choice) = remaining.remove(&name) else {
+                    continue;
+                };
+                // A different symlink cannot be claimed as pointing at this
+                // source. Leave conflicting mounts for manual resolution.
+                if external {
+                    return Err(Error::SkillConflict);
+                }
+                candidates
+                    .iter()
+                    .find(|c| c.label == choice)
+                    .ok_or(Error::InvalidSkill)?
+            } else {
+                first
+            };
+            let hash = &hashes[first.label];
             let source = if first.external {
                 let parent = first.source.parent().ok_or(Error::InvalidSkill)?;
                 additions
@@ -241,7 +304,10 @@ impl Skills {
                 let tier = if c.external {
                     linker::live_tier(&path)?
                 } else {
-                    Tier::ManagedCopy { hash: hash.clone() }
+                    // Keep the original intact until the next reviewed sync.
+                    Tier::ManagedCopy {
+                        hash: hashes[c.label].clone(),
+                    }
                 };
                 let link = Link {
                     source: source.clone(),
@@ -282,7 +348,60 @@ impl Skills {
         if !additions.is_empty() {
             register_mounts(hub, &existing_mounts, additions)?;
         }
+        if selected.is_some_and(|names| {
+            !names
+                .iter()
+                .all(|n| plan.groups.iter().any(|g| g.name == *n))
+        }) {
+            return Err(Error::SkillConflict);
+        }
+        if !remaining.is_empty() {
+            return Err(Error::InvalidSkill);
+        }
         Ok(plan)
+    }
+
+    /// Only remove explicitly selected links from the current scan. Recheck
+    /// the pinned entry and its destination immediately before unlinking.
+    pub fn cleanup(
+        &mut self,
+        paths: &HostPaths,
+        selected: &[(String, String)],
+    ) -> Result<(), Error> {
+        let roots = roots(paths)?;
+        let mut pending = vec![];
+        for (label, name) in selected {
+            let &(id, _, ref root) = roots
+                .iter()
+                .find(|(id, _, _)| id == label)
+                .ok_or(Error::InvalidSkill)?;
+            if !self.dangling.remove(&(id, name.clone())) {
+                return Err(Error::SkillConflict);
+            }
+            let parent = Dir::new(root)?;
+            let leaf = name.as_ref();
+            let entry = parent.entry(leaf)?;
+            if entry.kind != Kind::Link {
+                return Err(Error::SkillConflict);
+            }
+            let dest = skills::canonical_direct(&root.join(parent.read_link(leaf)?))?;
+            if self.broken.get(&(id, name.clone())) != Some(&(entry, dest.clone())) {
+                return Err(Error::SkillConflict);
+            }
+            skills::direct(&dest)?;
+            if dest.try_exists()? {
+                return Err(Error::SkillConflict);
+            }
+            pending.push((parent, leaf, entry, dest));
+        }
+        for (parent, leaf, entry, dest) in pending {
+            skills::direct(&dest)?;
+            if dest.try_exists()? {
+                return Err(Error::SkillConflict);
+            }
+            parent.unlink(leaf, entry)?;
+        }
+        Ok(())
     }
 
     pub fn apply(&self, paths: &HostPaths, store: &mut Store) -> Result<(), Error> {
@@ -394,7 +513,7 @@ fn drift_diff(
     b: &Candidate,
     old: &tree_hash::Tree,
     new: &tree_hash::Tree,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     fn body(tree: &tree_hash::Tree) -> Result<&[u8], Error> {
         tree.get("SKILL.md")
             .and_then(Option::as_deref)
@@ -420,5 +539,5 @@ fn drift_diff(
         format!("@@ -{},{removed} +{},{added} @@\n- {removed} lines (content redacted)\n+ {added} lines (content redacted)",start+1,start+1)
     };
     notices.push(format!("Drift in {name}. Resolve manually. Copies unchanged.\n--- {}/{name}/SKILL.md\n+++ {}/{name}/SKILL.md\n{diff}",a.label,b.label));
-    Ok(())
+    Ok(diff)
 }

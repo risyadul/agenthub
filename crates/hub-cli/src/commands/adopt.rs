@@ -5,30 +5,79 @@ use hub_core::{
     config::Kind,
     planner::Resolution,
     plugins::Plugins,
-    state::{AppliedSnapshot, Entries, Journal, Ownership, RuntimeSpec, Store},
+    state::{AppliedSnapshot, Entries, Journal, Ledger, Ownership, RuntimeSpec, Store},
     Error, HostPaths,
 };
 use hub_secrets::{FileSecretStore, SecretValue};
 use std::collections::BTreeMap;
 
 pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
+    execute(paths, dry, None).map(|_| 0)
+}
+
+pub fn dashboard(
+    paths: &HostPaths,
+    input: Option<hub_server::dto::Adoption>,
+) -> Result<adopt::Preview, Error> {
+    execute(paths, input.is_none(), Some(input.unwrap_or_default()))
+}
+
+fn execute(
+    paths: &HostPaths,
+    dry: bool,
+    dashboard: Option<hub_server::dto::Adoption>,
+) -> Result<adopt::Preview, Error> {
+    let interactive = dashboard.is_some();
+    let options = dashboard.unwrap_or_default();
     // Guard both declared and newly discovered mounts before the first
     // possible write, including creation of the transaction lock.
     let mut hub = Document::load(paths.config_dir(), Kind::Hub)?;
     let mut mcp = Document::load(paths.config_dir(), Kind::Mcp)?;
+    let selecting = interactive && !dry;
+    let mut review = adopt::Review::default();
+    review.document(&hub);
+    review.document(&mcp);
     let enabled = adopt::enabled(&mut hub.config, &mcp.config)?;
-    let skills = Skills::plan(paths, &mut hub.config, &enabled)?;
+    let mut skills = Skills::choose(
+        paths,
+        &mut hub.config,
+        &enabled,
+        &options.choices,
+        selecting.then_some(&options.skills),
+    )?;
+    let mut requested = std::collections::BTreeSet::new();
+    for (root, name) in &options.cleanup {
+        if !requested.insert((root, name))
+            || !skills
+                .dangling
+                .iter()
+                .any(|(id, n)| id == root && n == name)
+        {
+            return Err(Error::SkillConflict);
+        }
+    }
     hub_adapters::skills::guard_config(paths, &hub.config)?;
     paths.check_secret_paths()?;
     let mut store = if dry {
         None
     } else {
-        let mut store = Store::open(paths)?;
+        let mut store = if interactive {
+            Store::try_open(paths)?
+        } else {
+            Store::open(paths)?
+        };
         hub.verify()?;
         mcp.verify()?;
         store.check_retention_sizes()?;
         super::recover_store(paths, &mut store, false)?;
         Some(store)
+    };
+    // The route holds try_existing for a preview. Loading the ledger must
+    // never create a lock or publish an ownership upgrade.
+    let mut projected = if interactive && dry {
+        Some(Ledger::preview(paths)?)
+    } else {
+        None
     };
     let mut snapshot = match store.as_ref() {
         None => AppliedSnapshot::empty(paths),
@@ -42,6 +91,7 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
     };
     let mut import = Import::default();
     let mut sessions = vec![];
+    let mut native_inputs = vec![];
     for &adapter in ADAPTERS {
         let id = adapter.id();
         if !enabled.contains(&id) {
@@ -49,9 +99,19 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         }
         let path = adapter.target_path(paths)?;
         let raw = adopt::read(&path)?;
+        if selecting {
+            let mut stamp = adopt::Review::default();
+            stamp.observe(raw.as_deref().unwrap_or_default());
+            native_inputs.push((path.clone(), raw.is_some(), stamp));
+        }
+        review.observe(path.as_os_str().as_encoded_bytes());
+        review.observe(&[raw.is_some() as u8]);
+        review.observe(raw.as_deref().unwrap_or_default());
         let read = adapter.read_target(raw.as_deref())?;
         let ownership = if let Some(store) = &mut store {
             store.verified_ownership(&path, id, &read.entries, id.mutable_fields())?
+        } else if let Some(ledger) = &mut projected {
+            ledger.project_ownership(paths, &path, id, &read.entries, id.mutable_fields())?
         } else {
             Ownership::default()
         };
@@ -94,8 +154,27 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
             read.rewrite_notice,
         ));
     }
-    for line in import.notices.iter().chain(&skills.notices) {
-        println!("{line}")
+    review.observe(&serde_json::to_vec(&import.discoveries).map_err(|_| Error::InvalidServer)?);
+    review.observe(&serde_json::to_vec(&skills.dangling).map_err(|_| Error::InvalidSkill)?);
+    review.observe(&serde_json::to_vec(&skills.groups).map_err(|_| Error::InvalidSkill)?);
+    review.observe_skills(&skills.review);
+    if selecting {
+        if review != options.review {
+            return Err(Error::ConcurrentWrite);
+        }
+        import.select(&options.servers)?;
+    }
+    let preview = adopt::Preview {
+        review,
+        servers: std::mem::take(&mut import.discoveries),
+        skills: std::mem::take(&mut skills.groups),
+        dangling: skills.dangling.clone(),
+        rotate: import.recommend_rotation,
+    };
+    if !interactive {
+        for line in import.notices.iter().chain(&skills.notices) {
+            println!("{line}")
+        }
     }
     import.merge(&mut mcp.config)?;
     let mut actions = vec![];
@@ -166,7 +245,7 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         journal.files[0].codex_layout.clone_from(&live.codex_layout);
         actions.push((session, journal.prepare()?, live, backups, plan.reload));
     }
-    if import.recommend_rotation {
+    if !interactive && import.recommend_rotation {
         eprintln!("Rotate credentials previously stored in plaintext. Check harness backups and recovery files for old copies.");
     }
     let active = import
@@ -174,7 +253,42 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         .into_iter()
         .map(|(k, v)| Ok((k, SecretValue::new(v)?)))
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
-    let Some(mut store) = store else { return Ok(0) };
+    let Some(mut store) = store else {
+        return Ok(preview);
+    };
+    if selecting {
+        // Version probes may have yielded to an external editor. Check the
+        // concrete sources again under the lock before touching any link.
+        hub.verify()?;
+        mcp.verify()?;
+        for (path, existed, stamp) in native_inputs {
+            let raw = adopt::read(&path)?;
+            let mut now = adopt::Review::default();
+            now.observe(raw.as_deref().unwrap_or_default());
+            if raw.is_some() != existed || stamp != now {
+                return Err(Error::ConcurrentWrite);
+            }
+        }
+        let mut current = Document::load(paths.config_dir(), Kind::Hub)?;
+        let rescan =
+            Skills::plan(paths, &mut current.config, &enabled).map_err(|_| Error::SkillConflict)?;
+        if rescan.review != skills.review || rescan.dangling != skills.dangling {
+            return Err(Error::SkillConflict);
+        }
+        if !options.servers.is_empty() || !options.skills.is_empty() {
+            paths.check_config_dir()?;
+        }
+        // Cleanup may fail midway. No adopted credentials or definitions
+        // have been published yet. Refresh lists only the remaining links.
+        skills
+            .cleanup(paths, &options.cleanup)
+            .map_err(|_| Error::SkillConflict)?;
+        if options.servers.is_empty() && options.skills.is_empty() {
+            skills.apply(paths, &mut store)?;
+            return Ok(preview);
+        }
+    }
+    paths.check_config_dir()?;
     store.flush_changes()?;
     store.resume_prune()?;
     super::recover_preparation(paths, &mut store)?;
@@ -192,8 +306,10 @@ pub fn run(paths: &HostPaths, dry: bool) -> Result<u8, Error> {
         }
         let journal = store.record_prepared(prepared)?;
         session.commit(&mut store, &journal.tx_id, false, &live, reload)?;
-        println!("Adopted transaction {}", journal.tx_id);
+        if !interactive {
+            println!("Adopted transaction {}", journal.tx_id);
+        }
     }
     super::prune(paths, &mut store)?;
-    Ok(0)
+    Ok(preview)
 }
