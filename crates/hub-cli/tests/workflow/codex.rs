@@ -669,3 +669,104 @@ fn r2_block_001_same_name_in_distinct_directory_is_safe() {
     assert!(!profile.exists());
     assert!(profile.is_symlink());
 }
+
+#[test]
+fn warn_006_mixed_takeover_restores_codex_layout_without_credentials() {
+    use hub_adapters::{CodexAdapter, HarnessAdapter};
+    use hub_core::state::applied_snapshot::PLACEHOLDER;
+    use hub_secrets::{FileSecretStore, SecretStore};
+
+    let f = Fixture::codex(
+        "[servers.first]\ncommand='new-first'\n[servers.second]\ncommand='new-second'",
+    );
+    let canary = format!("SYNTHETIC_{}", std::process::id());
+    let second = "[mcp_servers.second]\ncommand  =  'old-second'\ntool_timeout_sec = 15  # timeout in seconds\n";
+    let original = format!(
+        "[mcp_servers.first]\ncommand = 'old-first'\nenv = {{ SAMPLE = '{canary}' }}\n\n{second}"
+    );
+    f.seed_codex(&original);
+    f.run(
+        &[
+            "sync",
+            "--collision",
+            "first=takeover",
+            "--collision",
+            "second=takeover",
+        ],
+        0,
+    );
+    let synced = f.toml();
+    assert!(!synced.contains(&canary));
+    assert!(synced.contains("new-second") && !synced.contains("tool_timeout_sec"));
+    f.check_storage();
+    let state = ledger(&f);
+    assert_eq!(state["active"].as_array().unwrap().len(), 1);
+    let tx = state["active"][0].as_str().unwrap();
+    let journal = f
+        .paths
+        .data_dir()
+        .join("backups")
+        .join(format!("{tx}.journal.json"));
+    let record: Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+    let patch = &record["files"][0];
+    let first = &patch["edits"]["first"];
+    assert_eq!(first["previous"]["env"]["SAMPLE"], PLACEHOLDER);
+    let uri = first["secret_refs"][0].as_str().unwrap();
+    assert_eq!(uri, format!("secret://backup/{tx}/codex/first/SAMPLE"));
+    let backup = FileSecretStore::open(&f.paths).unwrap().get(uri).unwrap();
+    assert!(backup.expose() == canary.as_bytes());
+
+    f.run(&["rollback", "--tx", tx], 0);
+    f.check_storage();
+    let restored = f.toml();
+    assert!(!restored.contains(&canary));
+    let entries = CodexAdapter
+        .read_entries(Some(restored.as_bytes()))
+        .unwrap();
+    assert_eq!(entries["first"]["env"]["SAMPLE"], PLACEHOLDER);
+    assert_eq!(entries["first"]["command"], "old-first");
+    let start = restored.find("[mcp_servers.second]").unwrap();
+    assert_eq!(&restored[start..], second);
+    assert!(!patch["codex_layout"]["edits"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn mixed_header_takeover_rechecks_layout_on_rollback() {
+    let f = Fixture::codex(
+        "[servers.remote]\nurl='https://example.invalid/mcp'\n[servers.stdio]\ncommand='changed'",
+    );
+    let canary = format!("SYNTHETIC_{}", std::process::id());
+    f.seed_codex(&format!(
+        "[mcp_servers.remote]\nurl='https://example.invalid/mcp'\nhttp_headers={{Sample='{canary}'}}\n[mcp_servers.stdio]\ncommand='prior'\n"
+    ));
+    f.run(
+        &[
+            "sync",
+            "--collision",
+            "remote=takeover",
+            "--collision",
+            "stdio=takeover",
+        ],
+        0,
+    );
+    let synced = f.toml();
+    assert!(!synced.contains(&canary));
+    // Identical semantics, but forward replay would overwrite the new quoting.
+    let edited = synced.replace("\"changed\"", "'changed'");
+    assert_ne!(edited, synced);
+    f.seed_codex(&edited);
+    let before = storage(&f);
+    f.run(&["rollback"], 1);
+    assert_eq!(storage(&f), before);
+    assert_eq!(f.toml(), edited);
+    f.seed_codex(&synced);
+    f.run(&["rollback"], 0);
+    let restored = f.toml();
+    assert!(!restored.contains(&canary));
+    assert!(restored.contains(hub_core::state::applied_snapshot::PLACEHOLDER));
+    assert!(restored.ends_with("command='prior'\n"));
+    f.check_storage();
+}

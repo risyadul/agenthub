@@ -29,23 +29,51 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        self.run_with_codex_home(&self.home.path().join("custom"), args, code)
+        self.with_stdin(args, code, b"")
     }
 
     fn run_with_codex_home(&self, codex: &std::path::Path, args: &[&str], code: i32) -> String {
+        self.invoke(codex, args, code, b"")
+    }
+
+    fn with_stdin(&self, args: &[&str], code: i32, input: &[u8]) -> String {
+        self.invoke(&self.home.path().join("custom"), args, code, input)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let root = self.home.path();
-        let output = Command::new(env!("CARGO_BIN_EXE_agenthub"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agenthub"));
+        command
             .current_dir(root)
             .env_clear()
             .env("HOME", root)
-            .env("CODEX_HOME", codex)
+            .env("CODEX_HOME", root.join("custom"))
             .env("USERPROFILE", root)
             .env("APPDATA", root.join("AppData/Roaming"))
             .env("LOCALAPPDATA", root.join("AppData/Local"))
             .env("PATH", root.join("bin"))
-            .args(args)
-            .output()
+            .args(args);
+        command
+    }
+
+    fn invoke(&self, codex: &std::path::Path, args: &[&str], code: i32, input: &[u8]) -> String {
+        use std::{io::Write, process::Stdio};
+        let mut child = self
+            .command(args)
+            .env("CODEX_HOME", codex)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        if !input.is_empty() {
+            // An unsafe root can be rejected before the child opens stdin.
+            if let Err(error) = child.stdin.take().unwrap().write_all(input) {
+                assert_ne!(code, 0);
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+        }
+        let output = child.wait_with_output().unwrap();
         let text = format!(
             "{}{}",
             String::from_utf8(output.stdout).unwrap(),
@@ -90,8 +118,11 @@ impl Fixture {
             for f in fs::read_dir(dir).unwrap() {
                 let path = f.unwrap().path();
                 if path.is_file() {
-                    assert!(!fs::read_to_string(&path).unwrap().contains("SYNTHETIC"));
                     assert_private_file(&path).unwrap();
+                    if path == self.paths.data_dir().join("secrets.json") {
+                        continue;
+                    }
+                    assert!(!fs::read_to_string(&path).unwrap().contains("SYNTHETIC"));
                 }
             }
         }
@@ -185,10 +216,10 @@ fn collision_choices_are_case_insensitive_and_persist() {
 }
 
 #[test]
-fn secret_takeover_is_refused_before_any_write() {
+fn unextractable_takeover_is_refused_before_any_write() {
     for entry in [
-        json!({"command":"test","env":{"KEY":"SYNTHETIC_ENV"}}),
-        json!({"url":"https://example.invalid","headers":{"X":"SYNTHETIC_HEADER"}}),
+        json!({"command":"test","env":{"KEY":"SYNTHETIC_ENV"},"args":["--token","SYNTHETIC_ARG"]}),
+        json!({"url":"https://example.invalid/?a=SYNTHETIC_QUERY","headers":{"X":"SYNTHETIC_HEADER"}}),
         json!({"url":"https://user:SYNTHETIC_PASSWORD@example.invalid"}),
         json!({"url":"https://example.invalid/?q=SYNTHETIC_QUERY"}),
         json!({"command":"test","args":["--token","SYNTHETIC_ARG"]}),
@@ -906,3 +937,559 @@ mod registry;
 mod journal_limits;
 #[path = "workflow/skills.rs"]
 mod skills;
+
+#[test]
+fn takeover_backs_up_plain_maps_and_prunes_only_expired_keys() {
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    f.configure("command='new'");
+    let old = json!({"mcpServers":{"demo":{"command":"old","env":{"KEY":"SYNTHETIC_ENV"},"headers":{"X":"SYNTHETIC_HEADER"}}}});
+    f.seed(&old);
+    let args = ["sync", "--collision", "demo=takeover"];
+    f.run(&["sync", "--dry-run", "--collision", "demo=takeover"], 2);
+    assert!(!f.paths.data_dir().join("secrets.json").exists());
+    let active = "secret://demo/KEY";
+    FileSecretStore::open(&f.paths)
+        .unwrap()
+        .set(active, SecretValue::new("SYNTHETIC_ACTIVE").unwrap())
+        .unwrap();
+    f.run(&args, 0);
+    let dir = f.paths.data_dir().join("backups");
+    let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let journal: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let tx = journal["tx_id"].as_str().unwrap();
+    let refs = journal["files"][0]["edits"]["demo"]["secret_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(refs.len(), 2);
+    for (key, expected) in [("KEY", "SYNTHETIC_ENV"), ("X", "SYNTHETIC_HEADER")] {
+        let uri = format!("secret://backup/{tx}/claude/demo/{key}");
+        assert!(refs.contains(&json!(uri)));
+        let value = FileSecretStore::open(&f.paths).unwrap().get(&uri).unwrap();
+        assert_eq!(value.expose(), expected.as_bytes());
+    }
+    assert_eq!(f.document()["mcpServers"]["demo"]["command"], "new");
+    f.check_storage();
+    f.run(&["rollback"], 0);
+    let restored = f.document();
+    assert_eq!(
+        restored["mcpServers"]["demo"]["env"]["KEY"],
+        "<SET_IN_MCP_CONFIG>"
+    );
+    assert!(!restored.to_string().contains("SYNTHETIC"));
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+        .unwrap();
+    f.run(&["rollback", "--prune"], 0);
+    assert!(!file.exists());
+    assert_eq!(
+        FileSecretStore::open(&f.paths).unwrap().list().unwrap(),
+        [active]
+    );
+    f.check_storage();
+}
+
+#[test]
+fn insecure_takeover_cannot_change_target_or_create_journal() {
+    let f = Fixture::new();
+    f.configure("command='new'");
+    let old = json!({"mcpServers":{"demo":{"command":"old","env":{"KEY":"SYNTHETIC_ENV"}}}});
+    f.seed(&old);
+    let file = f.paths.data_dir().join("secrets.json");
+    fs::write(&file, "{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(f
+        .run(&["sync", "--collision", "demo=takeover"], 1)
+        .contains("InsecureSecretStorePermissions"));
+    assert_eq!(f.document(), old);
+    assert_eq!(fs::read(&file).unwrap(), b"{}");
+    for name in ["backups", "state.json", "applied-mcp.json"] {
+        assert!(!f.paths.data_dir().join(name).exists());
+    }
+}
+
+#[test]
+fn snapshot_tracks_aliases_uri_only_edits_and_rollback_without_live_config() {
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    let body = "command='tool'\nargs=['--verbose']\ncwd='work'\nenv={MODE='test'}\nsecret_env={TOKEN='secret://demo/KEY'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nheaders={Accept='application/json'}\nsecret_headers={Authorization='env://EXAMPLE_TOKEN'}\n[servers.inactive]\nenabled=false\ncommand='skip'";
+    f.configure(body);
+    FileSecretStore::open(&f.paths)
+        .unwrap()
+        .set(
+            "secret://demo/KEY",
+            SecretValue::new("SYNTHETIC_ACTIVE").unwrap(),
+        )
+        .unwrap();
+    let path = f.paths.data_dir().join("applied-mcp.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    f.run(&["sync", "--dry-run"], 2);
+    assert!(!path.exists());
+    f.run(&["sync", "--collision", "demo=rename:alias"], 0);
+    let first = read();
+    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["canonical_config_dir"], json!(f.paths.config_dir()));
+    assert_eq!(first["canonical_data_dir"], json!(f.paths.data_dir()));
+    let servers = &first["servers"];
+    assert_eq!(servers.as_object().unwrap().len(), 2);
+    assert_eq!(servers["alias"]["command"], "tool");
+    assert_eq!(servers["alias"]["args"], json!(["--verbose"]));
+    assert_eq!(servers["alias"]["cwd"], "work");
+    assert_eq!(servers["alias"]["env"]["MODE"], "test");
+    assert_eq!(servers["alias"]["secret_env"]["TOKEN"], "secret://demo/KEY");
+    assert_eq!(servers["remote"]["headers"]["Accept"], "application/json");
+    assert_eq!(
+        servers["remote"]["secret_headers"]["Authorization"],
+        "env://EXAMPLE_TOKEN"
+    );
+    assert!(!f.document().to_string().contains("secret://"));
+    f.run(&["sync", "--dry-run"], 0);
+    f.configure(&body.replace("secret://demo/KEY", "env://OTHER"));
+    f.run(&["sync", "--dry-run"], 2);
+    assert_eq!(read(), first);
+    f.run(&["sync"], 0);
+    assert_eq!(
+        read()["servers"]["alias"]["secret_env"]["TOKEN"],
+        "env://OTHER"
+    );
+    f.configure("command='staged'");
+    f.run(&["rollback"], 0);
+    assert_eq!(read(), first);
+    f.run(&["rollback"], 0);
+    assert_eq!(read()["servers"], json!({}));
+    f.check_storage();
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_secrets_or_snapshot_block_sync_before_mutations() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.configure("command='new'");
+    for name in ["secrets.json", "applied-mcp.json"] {
+        let leaf = f.paths.data_dir().join(name);
+        for destination in [
+            f.paths.config_dir().join("bad"),
+            f.home.path().join("outside"),
+        ] {
+            symlink(&destination, &leaf).unwrap();
+            assert!(f.run(&["sync"], 1).contains("overlap"));
+            assert!(!destination.exists());
+            assert!(!f.target.exists());
+            assert!(!f.paths.data_dir().join("state.json").exists());
+            fs::remove_file(&leaf).unwrap();
+        }
+    }
+}
+
+#[test]
+fn secret_commands_accept_only_stdin_and_print_only_sorted_references() {
+    use hub_secrets::{FileSecretStore, SecretStore};
+    let f = Fixture::new();
+    let set = ["secret", "set", "demo/key"];
+    assert_eq!(
+        f.with_stdin(&set, 0, b" SYNTHETIC_ACTIVE \r\n"),
+        "secret://demo/key\n"
+    );
+    assert_eq!(
+        FileSecretStore::open(&f.paths)
+            .unwrap()
+            .get("secret://demo/key")
+            .unwrap()
+            .expose(),
+        b" SYNTHETIC_ACTIVE "
+    );
+    f.with_stdin(&["secret", "set", "a/KEY"], 0, b"SYNTHETIC_OTHER");
+    assert_eq!(
+        f.run(&["secret", "list"], 0),
+        "secret://a/KEY\nsecret://demo/key\n"
+    );
+    f.run(&["secret", "set", "a/KEY", "SYNTHETIC_ARG"], 2);
+    f.run(&["secret", "set", "a/KEY", "--value=SYNTHETIC_FLAG"], 2);
+    f.run(&["secret", "set", "backup/t/claude/demo/key"], 1);
+    f.with_stdin(&set, 1, b"\n");
+    assert_eq!(
+        f.run(&["secret", "delete", "demo/key"], 0),
+        "secret://demo/key\n"
+    );
+    assert_eq!(f.run(&["secret", "list"], 0), "secret://a/KEY\n");
+    f.run(&["secret", "delete", "a/KEY"], 0);
+    assert!(f.run(&["secret", "list"], 0).is_empty());
+    assert!(!f.paths.config_dir().exists());
+    f.check_storage();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = f.paths.data_dir().join("secrets.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        for args in [
+            &set[..],
+            &["secret", "list"],
+            &["secret", "delete", "a/KEY"],
+        ] {
+            let input: &[u8] = if args[1] == "set" {
+                b"SYNTHETIC_TEST"
+            } else {
+                b""
+            };
+            assert!(f
+                .with_stdin(args, 1, input)
+                .contains("InsecureSecretStorePermissions"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn overlap_blocks_secret_set_and_sync_without_creating_files() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.paths.create_config_dir().unwrap();
+    let link = f.home.path().join("linked");
+    symlink(f.paths.config_dir(), &link).unwrap();
+    for data in [
+        f.paths.config_dir().to_owned(),
+        f.paths.config_dir().join("a"),
+        link.clone(),
+        link.join("a/b"),
+    ] {
+        let path = data.to_str().unwrap();
+        assert!(f
+            .with_stdin(
+                &["--data-dir", path, "secret", "set", "demo/key"],
+                1,
+                b"SYNTHETIC_TEST"
+            )
+            .contains("overlap"));
+        assert!(f.run(&["--data-dir", path, "sync"], 1).contains("overlap"));
+    }
+    assert_eq!(fs::read_dir(f.paths.config_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn r1_rejects_keyword_dsn_before_persistence() {
+    for body in [
+        "command='tool'\nenv={DSN='host=db user=app password=SYNTHETIC'}",
+        "command='tool'\nenv={DSN='host=db;PwD = SYNTHETIC'}",
+        "url='https://example.invalid'\nheaders={X='api_token=SYNTHETIC'}",
+    ] {
+        let f = Fixture::new();
+        f.configure(body);
+        assert!(f.run(&["sync"], 1).contains("secret references"));
+        assert!(!f.target.exists());
+        for name in ["state.json", "applied-mcp.json", "backups", "secrets.json"] {
+            assert!(!f.paths.data_dir().join(name).exists());
+        }
+    }
+}
+
+#[test]
+fn r1_missing_snapshot_cannot_reconstruct_managed_bindings() {
+    let f = Fixture::new();
+    let first = "command='tool'\nsecret_env={KEY='secret://demo/KEY'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nsecret_headers={Authorization='env://EXAMPLE_TOKEN'}";
+    f.configure(first);
+    f.run(&["sync"], 0);
+    f.configure(&format!("{first}\n[servers.second]\ncommand='second'"));
+    f.run(&["sync"], 0);
+    let file = f.paths.data_dir().join("applied-mcp.json");
+    fs::remove_file(&file).unwrap();
+    f.configure("command='staged'");
+    let state = f.paths.data_dir().join("state.json");
+    let ledger = fs::read(&state).unwrap();
+    let target = fs::read(&f.target).unwrap();
+    f.run(&["rollback"], 1);
+    assert_eq!(fs::read(state).unwrap(), ledger);
+    assert_eq!(fs::read(&f.target).unwrap(), target);
+    assert!(!file.exists());
+}
+
+#[test]
+fn r1_interrupted_backup_preparation_is_recovered_under_lock() {
+    use hub_core::state::{Journal, Store};
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    let active = "secret://demo/KEY";
+    let valid = "secret://backup/kept/claude/demo/KEY";
+    let orphan = "secret://backup/interrupted/claude/demo/KEY";
+    {
+        let mut store = Store::open(&f.paths).unwrap();
+        let mut journal = Journal::new(vec![]).unwrap();
+        journal.tx_id = "kept".into();
+        store.record(&journal).unwrap();
+        store.ledger.active.push(journal.tx_id);
+        store.save().unwrap();
+        store.prepare_backups("interrupted").unwrap();
+        // Drop the lock immediately after the batch, before record().
+        let mut secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        for key in [active, valid, orphan] {
+            secrets
+                .set(key, SecretValue::new("SYNTHETIC").unwrap())
+                .unwrap();
+        }
+    }
+    f.run(&["rollback", "--prune"], 0);
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.journal("kept").is_ok());
+        let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        assert_eq!(secrets.list().unwrap(), [valid, active]);
+    }
+    f.check_storage();
+}
+
+#[test]
+fn r2_retry_cleans_retired_prefix_after_independent_journal_removal() {
+    use hub_core::{
+        state::{Retention, Store},
+        Error,
+    };
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let f = Fixture::new();
+    f.configure("command='new'");
+    f.seed(&json!({"mcpServers":{"demo":{"command":"old","env":{"KEY":"SYNTHETIC_OLD"}}}}));
+    f.run(&["sync", "--collision", "demo=takeover"], 0);
+    let active = "secret://demo/KEY";
+    let mut store = Store::open(&f.paths).unwrap();
+    let tx = store.ledger.active[0].clone();
+    let backup = format!("secret://backup/{tx}/claude/demo/KEY");
+    FileSecretStore::under_lock(&f.paths, store.lock())
+        .set(active, SecretValue::new("SYNTHETIC_ACTIVE").unwrap())
+        .unwrap();
+    let expire_all = Retention {
+        count: 0,
+        ..Retention::default()
+    };
+    let result = store.prune(expire_all, |_, _| Err(Error::InvalidSecretStore));
+    assert!(matches!(result, Err(Error::InvalidSecretStore)));
+    drop(store);
+
+    let dir = f.paths.data_dir().join("backups");
+    fs::remove_file(dir.join(format!("{tx}.journal.json"))).unwrap();
+    assert!(dir.is_dir());
+    let mut reopened = Store::open(&f.paths).unwrap();
+    assert!(reopened.ledger.retiring.contains(&tx));
+    assert!(FileSecretStore::under_lock(&f.paths, reopened.lock())
+        .get(&backup)
+        .is_ok());
+    // Failure must still be retryable when there is no journal to enumerate.
+    let result = reopened.prune(Retention::default(), |_, id| {
+        assert_eq!(id, tx);
+        Err(Error::InvalidSecretStore)
+    });
+    assert!(
+        matches!(result, Err(Error::InvalidSecretStore)),
+        "missing journal skipped prefix cleanup"
+    );
+    drop(reopened);
+    assert!(Store::open(&f.paths).unwrap().ledger.retiring.contains(&tx));
+
+    f.run(&["rollback", "--prune"], 0);
+    {
+        let store = Store::open(&f.paths).unwrap();
+        assert!(store.ledger.retiring.is_empty());
+        let secrets = FileSecretStore::under_lock(&f.paths, store.lock());
+        assert_eq!(secrets.list().unwrap(), [active]);
+        assert_eq!(secrets.get(active).unwrap().expose(), b"SYNTHETIC_ACTIVE");
+    }
+    f.check_storage();
+}
+
+fn interrupt_secret_sync(f: &Fixture) -> String {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::state::{
+        applied_snapshot::placeholder_entry, AppliedSnapshot, Entries, Journal, RuntimeSpec, Store,
+    };
+    f.configure("command='tool'\nsecret_env={KEY='secret://demo/KEY'}");
+    let mut store = Store::open(&f.paths).unwrap();
+    // PR 5 requires explicit confirmation of a first claim. Model an
+    // already-owned server whose old transaction has aged out of retention.
+    let old = json!({"command":"prior"});
+    f.seed(&json!({"mcpServers":{"demo":old}}));
+    let path = ClaudeAdapter.target_path(&f.paths).unwrap();
+    let owner = store.ledger.targets.entry(path.clone()).or_default();
+    owner.harness = Some(ClaudeAdapter.id());
+    owner.keys.insert(
+        "demo".into(),
+        hub_core::state::Owner {
+            sha256: ClaudeAdapter.canonical_hash(&old),
+            last_tx: "prior".into(),
+        },
+    );
+    let mut entry = json!({"command":"tool","secret_env":{"KEY":"secret://demo/KEY"}});
+    let mut snapshot = AppliedSnapshot::empty(&f.paths);
+    snapshot
+        .servers
+        .insert("demo".into(), RuntimeSpec::from_entry(&entry).unwrap());
+    placeholder_entry(&mut entry, ClaudeAdapter.id()).unwrap();
+    let plan = ClaudeAdapter
+        .plan(
+            path,
+            &Entries::from([("demo".into(), old)]),
+            owner,
+            Entries::from([("demo".into(), entry)]),
+            &Default::default(),
+        )
+        .unwrap();
+    let journal = Journal::new(vec![plan.patch]).unwrap();
+    store.record(&journal).unwrap();
+    let patch = &journal.files[0];
+    store
+        .begin_with_snapshot(&journal.tx_id, false, patch, &[], Some(snapshot))
+        .unwrap();
+    ClaudeAdapter.apply(&f.paths, store.lock(), patch).unwrap();
+    // Drop the lock after the harness CAS, before finish publishes the snapshot.
+    journal.tx_id
+}
+
+fn fixture_files(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, (std::time::SystemTime, Vec<u8>)> {
+    let mut files = std::collections::BTreeMap::new();
+    for item in fs::read_dir(root).unwrap() {
+        let path = item.unwrap().path();
+        if path.is_dir() {
+            files.extend(fixture_files(&path));
+        } else {
+            let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+            files.insert(path.clone(), (stamp, fs::read(path).unwrap()));
+        }
+    }
+    files
+}
+
+#[test]
+fn r2_read_only_recovery_matches_writable_recovery_without_publishing() {
+    use hub_core::state::{AppliedSnapshot, Store};
+    let f = Fixture::new();
+    let tx = interrupt_secret_sync(&f);
+    assert!(!f.paths.data_dir().join("applied-mcp.json").exists());
+    let before = fixture_files(f.home.path());
+    let status = f.run(&["status", "--json"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+    let dry = f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+
+    assert!(f.run(&["sync"], 0).contains("Already in sync"));
+    assert_eq!(f.run(&["status", "--json"], 0), status);
+    assert_eq!(f.run(&["sync", "--dry-run"], 0), dry);
+    let store = Store::open(&f.paths).unwrap();
+    assert!(store.ledger.pending.is_none());
+    assert_eq!(store.ledger.active, [tx]);
+    let snapshot = AppliedSnapshot::load(&f.paths, store.lock())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        json!(snapshot.servers["demo"].secret_env["KEY"]),
+        "secret://demo/KEY"
+    );
+}
+
+fn interrupted_with_older_snapshot() -> Fixture {
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    f.run(&["sync"], 0);
+    interrupt_secret_sync(&f);
+    f
+}
+
+#[test]
+fn r2_dry_run_prefers_landed_intent_over_an_older_disk_snapshot() {
+    let f = interrupted_with_older_snapshot();
+    let before = fixture_files(f.home.path());
+    f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fixture_files(f.home.path()), before);
+}
+
+#[test]
+fn r2_preview_validates_only_a_landed_pending_runtime() {
+    use hub_core::state::Store;
+    let f = Fixture::new();
+    f.run(&["init"], 0);
+    f.run(&["sync"], 0);
+    interrupt_secret_sync(&f);
+    {
+        let mut store = Store::open(&f.paths).unwrap();
+        let pending = store.ledger.pending.as_mut().unwrap();
+        pending.snapshot.as_mut().unwrap().canonical_config_dir = f.paths.data_dir().to_owned();
+        store.save().unwrap();
+    }
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 1);
+    f.run(&["sync", "--dry-run"], 1);
+    assert_eq!(fixture_files(f.home.path()), before);
+
+    // Without a matching target the invalid intent must not take effect.
+    f.seed(&json!({"mcpServers":{"demo":{"command":"prior"}}}));
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 2);
+    f.run(&["sync", "--dry-run"], 2);
+    assert_eq!(fixture_files(f.home.path()), before);
+}
+
+#[test]
+fn warn_005_recovered_previews_require_a_private_snapshot_destination() {
+    let f = interrupted_with_older_snapshot();
+    let path = f.paths.data_dir().join("applied-mcp.json");
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    #[cfg(windows)]
+    {
+        // Copy the same bytes to a file inheriting its default DACL.
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+    assert!(assert_private_file(&path).is_err());
+    let before = fixture_files(f.home.path());
+    let commands = [&["status", "--json"][..], &["sync", "--dry-run"], &["sync"]];
+    let results = commands.map(|args| {
+        let output = f.command(args).output().unwrap();
+        let code = output.status.code().unwrap();
+        println!("insecure destination: {args:?} exited {code}");
+        assert_eq!(fixture_files(f.home.path()), before);
+        assert!(assert_private_file(&path).is_err());
+        (code, output)
+    });
+    assert_eq!(results.each_ref().map(|r| r.0), [1, 1, 1]);
+    for (_, output) in results {
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("permissions"));
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    {
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        hub_core::fs::CasFileWriter::update_data(
+            &f.paths,
+            std::path::Path::new("applied-mcp.json"),
+            |_| Ok(bytes.clone()),
+        )
+        .unwrap();
+    }
+    assert_private_file(&path).unwrap();
+    let restored = fixture_files(f.home.path());
+    for args in commands {
+        f.run(args, 0);
+        println!("private destination: {args:?} exited 0");
+        if args.len() > 1 {
+            assert_eq!(fixture_files(f.home.path()), restored);
+        }
+    }
+    assert!(ledger(&f)["pending"].is_null());
+    let snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["servers"]["demo"]["secret_env"]["KEY"],
+        "secret://demo/KEY"
+    );
+}

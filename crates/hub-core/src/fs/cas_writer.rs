@@ -138,9 +138,14 @@ impl CasFileWriter {
                 if let Some(paths) = runtime {
                     paths.reject_lock_alias(file)?;
                 }
+                #[cfg(windows)]
                 if restricted {
-                    #[cfg(windows)]
                     platform::check_single_stream(file)?;
+                }
+                if runtime.is_some() {
+                    // Never silently repair exposed credentials and then trust their bytes.
+                    platform::verify_private(file)?;
+                } else if restricted {
                     platform::restrict(file)?;
                 }
             }

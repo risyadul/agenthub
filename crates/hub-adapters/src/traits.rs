@@ -377,10 +377,17 @@ pub trait HarnessAdapter {
         // Taking ownership of an identical entry still needs a live CAS
         // check. Only ledger-only changes can skip the harness entirely.
         if patch.edits.values().any(|edit| {
-            edit.previous
-                .iter()
-                .chain(&edit.new)
-                .any(|v| !hub_core::state::safe_entry(v))
+            // A backed-up takeover needs the untouched live preimage for
+            // CAS. Only its placeholder copy can pass journal validation.
+            (edit.secret_refs.is_empty()
+                && edit
+                    .previous
+                    .as_ref()
+                    .is_some_and(|v| !hub_core::state::safe_entry(v)))
+                || edit
+                    .new
+                    .as_ref()
+                    .is_some_and(|v| !hub_core::state::safe_entry(v))
         }) {
             return Err(Error::UnsafeJournal);
         }

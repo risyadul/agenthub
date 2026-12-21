@@ -33,6 +33,67 @@ impl Drop for ProcessLock {
 }
 
 impl ProcessLock {
+    /// Reuse the transaction lock for nested secret and snapshot updates.
+    pub fn verify(&self, paths: &HostPaths) -> Result<(), Error> {
+        paths.create_data_dir()?;
+        let parent = platform::Parent::pin(paths.data_dir())?;
+        if !parent.matches(LOCK_NAME.as_ref(), self.id)? {
+            return Err(Error::PathChanged);
+        }
+        Ok(())
+    }
+
+    /// Read through the verified handle, never by reopening a checked path.
+    pub fn read_private(&self, paths: &HostPaths, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        use std::io::Read;
+        self.with_private_file(paths, name, |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    /// Check a prospective private destination without reading its contents.
+    /// A missing leaf can be created with restricted permissions on commit.
+    pub(crate) fn check_private_destination(
+        &self,
+        paths: &HostPaths,
+        name: &str,
+    ) -> Result<(), Error> {
+        self.with_private_file(paths, name, |_| Ok(())).map(drop)
+    }
+
+    fn with_private_file<T>(
+        &self,
+        paths: &HostPaths,
+        name: &str,
+        inspect: impl FnOnce(&mut File) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        use std::path::Path;
+        let path = paths.runtime_destination(Path::new(name))?;
+        self.verify(paths)?;
+        let directory = path.parent().ok_or(Error::InvalidDestination)?;
+        let parent = platform::Parent::pin(directory)?;
+        let leaf = path.file_name().ok_or(Error::InvalidDestination)?;
+        let mut file = match parent.target(leaf, false) {
+            Ok(file) => file,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        platform::verify_private(&file)?;
+        #[cfg(windows)]
+        platform::check_single_stream(&file)?;
+        let result = inspect(&mut file)?;
+        platform::verify_private(&file)?;
+        parent.verify(directory)?;
+        if paths.runtime_destination(Path::new(name))? != path
+            || !parent.matches(leaf, platform::file_identity(&file)?)?
+        {
+            return Err(Error::PathChanged);
+        }
+        Ok(Some(result))
+    }
+
     fn register(file: File) -> Result<Self, Error> {
         let id = platform::file_identity(&file)?;
         HELD.lock().unwrap().push(id);

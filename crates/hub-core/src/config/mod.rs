@@ -38,6 +38,25 @@ pub enum SecretUri {
     Env(String),
 }
 
+impl serde::Serialize for SecretUri {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let uri = match self {
+            Self::Secret { server, key } => format!("secret://{server}/{key}"),
+            Self::Env(name) => format!("env://{name}"),
+        };
+        uri.parse::<Self>().map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&uri)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl FromStr for SecretUri {
     type Err = ConfigError;
     fn from_str(input: &str) -> Result<Self, ConfigError> {

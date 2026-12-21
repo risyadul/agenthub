@@ -265,8 +265,7 @@ fn populated_harness_files_and_external_policy_exclusions_coexist() {
     assert_eq!(snapshot(&kit), baseline);
 }
 
-#[test]
-fn managed_copy_updates_journals_and_restores_the_previous_version() {
+fn updated_managed_copy() -> (Fixture, PathBuf, PathBuf) {
     use hub_core::{
         skills::{
             linker::{Link, Tier},
@@ -305,6 +304,12 @@ fn managed_copy_updates_journals_and_restores_the_previous_version() {
         "updated"
     );
     f.run(&["status"], 0);
+    (f, source, live)
+}
+
+#[test]
+fn managed_copy_updates_journals_and_restores_the_previous_version() {
+    let (f, source, live) = updated_managed_copy();
     fs::write(live.join("SKILL.md"), "user edit").unwrap();
     f.run(&["sync"], 1);
     f.run(&["rollback"], 1);
@@ -584,4 +589,276 @@ fn r3_skill_journal_cap_precedes_mcp_and_ledger_commit() {
         assert_eq!(before, snapshot(&backups));
         assert!(fs::read(&manifest).unwrap() == raw.as_bytes());
     }
+}
+
+#[test]
+fn codex_secret_takeover_and_skill_exclusion_share_one_sync() {
+    use hub_adapters::{CodexAdapter, HarnessAdapter};
+    use hub_core::state::applied_snapshot::PLACEHOLDER;
+    let (f, src) = setup();
+    configure(&f, "'claude','codex'", CLAUDE_ONLY);
+    let active = format!("SYNTHETIC_{}", std::process::id());
+    let uri = f.with_stdin(&["secret", "set", "sample/SAMPLE"], 0, active.as_bytes());
+    let uri = uri.trim();
+    fs::write(f.paths.config_dir().join("mcp.toml"),format!(
+        "schema_version=1\n[servers.sample]\nharnesses=['codex']\ncommand='managed'\nsecret_env={{ SAMPLE='{uri}' }}"
+    )).unwrap();
+    let target = f.home.path().join("custom/config.toml");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let old = format!("SYNTHETIC_prior_{}", std::process::id());
+    let original = format!("[mcp_servers.sample]\ncommand='original'\nenv={{ SAMPLE='{old}' }}\n");
+    fs::write(&target, &original).unwrap();
+    let snapshot = f.paths.data_dir().join("applied-mcp.json");
+    let link = f.home.path().join(ROOTS[0]).join("demo");
+    let status: Value = serde_json::from_str(&f.run(&["status", "--json"], 2)).unwrap();
+    assert_eq!(status["skills"]["clean"], false);
+    f.run(&["sync", "--dry-run", "--collision", "sample=takeover"], 2);
+    assert!(!snapshot.exists() && !link.exists());
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    assert_eq!(f.run(&["secret", "list"], 0).trim(), uri);
+
+    f.run(&["sync", "--collision", "sample=takeover"], 0);
+    f.run(&["status", "--json"], 0);
+    f.run(&["sync", "--dry-run"], 0);
+    assert_eq!(fs::canonicalize(&link).unwrap(), src);
+    let synced = fs::read_to_string(&target).unwrap();
+    assert!(synced.contains("[[skills.config]]") && synced.contains(PLACEHOLDER));
+    assert!(!synced.contains("SYNTHETIC"));
+    let applied = fs::read(&snapshot).unwrap();
+    let runtime: Value = serde_json::from_slice(&applied).unwrap();
+    assert_eq!(
+        runtime["harnesses"]["codex"]["sample"]["secret_env"]["SAMPLE"],
+        uri
+    );
+    let state = ledger(&f);
+    let ids = state["active"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let references = f.run(&["secret", "list"], 0);
+    assert!(references.contains(&format!(
+        "secret://backup/{}/codex/sample/SAMPLE",
+        ids[0].as_str().unwrap()
+    )));
+    f.check_storage();
+
+    // The newer skill inverse must leave the managed MCP runtime alone.
+    f.run(&["rollback"], 0);
+    assert!(!link.exists());
+    assert_eq!(fs::read(src.join("SKILL.md")).unwrap(), MARKDOWN.as_bytes());
+    assert_eq!(fs::read(&snapshot).unwrap(), applied);
+    assert!(!fs::read_to_string(&target)
+        .unwrap()
+        .contains("[[skills.config]]"));
+    f.run(&["rollback"], 0);
+    let restored = fs::read(&target).unwrap();
+    let entries = CodexAdapter.read_entries(Some(&restored)).unwrap();
+    assert_eq!(entries["sample"]["command"], "original");
+    assert_eq!(entries["sample"]["env"]["SAMPLE"], PLACEHOLDER);
+    assert!(ledger(&f)["active"].as_array().unwrap().is_empty());
+    assert_eq!(f.run(&["secret", "list"], 0), references);
+    f.check_storage();
+
+    let dir = f.paths.data_dir().join("backups");
+    for id in ids {
+        let path = dir.join(format!("{}.journal.json", id.as_str().unwrap()));
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    f.run(&["rollback", "--prune"], 0);
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
+    assert_eq!(f.run(&["secret", "list"], 0).trim(), uri);
+}
+
+#[test]
+fn skill_only_sync_publishes_recovered_mcp_runtime_after_preflight() {
+    let (f, src) = setup();
+    let tx = interrupt_secret_sync(&f);
+    // Only Codex is selected now. The landed Claude runtime must not depend
+    // on there being a new Claude action to publish it.
+    configure(&f, "'codex'", BOTH);
+    fs::write(f.paths.config_dir().join("mcp.toml"), "schema_version=1\n").unwrap();
+    let applied = f.paths.data_dir().join("applied-mcp.json");
+    let before = fixture_files(f.home.path());
+    f.run(&["status", "--json"], 2);
+    f.run(&["sync", "--dry-run"], 2);
+    assert_eq!(fixture_files(f.home.path()), before);
+    assert!(!applied.exists());
+
+    f.run(&["sync"], 0);
+    let state = ledger(&f);
+    assert!(state["pending"].is_null());
+    assert_eq!(state["active"][0], tx);
+    assert_eq!(state["active"].as_array().unwrap().len(), 2);
+    let runtime: Value = serde_json::from_slice(&fs::read(&applied).unwrap()).unwrap();
+    assert_eq!(
+        runtime["harnesses"]["claude"]["demo"]["secret_env"]["KEY"],
+        "secret://demo/KEY"
+    );
+    assert!(src.join("agents/openai.yaml").exists());
+    f.run(&["status"], 0);
+    f.run(&["rollback"], 0);
+    assert!(!src.join("agents").exists());
+    assert_eq!(ledger(&f)["active"], json!([tx]));
+    f.check_storage();
+}
+
+// Leave a backed-up takeover at the last durable boundary before the harness CAS.
+fn interrupt_backed_up_takeover(f: &Fixture) -> String {
+    use hub_adapters::{ClaudeAdapter, HarnessAdapter};
+    use hub_core::{
+        planner::Resolution,
+        state::{
+            applied_snapshot::PLACEHOLDER, AppliedSnapshot, BackupSecretUri, Entries, Journal,
+            RuntimeSpec, Store,
+        },
+    };
+    use hub_secrets::{FileSecretStore, SecretStore, SecretValue};
+    let sample = format!("SYNTHETIC_{}", std::process::id());
+    let original = json!({"command":"prior","env":{"SAMPLE":sample}});
+    let desired = json!({"command":"replacement"});
+    f.seed(&json!({"mcpServers":{"demo":original}}));
+    let mut store = Store::open(&f.paths).unwrap();
+    let mut runtime = AppliedSnapshot::load(&f.paths, store.lock())
+        .unwrap()
+        .unwrap();
+    runtime.replace_runtime(
+        ClaudeAdapter.id(),
+        [("demo".into(), RuntimeSpec::from_entry(&desired).unwrap())].into(),
+    );
+    let plan = ClaudeAdapter
+        .plan(
+            f.target.clone(),
+            &Entries::from([("demo".into(), original)]),
+            &Default::default(),
+            Entries::from([("demo".into(), desired)]),
+            &[("demo".into(), Resolution::Takeover)].into(),
+        )
+        .unwrap();
+    let mut journal = Journal::new(vec![plan.patch]).unwrap();
+    let live = journal.files[0].clone();
+    let reference =
+        BackupSecretUri::new(&journal.tx_id, ClaudeAdapter.id(), "demo", "SAMPLE").unwrap();
+    let edit = journal.files[0].edits.get_mut("demo").unwrap();
+    edit.previous.as_mut().unwrap()["env"]["SAMPLE"] = PLACEHOLDER.into();
+    edit.secret_refs.push(reference.clone());
+    let prepared = journal.prepare().unwrap();
+    store.prepare_backups(prepared.tx_id()).unwrap();
+    FileSecretStore::under_lock(&f.paths, store.lock())
+        .set(reference.as_str(), SecretValue::new(sample).unwrap())
+        .unwrap();
+    let journal = store.record_prepared(prepared).unwrap();
+    store
+        .begin_with_snapshot(&journal.tx_id, false, &live, &[], Some(runtime))
+        .unwrap();
+    journal.tx_id
+}
+
+fn rollback_after_takeover_interruption(explicit_abort: bool) {
+    use hub_core::{skills::backup, state::HarnessId};
+    use hub_secrets::{FileSecretStore, SecretStore};
+    let (f, source, live) = updated_managed_copy();
+    let skill_tx = ledger(&f)["active"][0].as_str().unwrap().to_owned();
+    let saved = backup(&f.paths, &skill_tx, HarnessId::Claude, "demo")
+        .unwrap()
+        .join("SKILL.md");
+    let journal = |tx: &str| {
+        f.paths
+            .data_dir()
+            .join("backups")
+            .join(format!("{tx}.journal.json"))
+    };
+    let skill_journal = journal(&skill_tx);
+    let takeover = interrupt_backed_up_takeover(&f);
+    let harness = fs::read(&f.target).unwrap();
+    let references = || FileSecretStore::open(&f.paths).unwrap().list().unwrap();
+    assert_eq!(references().len(), 1);
+    assert!(ledger(&f)["pending"]["has_backups"].as_bool().unwrap());
+    fs::File::options()
+        .write(true)
+        .open(&skill_journal)
+        .unwrap()
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+        .unwrap();
+    let inverse = fs::read(&skill_journal).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), MARKDOWN.as_bytes());
+
+    if explicit_abort {
+        f.run(&["rollback", "--tx", &takeover, "--recover", "aborted"], 0);
+        assert_eq!(
+            (skill_journal.exists(), saved.exists()),
+            (true, true),
+            "explicit abort removed skill history"
+        );
+        assert_eq!(fs::read(&skill_journal).unwrap(), inverse);
+        assert_eq!(fs::read(&saved).unwrap(), MARKDOWN.as_bytes());
+        assert_eq!(ledger(&f)["active"], json!([skill_tx]));
+        assert_eq!(fs::read(&f.target).unwrap(), harness);
+        assert!(references().is_empty() && !journal(&takeover).exists());
+    }
+    let result = f
+        .command(&["rollback", "--tx", &skill_tx])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (result.status.code(), skill_journal.exists(), saved.exists()),
+        (Some(0), true, true),
+        "rollback must preserve the requested skill history"
+    );
+    assert_eq!(
+        fs::read(live.join("SKILL.md")).unwrap(),
+        MARKDOWN.as_bytes()
+    );
+    assert_eq!(fs::read(source.join("SKILL.md")).unwrap(), b"updated");
+    assert_eq!(fs::read(&f.target).unwrap(), harness);
+    assert_eq!(fs::read(&skill_journal).unwrap(), inverse);
+    assert!(references().is_empty() && !journal(&takeover).exists());
+    let state = ledger(&f);
+    assert!(state["pending"].is_null() && state["retiring"].is_null());
+    assert_eq!(state["active"], json!([]));
+    f.check_storage();
+}
+
+#[test]
+fn r6_block_003_direct_rollback_preserves_aged_skill_inverse() {
+    rollback_after_takeover_interruption(false);
+}
+
+#[test]
+fn r6_block_003_explicit_abort_preserves_aged_skill_inverse() {
+    rollback_after_takeover_interruption(true);
+}
+
+#[test]
+fn aborted_takeover_cleanup_failure_keeps_marker_for_explicit_prune() {
+    let (f, _, _) = updated_managed_copy();
+    let active = ledger(&f)["active"].clone();
+    let value = std::process::id().to_string();
+    let uri = f.with_stdin(&["secret", "set", "demo/SAMPLE"], 0, value.as_bytes());
+    let tx = interrupt_backed_up_takeover(&f);
+    let harness = fs::read(&f.target).unwrap();
+    let journal = f
+        .paths
+        .data_dir()
+        .join("backups")
+        .join(format!("{tx}.journal.json"));
+    let file = f.paths.data_dir().join("secrets.json");
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, b"{").unwrap();
+    f.run(&["rollback", "--tx", &tx, "--recover", "aborted"], 1);
+    let state = ledger(&f);
+    assert!(state["pending"].is_null());
+    assert_eq!(state["retiring"], json!([tx]));
+    assert_eq!(state["active"], active);
+    assert!(journal.exists());
+
+    fs::write(file, original).unwrap();
+    f.run(&["rollback", "--prune"], 0);
+    assert!(!journal.exists());
+    assert!(ledger(&f)["retiring"].is_null());
+    assert_eq!(ledger(&f)["active"], active);
+    assert_eq!(f.run(&["secret", "list"], 0), uri);
+    assert_eq!(fs::read(&f.target).unwrap(), harness);
 }

@@ -5,3 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+hub-core = { path = "../hub-core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

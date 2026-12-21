@@ -104,6 +104,7 @@ pub struct HostPaths {
     home: Option<PathBuf>,
     config_source: PathBuf,
     data_source: PathBuf,
+    explicit_data: bool,
     config: PathBuf,
     data: PathBuf,
     codex: Option<PathBuf>,
@@ -162,6 +163,7 @@ impl HostPaths {
         Ok(Self {
             config_source,
             data_source,
+            explicit_data: explicit.is_some(),
             config,
             data,
             codex: absolute(&env.codex).or_else(|| home.as_ref().map(|h| h.join(".codex"))),
@@ -265,6 +267,53 @@ impl HostPaths {
         tests::run_before_create();
         permissions::create_private_dir(&self.data, &binding)?;
         self.recheck()
+    }
+
+    /// Check both credential destinations before creating even the lock.
+    /// Refuse dangling links as well as redirects to an existing target.
+    pub fn check_secret_paths(&self) -> Result<(), Error> {
+        for name in ["secrets.json", "applied-mcp.json"] {
+            if fs::symlink_metadata(self.data.join(name)).is_ok_and(|m| m.is_symlink()) {
+                return Err(Error::UnsafeDataDirOverlap);
+            }
+            self.runtime_destination(Path::new(name))
+                .map_err(|error| match error {
+                    Error::InvalidDestination => Error::UnsafeDataDirOverlap,
+                    other => other,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Launchers must use the exact canonical argument supplied at sync.
+    pub(crate) fn check_launch_dir(&self) -> Result<(), Error> {
+        if !self.explicit_data || self.data_source.as_os_str() != self.data.as_os_str() {
+            return Err(Error::InvalidDataDir);
+        }
+        self.check_secret_paths()
+    }
+
+    /// Apply the same root and destination guards to the recorded config
+    /// as to the current launch environment. Never follow a changed root.
+    pub(crate) fn check_recorded_config(&self, recorded: &Path) -> Result<(), Error> {
+        self.check_launch_dir()?;
+        if !recorded.is_absolute() {
+            return Err(Error::InvalidState);
+        }
+        let (config, data) = checked_roots(recorded, &self.data)?;
+        if config.as_os_str() != recorded.as_os_str()
+            || data != self.data
+            || (config.try_exists()? && !config.is_dir())
+        {
+            return Err(Error::InvalidState);
+        }
+        for name in ["secrets.json", "applied-mcp.json"] {
+            let path = data.join(name);
+            if resolved(&path, Some(&config))? != path {
+                return Err(Error::PathChanged);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn open_lock(&self) -> Result<fs::File, Error> {

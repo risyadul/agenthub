@@ -141,3 +141,57 @@ fn reserved_json_markers_are_checked_in_both_harnesses() {
         }
     }
 }
+
+#[test]
+fn runtime_overlays_survive_independent_rollbacks_and_http_skips() {
+    use hub_adapters::{CodexAdapter, HarnessAdapter};
+    use hub_core::state::applied_snapshot::PLACEHOLDER;
+    let f = all_harnesses();
+    configure(&f, "command='fixture'\nsecret_env={KEY='env://EXAMPLE_ONE'}\n[servers.github.harnesses.codex]\nsecret_env={KEY='env://EXAMPLE_TWO'}\n[servers.remote]\nurl='https://example.invalid/mcp'\nsecret_headers={Authorization='env://EXAMPLE_HEADER'}");
+    assert!(f.run(&["sync"], 0).contains("SKIPPED_NO_HEADERS_HELPER"));
+    f.run(&["sync", "--dry-run"], 0);
+    let codex = fs::read(f.home.path().join("custom/config.toml")).unwrap();
+    let entries = CodexAdapter.read_entries(Some(&codex)).unwrap();
+    assert_eq!(entries["github"]["env"]["KEY"], PLACEHOLDER);
+    assert_eq!(
+        entries["remote"]["http_headers"]["Authorization"],
+        PLACEHOLDER
+    );
+    assert_eq!(
+        f.document()["mcpServers"]["remote"]["headers"]["Authorization"],
+        PLACEHOLDER
+    );
+    let runtime = || {
+        serde_json::from_slice::<Value>(
+            &fs::read(f.paths.data_dir().join("applied-mcp.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = runtime();
+    assert_eq!(
+        first["harnesses"]["codex"]["github"]["secret_env"]["KEY"],
+        "env://EXAMPLE_TWO"
+    );
+    assert_eq!(
+        first["harnesses"]["claude"]["github"]["secret_env"]["KEY"],
+        "env://EXAMPLE_ONE"
+    );
+    assert_eq!(
+        first["servers"]["remote"]["secret_headers"]["Authorization"],
+        "env://EXAMPLE_HEADER"
+    );
+    assert!(first["harnesses"]["antigravity"].get("remote").is_none());
+    assert!(first["servers"].get("github").is_none());
+    let transactions = ledger(&f);
+    let tx = transactions["active"][1].as_str().unwrap();
+    f.run(&["rollback", "--tx", tx], 0);
+    let after = runtime();
+    assert_eq!(after["harnesses"]["codex"], json!({}));
+    assert_eq!(
+        after["servers"]["github"]["secret_env"]["KEY"],
+        "env://EXAMPLE_ONE"
+    );
+    for name in ["claude", "antigravity"] {
+        assert_eq!(after["harnesses"][name], first["harnesses"][name]);
+    }
+}

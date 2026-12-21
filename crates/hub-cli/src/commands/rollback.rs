@@ -1,6 +1,6 @@
 use super::Session;
 use hub_core::{
-    state::{Retention, Store},
+    state::{AppliedSnapshot, RuntimeSpec, Store},
     Error, HostPaths,
 };
 
@@ -25,12 +25,15 @@ pub fn run(
         store.confirm(&path, &tx, applied, |absent| {
             adapter.check_absence(paths, &path, absent)
         })?;
+        if !applied {
+            super::retire_aborted(paths, &mut store, &tx)?;
+        }
         println!("Confirmed transaction {tx}. Harness unchanged.");
         return Ok(0);
     }
     let mut store = super::open_store(paths, true)?;
     if prune {
-        let count = store.prune(Retention::default(), |_| Ok(()))?;
+        let count = super::prune(paths, &mut store)?;
         println!("Pruned {count} transactions.");
         return Ok(0);
     }
@@ -58,7 +61,7 @@ pub fn run(
         return Err(Error::InvalidState);
     };
     store.check_rollback_history(&tx, file)?;
-    let session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
+    let mut session = Session::open(paths, &mut store, super::adapter_for(file.harness)?)?;
     for notice in &session.notices {
         eprintln!("{notice}");
     }
@@ -73,6 +76,35 @@ pub fn run(
     }
     session.check_version(&plan.patch, &mut Default::default())?;
     session.validate_patch(&plan.patch)?;
+    let mut snapshot = match AppliedSnapshot::load(paths, store.lock())? {
+        Some(snapshot) => snapshot,
+        None if store.ledger.snapshot_required => return Err(Error::InvalidState),
+        None => AppliedSnapshot::from_owned(paths, &session.entries, &plan.patch)?,
+    };
+    let mut runtime = snapshot.runtime(file.harness);
+    let mut prior = journal.runtime_before;
+    for (key, edit) in &plan.patch.edits {
+        if plan.patch.after.keys.contains_key(key) {
+            let spec = match prior.remove(key) {
+                Some(spec) => spec,
+                None => RuntimeSpec::from_legacy(
+                    edit.new.as_ref().ok_or(Error::InvalidState)?,
+                    &plan.patch.after.keys[key],
+                    file.harness,
+                )?,
+            };
+            runtime.insert(key.clone(), spec);
+        } else {
+            runtime.remove(key);
+        }
+    }
+    for (key, spec) in prior {
+        if plan.patch.after.keys.contains_key(&key) {
+            runtime.insert(key, spec);
+        }
+    }
+    snapshot.replace_runtime(file.harness, runtime);
+    session.snapshot = Some(snapshot);
     session.commit(&mut store, &tx, true, &plan.patch, plan.reload)?;
     println!("Rolled back transaction {tx}");
     Ok(0)
