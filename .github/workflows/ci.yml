@@ -1,0 +1,78 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # rustup reads the version and components from rust-toolchain.toml.
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test Linux traversal below a root-owned search-only parent
+        if: runner.os == 'Linux'
+        run: |
+          parent=$(mktemp -d /tmp/agenthub.XXXXXXXX)
+          mkdir -m 0700 "$parent/private"
+          sudo chown root:root "$parent"
+          sudo chmod 0711 "$parent"
+          test ! -r "$parent"
+          echo "TMPDIR=$parent/private" >> "$GITHUB_ENV"
+      - run: cargo test --workspace
+
+  public-hygiene:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the event history
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "$HEAD_SHA^{commit}"
+          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            # New branches have no before SHA. Exclude history already on
+            # the default branch. Orphan refs only scan their own ancestry.
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]] &&
+               fork=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" "$HEAD_SHA"); then
+              echo "RANGE=$fork..$HEAD_SHA" >> "$GITHUB_ENV"
+            else
+              echo "RANGE=$HEAD_SHA" >> "$GITHUB_ENV"
+            fi
+          else
+            git cat-file -e "$BASE^{commit}"
+            echo "RANGE=$BASE..$HEAD_SHA" >> "$GITHUB_ENV"
+          fi
+      - name: Install pinned Gitleaks
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$archive"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" > "$archive.sha256"
+          sha256sum --check "$archive.sha256"
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+      - name: Test scanner history coverage and redaction
+        run: python3 scripts/ci/test-scanners.py "$RUNNER_TEMP/gitleaks"
+      - name: Scan commits and merge changes with Gitleaks
+        run: scripts/ci/scan-secrets.sh "$RUNNER_TEMP/gitleaks" "$RANGE"
+      - name: Check added lines for private workstation data
+        if: ${{ !cancelled() && env.RANGE != '' }}
+        env:
+          BANNED_IDENTIFIERS: ${{ vars.BANNED_IDENTIFIERS }}
+        run: scripts/ci/check-public-hygiene.sh "$RANGE"
