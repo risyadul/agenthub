@@ -173,6 +173,27 @@ fn preflight(paths: &HostPaths, old: &State, plan: &mut Plan, rollback: bool) ->
 }
 
 pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
+    let mut plan = project(paths, old, enabled)?;
+    preflight(paths, old, &mut plan, false)?;
+    Ok(plan)
+}
+
+/// Read the same desired assignments as sync without requiring an installable
+/// destination. In particular, eject --copy-skills leaves standalone copies
+/// that must not be overwritten or mistaken for managed links.
+pub fn overview(
+    paths: &HostPaths,
+    old: &State,
+    enabled: &BTreeSet<HarnessId>,
+) -> Result<State, Error> {
+    let mut plan = project(paths, old, enabled)?;
+    validate(paths, old)?;
+    validate(paths, &plan.after)?;
+    plan.project_copies()?;
+    Ok(plan.after)
+}
+
+fn project(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Result<Plan, Error> {
     let hub = config(paths)?;
     let sources = inventory(paths, &hub, enabled)?;
     // A dangling source with an active overlay has no safe policy inverse.
@@ -215,7 +236,6 @@ pub fn plan(paths: &HostPaths, old: &State, enabled: &BTreeSet<HarnessId>) -> Re
             plan.after.codex_config = Some(config_path(paths, Codex)?);
         }
     }
-    preflight(paths, old, &mut plan, false)?;
     Ok(plan)
 }
 

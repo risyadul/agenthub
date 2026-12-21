@@ -16,6 +16,22 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install --global --ignore-scripts pnpm@10.32.1
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui audit --prod
+      - run: pnpm --dir ui typecheck
+      - run: pnpm --dir ui test
+      - name: Build and verify reproducible embedded assets
+        shell: bash
+        run: |
+          pnpm --dir ui build
+          cp -R crates/hub-server/ui-dist "$RUNNER_TEMP/relay"
+          pnpm --dir ui build
+          diff -r "$RUNNER_TEMP/relay" crates/hub-server/ui-dist
       # rustup reads the version and components from rust-toolchain.toml.
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -29,12 +45,14 @@ jobs:
           test ! -r "$parent"
           echo "TMPDIR=$parent/private" >> "$GITHUB_ENV"
       - run: cargo test --workspace
+      - name: Check generated browser contracts
+        run: git diff --exit-code -- ui/src/api/generated.ts
+      - run: cargo build --release -p hub-cli
+      - run: cargo build --release -p hub-cli --features headless-no-ui
       - name: Record CLI cold starts
         continue-on-error: true
         shell: bash
-        run: |
-          cargo build --release -p hub-cli --features headless-no-ui
-          python3 scripts/ci/cold-start.py
+        run: python3 scripts/ci/cold-start.py
 
   public-hygiene:
     if: github.event.deleted != true

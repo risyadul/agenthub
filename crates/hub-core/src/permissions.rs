@@ -2,6 +2,7 @@
 //! with unexpected permissions instead of changing arbitrary user paths.
 
 use crate::Error;
+pub mod ui;
 use std::{fs, path::Path};
 
 #[cfg(unix)]

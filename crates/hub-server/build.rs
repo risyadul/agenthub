@@ -5,7 +5,7 @@ mod ui_index;
 use ui_index::{LEGACY_MESSAGE, MARKER};
 
 fn main() -> std::io::Result<()> {
-    println!("cargo:rerun-if-changed=ui-dist/index.html");
+    println!("cargo:rerun-if-changed=ui-dist");
     println!("cargo:rerun-if-changed=src/ui_index.rs");
     let index = Path::new("ui-dist/index.html");
     if env::var("PROFILE").as_deref() == Ok("release") {

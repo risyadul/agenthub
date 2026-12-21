@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod secret;
 pub mod status;
 pub mod sync;
+pub mod ui;
 
 use hub_adapters::{
     CommandProbe, HarnessAdapter, HarnessId, ReloadRequirement, VersionCache, ADAPTERS,

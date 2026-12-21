@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 fn golden_jsonc_to_strict_json_preserves_siblings_and_order() {
     let lf = include_str!("fixtures/antigravity/legacy.jsonc").replace("\r\n", "\n");
     let crlf = lf.replace('\n', "\r\n");
+    // The renderer emits LF regardless of the checkout. Compare exact output bytes.
     let expected = include_str!("fixtures/antigravity/expected.json").replace("\r\n", "\n");
     for input in [lf, crlf] {
         assert_strict_golden(input.as_bytes(), expected.as_bytes());
