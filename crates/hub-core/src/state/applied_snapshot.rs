@@ -207,7 +207,7 @@ impl AppliedSnapshot {
             .transpose()
     }
 
-    pub(super) fn validate(&self, paths: &HostPaths) -> Result<(), Error> {
+    pub(crate) fn validate(&self, paths: &HostPaths) -> Result<(), Error> {
         if self.canonical_config_dir.as_os_str() != paths.config_dir().as_os_str() {
             return Err(Error::InvalidState);
         }

@@ -2,6 +2,7 @@
 
 pub mod adopt;
 pub mod config;
+pub mod doctor;
 pub mod eject;
 pub mod fs;
 pub mod paths;
