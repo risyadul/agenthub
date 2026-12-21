@@ -56,8 +56,18 @@ fn run() -> Result<u8, Error> {
                         .help("Resolve a first-sync collision. May be repeated"),
                 ),
         )
+        .subcommand(commands::eject::command())
         .subcommand(
             Command::new("rollback")
+                .arg(
+                    Arg::new("secrets")
+                        .long("secrets")
+                        .value_parser(["env-placeholders", "materialize-plaintext"])
+                        .conflicts_with_all(["recover", "prune"])
+                        .help("Restore takeover placeholders by default or explicitly re-materialize stored credentials"),
+                )
+                .arg(commands::eject::confirmation().requires("secrets"))
+                .arg(commands::eject::inherit().requires("secrets"))
                 .about("Undo the latest or a specified transaction")
                 .arg(Arg::new("tx").long("tx").value_name("ID"))
                 .arg(
@@ -121,12 +131,8 @@ fn run() -> Result<u8, Error> {
                 .cloned()
                 .collect(),
         ),
-        Some(("rollback", args)) => commands::rollback::run(
-            &paths,
-            args.get_one::<String>("tx").cloned(),
-            args.get_flag("prune"),
-            args.get_one::<String>("recover").map(|s| s == "applied"),
-        ),
+        Some(("eject", args)) => commands::eject::run(&paths, args),
+        Some(("rollback", args)) => commands::rollback::command(&paths, args),
         _ => unreachable!(),
     }
 }

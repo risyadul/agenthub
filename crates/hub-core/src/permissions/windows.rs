@@ -488,7 +488,7 @@ unsafe fn verify_descriptor(sd: PSECURITY_DESCRIPTOR, sid: PSID, kind: Kind) -> 
     Ok(())
 }
 
-pub(crate) fn check_plugin_file(file: &File) -> Result<(), Error> {
+pub(crate) fn require_single_link(file: &File) -> Result<(), Error> {
     if info(file)?.nNumberOfLinks != 1 {
         return Err(Error::InvalidDestination);
     }
@@ -563,7 +563,7 @@ pub(crate) fn restrict(file: &File) -> Result<(), Error> {
 
 // Elevated tokens may default to a group owner. Exercise the inherited-DACL
 // case on a genuinely user-owned file without relaxing restrict's SID check.
-#[cfg(test)]
+#[cfg(any(test, feature = "cas-test-hooks"))]
 pub(crate) fn create_inherited_fixture(path: &Path) -> Result<(), Error> {
     use std::io::Write;
     use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};

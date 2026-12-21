@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod eject;
 pub mod init;
 mod mcp_headers;
 pub mod rollback;
@@ -131,6 +132,7 @@ struct Session<'a> {
     profiles: hub_adapters::ProfileKeys,
     ownership: Ownership,
     selected: BTreeMap<String, Resolution>,
+    native_install: Option<eject::Install>,
     snapshot: Option<AppliedSnapshot>,
     runtime_before: BTreeMap<String, RuntimeSpec>,
 }
@@ -322,6 +324,7 @@ impl<'a> Session<'a> {
             rewrite: read.rewrite_notice.is_some(),
             ownership,
             selected: BTreeMap::new(),
+            native_install: None,
             snapshot: None,
             runtime_before: BTreeMap::new(),
         })
@@ -435,10 +438,13 @@ impl<'a> Session<'a> {
     ) -> Result<(), Error> {
         let mutable = self.adapter.capabilities().app_mutable_subfields;
         store.begin_with_snapshot(tx, rollback, patch, mutable, self.snapshot.clone())?;
-        if let Err(error) =
-            self.adapter
-                .apply_with_rewrite(self.paths, store.lock(), patch, self.rewrite)
-        {
+        let installed = match &self.native_install {
+            Some(install) => install.apply(self, patch),
+            None => self
+                .adapter
+                .apply_with_rewrite(self.paths, store.lock(), patch, self.rewrite),
+        };
+        if let Err(error) = installed {
             if !matches!(error, Error::InstallUncertain(_)) {
                 store.finish(false, true)?;
                 retire_aborted(self.paths, store, tx)?;

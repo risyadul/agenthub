@@ -57,15 +57,18 @@ impl<'de> serde::Deserialize<'de> for SecretUri {
     }
 }
 
+pub(crate) fn valid_env_name(name: &str) -> bool {
+    matches!(
+        name.as_bytes().first(),
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+    ) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl FromStr for SecretUri {
     type Err = ConfigError;
     fn from_str(input: &str) -> Result<Self, ConfigError> {
         if let Some(name) = input.strip_prefix("env://") {
-            if matches!(
-                name.as_bytes().first(),
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
-            ) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if valid_env_name(name) {
                 return Ok(Self::Env(name.into()));
             }
         }

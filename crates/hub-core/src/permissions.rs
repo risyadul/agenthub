@@ -224,6 +224,16 @@ pub fn assert_private_file(path: &Path) -> Result<(), Error> {
     check_file(path)
 }
 
+#[cfg(feature = "cas-test-hooks")]
+pub fn assert_private_handle(file: &fs::File) -> Result<(), Error> {
+    platform::verify_private(file)
+}
+
+#[cfg(all(feature = "cas-test-hooks", windows))]
+pub fn inherited_fixture(path: &Path) -> Result<(), Error> {
+    platform::create_inherited_fixture(path)
+}
+
 fn check_file(path: &Path) -> Result<(), Error> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {

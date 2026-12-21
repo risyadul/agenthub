@@ -56,7 +56,7 @@ impl Files<'_> {
             other => other?,
         };
         let id = file_identity(&file)?;
-        permissions::platform::check_plugin_file(&file)?;
+        permissions::platform::require_single_link(&file)?;
         let mut raw = String::new();
         const LIMIT: u64 = 16 * 1024 * 1024;
         file.take(LIMIT + 1).read_to_string(&mut raw)?;

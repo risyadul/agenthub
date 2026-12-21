@@ -1499,6 +1499,8 @@ fn warn_005_recovered_previews_require_a_private_snapshot_destination() {
     );
 }
 
+#[path = "workflow/eject.rs"]
+mod eject;
 #[path = "workflow/shims.rs"]
 mod shims;
 

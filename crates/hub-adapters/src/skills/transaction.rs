@@ -668,7 +668,7 @@ pub fn recover(
         .ok_or(Error::UnknownTransaction)?;
     let journal = store.journal(tx)?;
     let states = endpoints(&journal, pending.rollback)?;
-    if states[0] != &store.ledger.skills
+    if !journal.matches_skill_owner(&store.ledger.skills, pending.rollback)
         || pending.rollback != store.ledger.active.contains(&pending.tx_id)
     {
         return Err(Error::InvalidState);
