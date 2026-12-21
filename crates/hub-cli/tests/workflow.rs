@@ -1501,3 +1501,6 @@ fn warn_005_recovered_previews_require_a_private_snapshot_destination() {
 
 #[path = "workflow/shims.rs"]
 mod shims;
+
+#[path = "workflow/adopt.rs"]
+mod adopt;

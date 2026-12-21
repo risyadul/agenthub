@@ -23,15 +23,25 @@ fn secret_flag(flag: &str) -> bool {
     if matches!(flag, "-H" | "-p" | "-u") {
         return true;
     }
-    let Some(name) = flag.strip_prefix("--") else {
+    let Some(name) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) else {
         return false;
     };
     let name = name.to_ascii_lowercase();
-    name == "header"
-        || name.starts_with("auth")
-        || ["key", "token", "secret", "pass"]
-            .iter()
-            .any(|part| name.contains(part))
+    name.starts_with("auth")
+        || [
+            "key",
+            "token",
+            "secret",
+            "pass",
+            "credential",
+            "cookie",
+            "bearer",
+            "pwd",
+            "signature",
+            "header",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 // Distinguish lower-case, multi-word option syntax from opaque arguments.
@@ -82,7 +92,8 @@ fn masked_path(path: &str) -> &str {
 // assignment or colon operator so ordinary hyphenated words remain usable.
 fn sensitive_assignment(input: &str) -> bool {
     static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-        let name = "(?:key|token|secret|pass|auth|credential|header)";
+        let name =
+            "(?:key|token|secret|pass|auth|credential|header|pwd|cookie|signature|bearer|private)";
         let expansion = format!(r"\$\{{[!#]?[a-z0-9_]*{name}");
         let assignment =
             format!(r#"{name}[a-z0-9_.-]*(?:\[[a-z0-9_]+\])?["']?[ \t]*(?:\+?=|:[=+?-])"#);

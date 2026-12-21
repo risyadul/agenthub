@@ -26,7 +26,11 @@ pub fn guard_mounts(paths: &HostPaths) -> Result<(), Error> {
     if !paths.config_dir().join("hub.toml").try_exists()? {
         return Ok(());
     }
-    for mount in mounts(paths, &config(paths)?)? {
+    guard_config(paths, &config(paths)?)
+}
+
+pub fn guard_config(paths: &HostPaths, hub: &Config) -> Result<(), Error> {
+    for mount in mounts(paths, hub)? {
         for adapter in ADAPTERS {
             let file = adapter.canonical_target_path(paths)?;
             disjoint(&mount, &file)?;

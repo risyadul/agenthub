@@ -11,22 +11,22 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Directory,
     File,
     Link,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
-    pub(super) kind: Kind,
+    pub(crate) kind: Kind,
     pub(super) id: platform::FileId,
 }
 
-pub(super) struct Dir<'a> {
+pub(crate) struct Dir<'a> {
     pub pin: Parent,
     path: &'a Path,
 }
-pub(super) fn leaf(p: &Path) -> Result<&OsStr, Error> {
+pub(crate) fn leaf(p: &Path) -> Result<&OsStr, Error> {
     p.file_name().ok_or(Error::InvalidSkill)
 }
 pub(super) fn sibling() -> Result<OsString, Error> {
@@ -148,12 +148,22 @@ impl<'a> Dir<'a> {
         Ok(())
     }
     pub fn read(&self, name: &OsStr, entry: Entry) -> Result<Vec<u8>, Error> {
-        let mut f = self.pin.target(name, false)?;
+        self.read_bounded(name, entry, u64::MAX)
+    }
+    pub fn read_bounded(&self, name: &OsStr, entry: Entry, limit: u64) -> Result<Vec<u8>, Error> {
+        let f = self.pin.target(name, false)?;
         if entry.kind != Kind::File || platform::file_identity(&f)? != entry.id {
             return Err(Error::PathChanged);
         }
+        if limit != u64::MAX {
+            // Do not import a hard link to another file, e.g. a store.
+            platform::check_plugin_file(&f)?;
+        }
         let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
+        f.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::UnsupportedTargetShape);
+        }
         self.check(name, entry)?;
         Ok(bytes)
     }

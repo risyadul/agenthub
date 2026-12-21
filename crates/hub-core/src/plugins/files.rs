@@ -51,14 +51,18 @@ impl Files<'_> {
         let Some(parent) = self.directory(dir)? else {
             return Ok(None);
         };
-        let mut file = match parent.target(name, false) {
+        let file = match parent.target(name, false) {
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
         let id = file_identity(&file)?;
         permissions::platform::check_plugin_file(&file)?;
         let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        file.take(LIMIT + 1).read_to_string(&mut raw)?;
+        if raw.len() as u64 > LIMIT {
+            return Err(Error::UnsupportedTargetShape);
+        }
         parent.verify(dir)?;
         if !parent.matches(name, id)? {
             return Err(Error::PathChanged);

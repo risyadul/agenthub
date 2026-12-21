@@ -291,3 +291,37 @@ fn server_urls_require_a_complete_credential_free_endpoint() {
         assert!(crate::state::safe_entry(&json!({"serverUrl":endpoint})));
     }
 }
+
+#[test]
+fn adopt_r1_block_001_assignments_and_expansions() {
+    let marker = format!("sample{}", std::process::id());
+    for key in ["Pwd", "cookie", "signature", "bearer", "private"] {
+        for item in [
+            format!("Host=db;{key}={marker};"),
+            format!("\u{24}{{DB_{key}:-{marker}}}"),
+        ] {
+            assert_hidden_everywhere(&item, &marker);
+            assert!(!text(&format!("+ {item}")).contains(&marker));
+            assert!(!safe_inline(&item, true));
+        }
+    }
+    for option in ["--http2-max-session-memory", "--access-mode=read"] {
+        assert_eq!(text(option), option);
+        assert!(safe_inline(option, true));
+    }
+}
+
+#[test]
+fn adopt_r1_block_001_single_dash_values() {
+    let marker = format!("sample{}", std::process::id());
+    for flag in ["-api-key", "-token", "-secret", "-password"] {
+        assert!(!json(&json!({"args":[flag,&marker]}))
+            .to_string()
+            .contains(&marker));
+        assert!(!toml_str(&format!("args = ['{flag}', '{marker}']")).contains(&marker));
+        for side in ["+", "-"] {
+            assert!(!text(&format!("{side} {flag}\n{side} {marker}")).contains(&marker));
+        }
+        assert!(!safe_inline(flag, true));
+    }
+}
